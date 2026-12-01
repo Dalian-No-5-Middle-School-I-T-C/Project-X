@@ -150,10 +150,10 @@ export async function upgradeSessionLayoutVersions(db: DbAdapter, card: AnswerCa
     "UPDATE twain_scan_sessions SET layout_fingerprint=?,grading_version=?,version_source=? WHERE id=?",
     geometry, grading, source, sessionId,
   );
-  // 这里刻意不碰 scan_correction_pages：恢复凭据哈希覆盖了页面的版式列，顺手补写就得连带
-  // 重签凭据，而本函数只核对图片尺寸与原识别结果，不核对图片内容 —— 换过原图的页会被洗成
-  // 「已核验」。未补写的页面行由各读取处的 layout_json 逐页比对兜底，真正的凭据由
-  // storeCorrectionPage / writePages 在带签名的重新识别之后写入。
+  // 这里刻意不碰 scan_correction_pages：恢复凭据的哈希覆盖了页面的版式列，补写这些列就得连带
+  // 用「当前磁盘上的图片」重签凭据，而本函数只核对图片尺寸与原识别结果、不核对图片内容 ——
+  // 换过原图的页会被洗成「已核验」。未补写的页面行由各读取处的 layout_json 逐页比对兜底；
+  // 真正的凭据只在逐页核验通过后由 scanCorrection.ts 的重签处写入，重新识别则一律置空。
 }
 
 /** Bind a server-verified recovery to this page, its corrected marks and its original bytes. */

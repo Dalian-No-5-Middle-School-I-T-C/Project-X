@@ -386,8 +386,8 @@ export async function regradeScannerGroups(card: AnswerCard, sessionId: string, 
       "SELECT card_id,status FROM twain_scan_sessions WHERE id=?", sessionId);
     if (!session || session.card_id !== card.id) throw new Error("原扫描会话与答题卡不匹配");
     if (session.status === "scanning") throw new Error("扫描会话仍在进行，请完成后再重判");
-    // A legacy mixed fingerprint is never trusted as geometry. Upgrade only after
-    // all stored layout/image/recognition evidence has been verified.
+    // 服务端记下的混合哈希与当前卡全等时，升级只补写会话版本、不逐页核验；其余（含历史
+    // legacy）都要先把存落的版式/图片/识别证据逐页比对一遍才补写版式指纹。
     await db.transaction(tx => upgradeSessionLayoutVersions(tx, card, sessionId));
     const records = (await listScanRecordsGroupedByStudent(sessionId, undefined, db)).flatMap(group => group.records);
     const { groups, pageCount } = groupSessionPages(card, records);

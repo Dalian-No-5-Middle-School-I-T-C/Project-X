@@ -254,7 +254,8 @@ try {
     null, "打开订正不整会话补写版式指纹");
   // 会话级升级只补写会话自己的版式/判分版本：恢复凭据的哈希覆盖了页面行的版式列，升级若顺手
   // 补写就得重签凭据，而它只核对图片尺寸与原识别结果、不核对图片内容 —— 换过原图的页会被
-  // 洗成「已核验」。页面版式由各读取处的 layout_json 比对兜底，凭据只在带签名的重新识别后写。
+  // 洗成「已核验」。页面版式由各读取处的 layout_json 比对兜底，凭据留待真正的逐页核验与保存
+  // 重签，重新识别则一律置空。
   const redBytes = await sharp({create:{width:2100,height:2970,channels:3,background:"red"}}).png().toBuffer();
   async function unstampedPage(tag:string) {
     const legacy = await store.createSession(card.id,`legacy layout upgrade ${tag}`);
