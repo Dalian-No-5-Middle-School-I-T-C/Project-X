@@ -296,9 +296,13 @@ async function cardVersionProblem(
     if (geometry !== layoutFingerprint(card)) {
       return { status: 409, code: "CARD_VERSION_MISMATCH", message: "答题卡版式已在服务器更新，请同步后重新识别，无需重新扫描" };
     }
+    return null;
   }
-  // Legacy clients only send the mixed fingerprint. A mismatch may be grading-only;
-  // creation records provenance and page/complete evidence verifies geometry before scores.
+  // 只带旧混合哈希的客户端无法区分「只改判分」与「版面/内容也变了」：指纹对不上就保持旧口径
+  // 直接拒绝建会话（R35），不存在「先建会话再说」的追溯认证。
+  if (version !== cardFingerprint(card)) {
+    return { status: 409, code: "CARD_VERSION_MISMATCH", message: "答题卡版本与服务器不一致，请同步答题卡后重新识别" };
+  }
   return null;
 }
 
@@ -851,15 +855,21 @@ router.post("/sessions/:sessionId/complete", dualAuth, async (req: Request, res:
     }
     const card = await new CardRepository().findById(session.card_id);
     if (!card) { res.status(404).json({ message: "答题卡不存在" }); return; }
-    const requestedCardVersion = req.body?.cardVersion === undefined ? null : parseCardVersion(req.body.cardVersion);
-    if (req.body?.cardVersion !== undefined && !requestedCardVersion) {
-      res.status(400).json({ code: "CARD_VERSION_REQUIRED", message: "cardVersion 格式无效" }); return;
-    }
     const requestedLayout = req.body?.layoutFingerprint === undefined ? null : parseCardVersion(req.body.layoutFingerprint);
     if (req.body?.layoutFingerprint !== undefined && !requestedLayout) {
       res.status(400).json({ code: "LAYOUT_FINGERPRINT_REQUIRED", message: "layoutFingerprint 格式无效" }); return;
     }
     const geometry = layoutFingerprint(card);
+    // 历史未知会话不能被请求体里的 cardVersion 追溯认证：先判「缺可验证版式」，
+    // 否则旧指纹会先撞上 CARD_VERSION_MISMATCH，掩盖「请显式重识别」的语义。
+    if (!session.layout_fingerprint && ["legacy", "legacy_verified"].includes(session.version_source) && !requestedLayout) {
+      res.status(409).json({ code: "SESSION_CARD_VERSION_UNKNOWN", message: "原扫描会话缺少可验证的答题卡版式，请显式重识别；无需重新扫描" });
+      return;
+    }
+    const requestedCardVersion = req.body?.cardVersion === undefined ? null : parseCardVersion(req.body.cardVersion);
+    if (req.body?.cardVersion !== undefined && !requestedCardVersion) {
+      res.status(400).json({ code: "CARD_VERSION_REQUIRED", message: "cardVersion 格式无效" }); return;
+    }
     if (requestedLayout && requestedLayout !== geometry) {
       res.status(409).json({ code: "CARD_VERSION_MISMATCH", message: "答题卡版式已在服务器更新，请重新识别，无需重新扫描" }); return;
     }
@@ -870,11 +880,6 @@ router.post("/sessions/:sessionId/complete", dualAuth, async (req: Request, res:
       res.status(409).json({ code: "CARD_VERSION_MISMATCH", message: "答题卡版本与扫描会话不一致，请同步答题卡后重试" }); return;
     }
     if (!session.layout_fingerprint) {
-      const historicalUnknown = ["legacy", "legacy_verified"].includes(session.version_source) && !requestedLayout;
-      if (historicalUnknown) {
-        res.status(409).json({ code: "SESSION_CARD_VERSION_UNKNOWN", message: "原扫描会话缺少可验证的答题卡版式，请显式重识别；无需重新扫描" });
-        return;
-      }
       try {
         await enqueueScannerSubmission(() => upgradeSessionLayoutVersions(db, card, String(sessionId)));
       } catch (error) {

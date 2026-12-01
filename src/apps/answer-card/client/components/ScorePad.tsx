@@ -99,8 +99,11 @@ export function ScorePad({ maxScore, hasHalfPoint, currentScore, entered, onScor
   };
 
   // 当前预览值：十位/个位各自独立记录，未选的位不参与合成。
+  // 满分本身可能超出位值列的可组合范围（如 25.5、25.25 只能靠「满分」键），
+  // 此时按当前值显示精确满分，不能被位值合成吃掉小数尾。
   const previewScore = (() => {
     if (!usePositionMode) return currentScore;
+    if (Math.abs(currentScore - maxScore) < 1e-9) return maxScore;
     const base = (selectedTens ?? 0) + (selectedOnes ?? 0);
     return Math.max(0, Math.min(base + (hasHalfPoint ? (selectedHalf ?? 0) : 0), maxScore));
   })();

@@ -70,8 +70,15 @@ async function loadSessionCorrection(card: AnswerCard, sessionId: string, groupI
   const session = await getMysqlDb().get<{card_id:string;card_version:string|null;layout_fingerprint:string|null;version_source:string}>("SELECT card_id,card_version,layout_fingerprint,version_source FROM twain_scan_sessions WHERE id=?",sessionId);
   if (!session) throw new Error("扫描会话不存在");
   if (!session.layout_fingerprint) {
-    await upgradeSessionLayoutVersions(getMysqlDb(), card, sessionId);
-    session.layout_fingerprint = layoutFingerprint(card);
+    try {
+      await upgradeSessionLayoutVersions(getMysqlDb(), card, sessionId);
+      session.layout_fingerprint = layoutFingerprint(card);
+    } catch (err) {
+      // 证据不足以证明旧会话与当前版式一致时不做整会话升级：保持未升级状态，
+      // 由逐页的版本核验 + 签名补识别流程处理（与旧部署同一路径），
+      // 下面仍会用 card_version 拦下「答题卡确实被改过」的会话。
+      console.warn(`[scan-correction] 会话 ${sessionId} 未能自动升级版式版本：`, err instanceof Error ? err.message : err);
+    }
   }
   if (session.layout_fingerprint ? session.layout_fingerprint !== layoutFingerprint(card)
     : session.card_version && session.card_version !== cardFingerprint(card)) throw new Error("答题卡版本已变化，请核对原卷版本后重新识别");
@@ -286,6 +293,8 @@ export async function saveSessionCorrection(card: AnswerCard, sessionId: string,
       if (resolved.exam) await tx.run("UPDATE exams SET id=id WHERE id=?",resolved.exam.id);
       const current = await new CardRepository(tx).findById(card.id);
       if (!current || layoutFingerprint(current)!==document.layoutFingerprint) throw new Error("答题卡版式已变化，请重新打开后核对");
+      // 判分规则（答案/分值）改动不改变版式指纹：只比版式会让旧规则算出的分数落库。
+      if (gradingVersion(current)!==document.gradingVersion) throw new Error("答题卡判分规则已变化，请重新打开后核对");
       if (await tx.get("SELECT exam_id FROM scanner_submissions WHERE session_id=? AND group_id=? AND state IN ('saved','discarded')",sessionId,groupId)) throw new Error("此卷已入库或已作废，请从成绩修改进入整卡改分");
       // Recheck existing evidence after obtaining the exam lock, before changing its inputs.
       const verifiedPageIds = document.pages.filter(p=>!p.recovery).map(p=>p.sourceId);
@@ -364,6 +373,8 @@ export async function saveStudentCorrection(card: AnswerCard, examId: number, st
       await tx.run("UPDATE exams SET id=id WHERE id=?",examId);
       const current = await new CardRepository(tx).findById(card.id);
       if (!current || layoutFingerprint(current)!==document.layoutFingerprint) throw new Error("答题卡版式已变化，请重新打开后核对");
+      // 判分规则（答案/分值）改动不改变版式指纹：只比版式会让旧规则算出的分数落库。
+      if (gradingVersion(current)!==document.gradingVersion) throw new Error("答题卡判分规则已变化，请重新打开后核对");
       const student = await tx.get<{student_number:string}>("SELECT student_number FROM users WHERE id=?",studentId);
       const recoveredIds: string[] = [];
       for (const page of document.pages) {

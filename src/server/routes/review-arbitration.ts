@@ -187,9 +187,13 @@ router.post(
         if (questionScores != null && score != null) {
           throw new ArbitrationError(400, "questionScores 与单一 score 不能同时提交");
         }
+        // 旧单题接口（score）必须区分「显式 0 分」与「没填」：Number(null)=0、Number("")=0、
+        // Number([])=0、Number(" ")=0 —— 只接受数字或可解析的数值串，其余一律视为未提交。
+        const hasLegacyScore = typeof score === "number"
+          || (typeof score === "string" && score.trim() !== "" && Number.isFinite(Number(score)));
         const inputScores = questionScores != null
           ? questionScores
-          : questionNumbers.length === 1 ? { [String(questionNumbers[0])]: Number(score) } : null;
+          : questionNumbers.length === 1 && hasLegacyScore ? { [String(questionNumbers[0])]: Number(score) } : null;
         const validated = validateArbitrationScores(questionNumbers, rules, inputScores);
         if (!validated.ok) throw new ArbitrationError(400, validated.error);
         for (const entry of entries) entry.value = validated.values[String(entry.number)];

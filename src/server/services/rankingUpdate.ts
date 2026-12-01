@@ -62,18 +62,22 @@ export async function recomputeExamRankings(db: DbAdapter, examId: number): Prom
   );
 
   // 单条 CASE WHEN 批量更新，避免每名学生一次 UPDATE；两方言均支持绑定参数。
+  // 绑定参数必须按 SQL 的消费顺序成组排列：先全部 (id, rank)，再全部 (id, percentile)，
+  // 最后 WHERE IN 的 id。交错排列会让第二组 CASE 吃进错位的值。
   const rankCases: string[] = [];
   const percentileCases: string[] = [];
-  const params: unknown[] = [];
+  const rankParams: unknown[] = [];
+  const percentileParams: unknown[] = [];
   const ids: number[] = [];
   for (const student of allStudents) {
     const rank = ranks.get(student.id) ?? 1;
     rankCases.push("WHEN ? THEN ?");
     percentileCases.push("WHEN ? THEN ?");
-    params.push(student.id, rank, student.id, rankPercentile(rank, n));
+    rankParams.push(student.id, rank);
+    percentileParams.push(student.id, rankPercentile(rank, n));
     ids.push(student.id);
   }
-  params.push(...ids);
+  const params = [...rankParams, ...percentileParams, ...ids];
   await db.run(
     `UPDATE student_scores
      SET \`rank\` = CASE id ${rankCases.join(" ")} ELSE \`rank\` END,

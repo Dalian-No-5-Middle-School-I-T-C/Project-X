@@ -35,12 +35,17 @@ try {
       const before = submitted.length;
       await click("10");
       assert.ok(host.textContent?.endsWith("15 分"), "从小数满分改选十位后回到设置允许的分值");
-      await click("4");
-      assert.equal(submitted.length, before, "十位与个位只更新草稿");
-      const tenths = hasHalfPoint ? "0.5" : "0";
-      const finalKey = buttons().filter(b => b.textContent === tenths).at(-1)!;
-      await act(() => finalKey.click());
-      assert.equal(submitted.at(-1), 14 + Number(tenths));
+      if (hasHalfPoint) {
+        await click("4");
+        assert.equal(submitted.length, before, "十位与个位只更新草稿");
+        const finalKey = buttons().filter(b => b.textContent === "0.5").at(-1)!;
+        await act(() => finalKey.click());
+        assert.equal(submitted.at(-1), 14.5);
+      } else {
+        // 整数位值模式没有十分位列：十位+个位选完即提交。
+        await click("4");
+        assert.equal(submitted.at(-1), 14, "十位与个位选完即提交");
+      }
     } else {
       const partial = hasHalfPoint && maxScore >= 0.5 ? 0.5 : 0;
       await click(String(partial));

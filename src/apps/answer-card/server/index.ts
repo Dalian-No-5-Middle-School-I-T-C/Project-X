@@ -3168,7 +3168,18 @@ export async function createApp(): Promise<express.Express> {
     try {
       const body = (req.body ?? {}) as { examIds?: unknown; reason?: unknown };
       const rawIds = Array.isArray(body.examIds) ? body.examIds : [];
-      const examIds = [...new Set(rawIds.map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+      // 破坏性批量操作不接受「部分合法就部分执行」：任何一个非法 ID 都整体 400，
+      // 避免客户端序列化/入参 bug 被静默吞掉后撤回了部分考试。
+      const parsedIds = rawIds.map((value) =>
+        typeof value === "number" || (typeof value === "string" && value.trim() !== "")
+          ? Number(value)
+          : Number.NaN
+      );
+      if (parsedIds.some((n) => !Number.isInteger(n) || n <= 0)) {
+        res.status(400).json({ message: "examIds 必须全部为有效的考试 ID（正整数）" });
+        return;
+      }
+      const examIds = [...new Set(parsedIds)];
       if (examIds.length === 0) {
         res.status(400).json({ message: "examIds 必须为非空数字数组" });
         return;

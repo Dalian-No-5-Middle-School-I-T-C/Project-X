@@ -39,8 +39,7 @@ export function filterReviewTrace(items: ReviewTraceItem[], filter: TraceFilter)
   const query = filter.q?.trim().toLocaleLowerCase() ?? "";
   return items.filter(item => {
     if (filter.status && filter.status !== "all" && item.status !== filter.status) return false;
-    const blockId = (item as ReviewTraceItem & { blockId?: string }).blockId;
-    if (filter.blockId && blockId !== filter.blockId) return false;
+    if (filter.blockId && item.blockId !== filter.blockId) return false;
     if (!query) return true;
     const haystack = [item.studentName, item.studentNumber, item.blockTitle,
       ...item.rounds.map(round => round.reviewerName), item.resolvedBy ?? ""]

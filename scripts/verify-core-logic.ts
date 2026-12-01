@@ -34,6 +34,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { gradeCombinedRecognition, gradeObjectiveQuestion, gradeObjectiveRecognition, gradeSessionStudentResults, gradeSubjectiveRecognition, normalizeObjectiveQuestions, objectiveBlockTotalScore, objectiveQuestionDefinitions } from "../src/shared/grading";
 import { applyScorePerQuestion } from "../src/apps/answer-card/client/cardModel";
+import { findQuestionNumberConflicts, nextFreeQuestionNumber, parseObjectiveAnswerBlock } from "../src/shared/objectiveAnswerInput";
 import { createDefaultCard } from "../src/shared/defaultCard";
 import { applySubjectTemplate } from "../src/shared/cardTemplates";
 import {
@@ -611,6 +612,45 @@ section("14. 客观题总分单一事实源 —— 卡面标题与导出弹窗�
 
   check("0.3 × 10 求和不产生浮点尾差",
     objectiveBlockTotalScore(objectiveBlock(10, 0.3, Array.from({ length: 10 }, () => 0.3))) === 3);
+}
+
+section("15. objectiveAnswerInput —— 单行空白分题与整卡题号冲突");
+{
+  const multi = objectiveBlock(2, 2, [2, 2]);
+  multi.mode = "multi";
+  for (const question of multi.questions!) question.mode = "multi";
+  const spaced = parseObjectiveAnswerBlock(multi, "AC BD");
+  check("多选块单行「AC BD」按空白拆成两题，而不是粘成 ACBD",
+    spaced.errors.length === 0 && spaced.rows.length === 2 &&
+    spaced.rows[0].options.join("") === "AC" && spaced.rows[1].options.join("") === "BD");
+  const commaed = parseObjectiveAnswerBlock(multi, "AC,BD");
+  check("多选块单行「AC,BD」同样拆成两题",
+    commaed.errors.length === 0 &&
+    commaed.rows[0].options.join("") === "AC" && commaed.rows[1].options.join("") === "BD");
+  const singleLetters = objectiveBlock(2, 2, [2, 2]);
+  singleLetters.mode = "multi";
+  const letters = parseObjectiveAnswerBlock(singleLetters, "A B");
+  check("多选块里写「A B」仍按两题解析",
+    letters.errors.length === 0 && letters.rows[0].options.join("") === "A" && letters.rows[1].options.join("") === "B");
+
+  const subjectiveQ2: SubjectiveBlock = {
+    id: "sub2",
+    type: "subjective",
+    title: "主观题",
+    questions: [{ id: "s2", number: 2, score: 5, style: "plain_subjective", kind: "lined_answer", minHeightMm: 30 }]
+  };
+  const conflictCard = card("yuwen", [objectiveBlock(2, 2, [2, 2]), subjectiveQ2]);
+  check("整卡题号冲突能跨块发现（客观 2 与主观 2 撞号）",
+    JSON.stringify(findQuestionNumberConflicts(conflictCard, "obj", [2])) === "[2]" &&
+    findQuestionNumberConflicts(conflictCard, "obj", [3]).length === 0);
+
+  // 新增题号要同时避开本块已占用的空洞题号和其他题块的占用。
+  const holed = objectiveBlock(3, 2, [2, 2, 2]);
+  holed.questions![2].questionNumber = 4; // 本块题号：1、2、4
+  const holeCard = card("yuwen", [holed, { ...subjectiveQ2, questions: [{ ...subjectiveQ2.questions[0], number: 5 }] }]);
+  check("本块题号有空洞时新增题号补洞而不是跳过", nextFreeQuestionNumber(holeCard, "obj", 3, [1, 2, 4]) === 3);
+  check("补洞时若与其他题块撞号继续顺延", nextFreeQuestionNumber(holeCard, "obj", 4, [1, 2, 4]) === 6);
+  check("普通连续题号直接取末尾 +1", nextFreeQuestionNumber(conflictCard, "obj", 3) === 3);
 }
 
 async function runValidate(

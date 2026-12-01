@@ -252,13 +252,14 @@ export class UserRepository {
     return String(crypto.randomInt(100000, 1000000));
   }
 
-  async listTeachers(options: { keyword?: string; page?: number; pageSize?: number; isActive?: boolean } = {}): Promise<{ teachers: UserRecord[]; total: number }> {
+  /** 默认只返回在职教师；传 "all" 才包含停用账号（教师管理页显式请求）。 */
+  async listTeachers(options: { keyword?: string; page?: number; pageSize?: number; isActive?: boolean | "all" } = {}): Promise<{ teachers: UserRecord[]; total: number }> {
     const page = options.page && Number.isInteger(options.page) && options.page > 0 ? options.page : 1;
     const pageSize = options.pageSize && Number.isInteger(options.pageSize) && options.pageSize > 0 ? options.pageSize : 50;
     const offset = (page - 1) * pageSize;
     let where = "WHERE u.role_id = 2";
     const params: unknown[] = [];
-    if (options.isActive !== undefined) { where += " AND u.is_active = ?"; params.push(options.isActive ? 1 : 0); }
+    if (options.isActive !== "all") { where += " AND u.is_active = ?"; params.push(options.isActive === false ? 0 : 1); }
     if (options.keyword?.trim()) { where += " AND (u.name LIKE ? OR u.username LIKE ? OR u.subject LIKE ?)"; const like = `%${options.keyword.trim()}%`; params.push(like, like, like); }
     const teachers = await this.db.all(`SELECT u.*, r.name as role_name, r.display_name as role_display_name FROM users u JOIN roles r ON r.id = u.role_id ${where} ORDER BY u.created_at ASC, u.id ASC LIMIT ? OFFSET ?`, ...params, pageSize, offset);
     const { total } = await this.db.get(`SELECT COUNT(*) as total FROM users u ${where}`, ...params) as { total: number };

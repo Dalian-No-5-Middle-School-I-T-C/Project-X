@@ -79,7 +79,7 @@ export function TeacherManagement() {
     try {
       const params = new URLSearchParams({ page: String(page), pageSize: String(pageSize) });
       if (debouncedKeyword.trim()) params.set("keyword", debouncedKeyword.trim());
-      if (activeFilter !== "all") params.set("isActive", activeFilter === "active" ? "1" : "0");
+      params.set("isActive", activeFilter === "active" ? "1" : activeFilter === "inactive" ? "0" : "all");
       const data = await fetchJson<TeachersListResponse>(`/api/teachers?${params.toString()}`);
       if (requestId !== listRequestRef.current) return;
       if (data.teachers.length === 0 && page > 1) {

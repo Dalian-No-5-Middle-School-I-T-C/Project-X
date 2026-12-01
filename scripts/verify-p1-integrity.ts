@@ -245,6 +245,18 @@ async function main() {
     ok(missing.status === 400, `T10g 包含不存在考试时整体拒绝 (实际 ${missing.status})`);
     const unchanged = db.prepare("SELECT score_published FROM exams WHERE id = ?").get(firstId) as { score_published: number };
     ok(unchanged.score_published === 2, "T10h 失败请求未产生部分撤回");
+    // 混合非法成员不能被静默丢弃后继续撤回「部分合法」的考试。
+    await publish(base, headers, firstId);
+    const auditsBeforeMalformed = db.prepare("SELECT COUNT(*) AS count FROM exam_publish_events WHERE exam_id = ? AND action = 'unpublish'").get(firstId) as { count: number };
+    const malformed = await fetch(`${base}/api/exams/unpublish-batch`, {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ examIds: ["bad", firstId] }),
+    });
+    const auditsAfterMalformed = db.prepare("SELECT COUNT(*) AS count FROM exam_publish_events WHERE exam_id = ? AND action = 'unpublish'").get(firstId) as { count: number };
+    const publishedAfterMalformed = db.prepare("SELECT score_published FROM exams WHERE id = ?").get(firstId) as { score_published: number };
+    ok(malformed.status === 400 && Number(auditsAfterMalformed.count) === Number(auditsBeforeMalformed.count) && publishedAfterMalformed.score_published === 1,
+      `T10h2 混入非法 ID 时整体 400 且不撤回 (实际 ${malformed.status})`);
 
     const teacherPassword = "IntegrityTeacher-2026!";
     const teacherId = Number(db.prepare(
@@ -274,6 +286,22 @@ async function main() {
     });
     const afterAllowed = db.prepare("SELECT score_published FROM exams WHERE id = ?").get(firstId) as { score_published: number };
     ok(allowed.status === 200 && afterAllowed.score_published === 2, `T10k 本班考试可批量撤回 (status=${allowed.status})`);
+  }
+
+  // ── T11: 教师列表默认只给在职账号（班级/权限选择器不带参数），教师管理页显式请求全部 ──
+  {
+    db.prepare(
+      "INSERT INTO users (username, password_hash, name, role_id, teacher_role, subject, is_active) VALUES ('integ-disabled','disabled','停用教师',2,'subject_teacher','数学',0)"
+    ).run();
+    const listedDefault = await (await fetch(`${base}/api/teachers?pageSize=500`, { headers })).json() as { teachers: Array<{ username: string }> };
+    ok(listedDefault.teachers.every((teacher) => teacher.username !== "integ-disabled"),
+      "T11a 默认教师列表不含停用账号");
+    const listedAll = await (await fetch(`${base}/api/teachers?pageSize=500&isActive=all`, { headers })).json() as { teachers: Array<{ username: string }> };
+    ok(listedAll.teachers.some((teacher) => teacher.username === "integ-disabled"),
+      "T11b isActive=all 显式返回停用账号");
+    const listedInactive = await (await fetch(`${base}/api/teachers?pageSize=500&isActive=0`, { headers })).json() as { teachers: Array<{ username: string }> };
+    ok(listedInactive.teachers.length === 1 && listedInactive.teachers[0].username === "integ-disabled",
+      "T11c isActive=0 只返回停用账号");
   }
 
   await new Promise<void>((resolve) => server.close(() => resolve()));

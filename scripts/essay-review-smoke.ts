@@ -88,6 +88,14 @@ try {
     await db.run("INSERT INTO review_assignments (exam_id,block_id,teacher_id,assigned_student_ids,student_count) VALUES (?,?,?,?,1)",
       exam, essayId, teacher, JSON.stringify(ids));
   }
+  // 提交/改票走 HTTP 路由时按题块校验授权（requireGradingScope）：普通作答块也要显式分配，
+  // 不写 assigned_student_ids 表示整块可阅，不改变逐生切片用例。
+  for (const teacher of [a, b]) {
+    await db.run("INSERT INTO review_assignments (exam_id,block_id,teacher_id) VALUES (?,?,?)", exam, normalId, teacher);
+    for (const test of splitCases) {
+      await db.run("INSERT INTO review_assignments (exam_id,block_id,teacher_id) VALUES (?,?,?)", exam, test.id, teacher);
+    }
+  }
   await upsertBlockConfig(exam, "__default__", { reviewMode: 2, scoringMode: "per_question", hasHalfPoint: 1 }, db);
   await db.run("INSERT INTO student_scores(exam_id,student_id,objective_score,subjective_score,total_score) VALUES (?,?,0,0,0)", exam, student);
   const parts = buildLayout(card).pages.flatMap(page => page.blocks.flatMap((block, i) =>
@@ -235,6 +243,18 @@ try {
   const lastOriginal = disputes[0].originalPages.at(-1).imageUrl;
   assert.equal((await request("arbitrator", `/api/review-arbitration/crops/${last.id}/original-pages/999/image`)).status, 404, "不能按页码跨卷读取原卷");
   const resolve = (id: string) => request("arbitrator", `/api/review-arbitration/crops/${id}/resolve`, { questionScores: { 1: 32 } });
+  // 旧单题接口（score）空值不能被当成显式 0 分写成绩；显式 0 才是合法分值。
+  const legacyResolve = (id: string, score: unknown) => request("arbitrator", `/api/review-arbitration/crops/${id}/resolve`, { score });
+  const nullScore = await legacyResolve(last.id, null);
+  assert.equal(nullScore.status, 400, await nullScore.clone().text());
+  assert.equal((await db.get("SELECT final_score,status FROM answer_block_crops WHERE id=?", last.id)).final_score, null, "空分值不写最终分");
+  assert.equal((await db.get("SELECT COUNT(*) AS c FROM question_scores WHERE exam_id=? AND student_id=?", exam, student)).c, 0, "空分值不写逐题成绩");
+  // 显式 0 分要通过分值校验（状态检查之外的独立证据）：同一校验器同时服务弹窗与旧接口。
+  const { validateArbitrationScores } = await import("../src/shared/arbitration");
+  const zeroRule = [{ number: 1, maxScore: 60, step: 1 }];
+  assert.equal(validateArbitrationScores([1], zeroRule, { 1: 0 }).ok, true, "显式 0 分是合法仲裁分值");
+  assert.equal(validateArbitrationScores([1], zeroRule, { 1: null }).ok, false, "题目空值不通过分值校验");
+  assert.equal(validateArbitrationScores([1], zeroRule, null).ok, false, "整体缺省不通过分值校验");
   assert.equal((await resolve(first.id)).status, 409);
   const resolved = await resolve(last.id);
   assert.equal(resolved.status, 200, await resolved.clone().text());
@@ -272,6 +292,68 @@ try {
   }
   await verifyShortTotals(await secondFull.json(), short.id, 6.5);
   assert.deepEqual(await readShortScores(), [{ question_number: 2, score: 5.5, max_score: 5.5 }, { question_number: 3, score: 1, max_score: 3 }]);
+  // 已入库改票（评审 P1）：过阈值的修订票整票拒绝，正式分/逐题分/总分不动；
+  // 相同分数的修订票不触发自动撤回；分数真的变化才更新正式分并按策略撤回公布。
+  {
+    const readShortCrop = () => db.get("SELECT status,final_score,review_round,score_breakdown FROM answer_block_crops WHERE id=?", short.id);
+    const lastVoteVersion = async () => {
+      const votes = JSON.parse((await readShortCrop()).score_breakdown) as Array<{ round: number; reviewedAt: string }>;
+      const last = votes.at(-1)!;
+      return `${last.round}:${last.reviewedAt}`;
+    };
+    const amendShort = async (scores: Array<{ questionNumber: number; scoreType: string; score: number }>) =>
+      request("second", `/api/review/exams/${exam}/block-crops/${short.id}/amend`, { scores, expectedVersion: await lastVoteVersion() });
+    const readStudentMarks = () => db.all("SELECT question_number,score FROM question_scores WHERE exam_id=? AND student_id=? ORDER BY question_number", exam, student);
+    const readStudentTotal = () => db.get("SELECT objective_score,subjective_score,total_score FROM student_scores WHERE exam_id=? AND student_id=?", exam, student);
+    await db.run("INSERT INTO system_settings (`key`, value) VALUES ('auto_unpublish_on_score_change', '1')");
+    await db.run("UPDATE exams SET score_published = 1 WHERE id = ?", exam);
+    const roundBeforeAmend = Number((await readShortCrop()).review_round);
+    const marksBeforeAmend = await readStudentMarks();
+    const totalBeforeAmend = await readStudentTotal();
+    const identical = await amendShort([{ questionNumber: 2, scoreType: "subjective", score: 5.5 }, { questionNumber: 3, scoreType: "subjective", score: 1 }]);
+    assert.equal(identical.status, 200, await identical.clone().text());
+    assert.equal((await identical.json()).finalScore, 6.5);
+    const roundAfterIdentical = Number((await readShortCrop()).review_round);
+    assert.equal(roundAfterIdentical, roundBeforeAmend + 1, "相同分数的修订票按改票追加一轮");
+    assert.equal((await db.get("SELECT score_published FROM exams WHERE id=?", exam)).score_published, 1, "总分未变化时不自动撤回公布");
+    assert.equal((await db.get("SELECT COUNT(*) AS c FROM exam_publish_events WHERE exam_id=?", exam)).c, 0, "总分未变化时不写撤回审计");
+    // 该块未显式设阈值，建行默认 2：3 分对 6.5 分差 3.5 过阈值。
+    const disputedAmend = await amendShort([{ questionNumber: 2, scoreType: "subjective", score: 2 }, { questionNumber: 3, scoreType: "subjective", score: 1 }]);
+    assert.equal(disputedAmend.status, 422, await disputedAmend.clone().text());
+    assert.match((await disputedAmend.json()).message, /争议/);
+    const afterReject = await readShortCrop();
+    assert.equal(afterReject.status, "reviewed", "被拒的改票不把已批卷推入争议");
+    assert.equal(afterReject.final_score, 6.5, "被拒的改票保留旧正式分");
+    assert.equal(Number(afterReject.review_round), roundAfterIdentical, "被拒的改票不追加票");
+    assert.deepEqual(await readStudentMarks(), marksBeforeAmend, "被拒的改票不写逐题成绩");
+    assert.deepEqual(await readStudentTotal(), totalBeforeAmend, "被拒的改票不动学生总分");
+    // 阈值内（6.5 对 8.5，分差 2 ≤ 2）：逐题取整后 5.5 + ceil(2) = 7.5。
+    const changedAmend = await amendShort([{ questionNumber: 2, scoreType: "subjective", score: 5.5 }, { questionNumber: 3, scoreType: "subjective", score: 3 }]);
+    assert.equal(changedAmend.status, 200, await changedAmend.clone().text());
+    assert.equal((await changedAmend.json()).finalScore, 7.5);
+    assert.equal((await db.get("SELECT total_score FROM student_scores WHERE exam_id=? AND student_id=?", exam, student)).total_score, 39.5, "阈值内改票写回新的正式总分");
+    assert.equal((await db.get("SELECT score_published FROM exams WHERE id=?", exam)).score_published, 0, "分数真的变化时按策略撤回公布");
+    assert.deepEqual(await db.all("SELECT action,reason FROM exam_publish_events WHERE exam_id=?", exam), [{ action: "unpublish", reason: "网阅评分自动撤回" }]);
+    // 评审 P1：总分相同、逐题正式分互换同样是成绩变更，也必须按策略撤回。
+    // 用 half 取整 + 允许半分，才能构造「各题互换、总分不变」的合法修订票。
+    await upsertBlockConfig(exam, normalId, { rounding: "half", reviewMode: 2, scoringMode: "per_question", hasHalfPoint: 1 }, db);
+    await db.run("UPDATE exams SET score_published = 1 WHERE id = ?", exam);
+    await db.run("DELETE FROM exam_publish_events WHERE exam_id = ?", exam);
+    const swapSetup = await amendShort([{ questionNumber: 2, scoreType: "subjective", score: 4.5 }, { questionNumber: 3, scoreType: "subjective", score: 3 }]);
+    assert.equal(swapSetup.status, 200, await swapSetup.clone().text());
+    assert.equal((await swapSetup.json()).finalScore, 7);
+    assert.equal((await db.get("SELECT total_score FROM student_scores WHERE exam_id=? AND student_id=?", exam, student)).total_score, 39);
+    await db.run("UPDATE exams SET score_published = 1 WHERE id = ?", exam);
+    await db.run("DELETE FROM exam_publish_events WHERE exam_id = ?", exam);
+    const swapped = await amendShort([{ questionNumber: 2, scoreType: "subjective", score: 5.5 }, { questionNumber: 3, scoreType: "subjective", score: 2 }]);
+    assert.equal(swapped.status, 200, await swapped.clone().text());
+    assert.equal((await swapped.json()).finalScore, 7, "总分不变但逐题分互换");
+    assert.equal((await db.get("SELECT total_score FROM student_scores WHERE exam_id=? AND student_id=?", exam, student)).total_score, 39, "学生总分不变");
+    assert.equal((await db.get("SELECT score_published FROM exams WHERE id=?", exam)).score_published, 0, "逐题正式分变化同样按策略撤回公布");
+    assert.deepEqual(await db.all("SELECT action,reason FROM exam_publish_events WHERE exam_id=?", exam), [{ action: "unpublish", reason: "网阅评分自动撤回" }]);
+    await upsertBlockConfig(exam, normalId, { rounding: "ceil", reviewMode: 2, scoringMode: "per_question", hasHalfPoint: 0 }, db);
+    await db.run("DELETE FROM system_settings WHERE `key`='auto_unpublish_on_score_change'");
+  }
   await upsertBlockConfig(exam, normalId, { reviewMode: 1, scoringMode: "block_total", scoreDistribution: "equal", hasHalfPoint: 0 }, db);
   const submitShortTotal = (total: number) => request("second", `/api/review/exams/${exam}/block-crops/${secondShort.id}/submit`, {
     scores: shortScores, blockTotalScore: total,
@@ -349,7 +431,21 @@ try {
     scores: [{ questionNumber: 1, score: 0, scoreType: "subjective" }] }, db);
   assert.equal(finished.finalScore, 45);
   assert.equal((await pool()).reviewedCount, 2);
-  console.log(`${db.dialect}: ${parts.length} ordered panels, incomplete receipt and files, late first page, legacy claim, student renumbering and reuse, ambiguous replay, inherited half-point vote 20.5, invalid draft rejected with claim and votes retained, ceil double review 5.5 + 1 = 6.5, block full mark 8.5, sparse double reviews 1.5 + 1.5 + 1 = 4, unreachable totals return 422 with claims and votes retained, arbitration 32, latest import 45`);
+  // 排名/百分位批量写回（评审 P1 回归）：绑定参数按 SQL 分组顺序，两名学生逐行断言。
+  // 交错绑定会让第二行名次保持旧值、百分位被写成名次。
+  const { recomputeExamRankings } = await import("../src/server/services/rankingUpdate");
+  const rankExam = Number((await db.run("INSERT INTO exams(name,card_id,exam_mode,status) VALUES (?,?,'quiz','grading')", "排名绑定", card.id)).lastInsertRowid);
+  await db.run("INSERT INTO student_scores(exam_id,student_id,objective_score,subjective_score,total_score,`rank`,percentile) VALUES (?,?,0,0,?,99,99)", rankExam, student, 90);
+  await db.run("INSERT INTO student_scores(exam_id,student_id,objective_score,subjective_score,total_score,`rank`,percentile) VALUES (?,?,0,0,?,99,99)", rankExam, other, 80);
+  const rankRecalc = await recomputeExamRankings(db, rankExam);
+  assert.equal(rankRecalc.rankingsRecalculated, true);
+  const ranked = await db.all("SELECT student_id,total_score,`rank`,percentile FROM student_scores WHERE exam_id=? ORDER BY student_id", rankExam) as Array<{ student_id: number; total_score: number; rank: number; percentile: number }>;
+  assert.deepEqual(
+    ranked.map(row => [Number(row.student_id), row.total_score, row.rank, row.percentile]),
+    [[student, 90, 1, 100], [other, 80, 2, 0]],
+    "两名学生逐行：名次 1/2、百分位 100/0"
+  );
+  console.log(`${db.dialect}: ${parts.length} ordered panels, incomplete receipt and files, late first page, legacy claim, student renumbering and reuse, ambiguous replay, inherited half-point vote 20.5, invalid draft rejected with claim and votes retained, ceil double review 5.5 + 1 = 6.5, block full mark 8.5, sparse double reviews 1.5 + 1.5 + 1 = 4, unreachable totals return 422 with claims and votes retained, arbitration 32, latest import 45, amendment identical keeps publish / disputed rejected / changed unpublishes, ranking binding 1/2 pct 100/0`);
 } finally {
   server.close();
   await once(server, "close");

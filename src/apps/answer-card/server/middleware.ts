@@ -844,7 +844,23 @@ export async function canGradeBlock(
 ): Promise<boolean> {
   if (!user) return false;
   const permitted = await getPermittedBlocks(user, examId, db);
-  return permitted === null || permitted.includes(blockId);
+  if (permitted === null || permitted.includes(blockId)) return true;
+  const teacherId = (user as { id?: number }).id;
+  if (!teacherId) return false;
+  // 兼容回退按「该题块」判定（与 #246 前的正向授权一致）：该块没有任何分配记录，
+  // 且该教师完全未配置权限矩阵 → 旧部署放行。不能拿整场考试的分配情况一刀切，
+  // 否则同场另一个题块有分配时，其它未分配题块会被误拦。
+  const anyAssignment = await db.get(
+    "SELECT 1 FROM review_assignments WHERE exam_id = ? AND block_id = ? LIMIT 1",
+    examId, blockId
+  );
+  if (anyAssignment) return false;
+  if (!(await hasTable(db, "teacher_permissions"))) return true;
+  const anyPermRow = await db.get(
+    "SELECT 1 FROM teacher_permissions WHERE teacher_id = ? LIMIT 1",
+    teacherId
+  );
+  return !anyPermRow;
 }
 
 /**

@@ -30,7 +30,15 @@ card.bodyBlocks = [{ id: "flow_q", type: "objective", title: "选择题", questi
   optionCount: 4, mode: "single", scorePerQuestion: 5, answerKey: { "1": ["A"] }, density: "normal" }];
 await new CardRepository().createCard(card);
 await new CardRepository().updateCard(card);
-const version = cardFingerprint((await new CardRepository().findById(card.id))!);
+const savedCard = (await new CardRepository().findById(card.id))!;
+const version = cardFingerprint(savedCard);
+const { buildLayout } = await import("../src/shared/layout");
+const flowPage = buildLayout(savedCard).pages.find(page => page.pageNumber === 1)!;
+const flowBlock = flowPage.blocks.find(block => (block as { blockId?: string }).blockId === "flow_q") as
+  | { frameRect?: { x: number; y: number; width: number; height: number }; rect: { x: number; y: number; width: number; height: number } }
+  | undefined;
+if (!flowBlock) throw new Error("crop-staging 夹具：布局页上缺少 flow_q 题块");
+const flowRect = flowBlock.frameRect ?? flowBlock.rect;
 const key = "isolated-crop-staging-smoke";
 const { hashSecret } = await import("../src/server/lib/field-crypto");
 await db.run("INSERT INTO api_keys (name,api_key,scope,is_active) VALUES (?,?,?,1)", "crop-staging-test", hashSecret(key), "scanner");
@@ -47,7 +55,9 @@ const pagePng = await sharp({ create: { width: 24, height: 24, channels: 3, back
 const cropPng = await sharp({ create: { width: 12, height: 12, channels: 3, background: { r: 20, g: 40, b: 80 } } }).png().toBuffer();
 const recognition = { status: "ok", pageNumber: 1,
   identity: { status: "verified", code: "QR_VERIFIED", cardId: card.id, pageNumber: 1 },
-  studentId: { status: "ok", value: "91001" }, questions: [], subjectiveQuestions: [],
+  studentId: { status: "ok", value: "91001" },
+  // 上传的识别结果必须覆盖版式里的客观题，否则复用缓存时无法保证逐题数据完整。
+  questions: [{ questionNumber: 1, selectedOptions: ["A"], confidence: 1 }], subjectiveQuestions: [],
   geometry: { imageWidth: 24, imageHeight: 24, imageToLayout: [1,0,0,0,1,0,0,0,1], layoutToImage: [1,0,0,0,1,0,0,0,1] },
 };
 
@@ -101,9 +111,9 @@ try {
     blockTitle: "选择题",
     blockType: "objective",
     pageNumber: 1,
-    segmentIndex: 0,
+    segmentIndex: 1,
     questionNumbers: [1],
-    rect: { x: 0, y: 0, width: 10, height: 10 },
+    rect: flowRect,
     widthPx: 12,
     heightPx: 12,
     dpi: 300,
@@ -132,14 +142,15 @@ try {
   const cropOk = new FormData();
   cropOk.append("crops", new Blob([cropPng], { type: "image/png" }), "crop.png");
   cropOk.append("manifest", JSON.stringify([{
-    blockId: "flow_q", blockTitle: "选择题", blockType: "objective", pageNumber: 1, segmentIndex: 0,
-    questionNumbers: [1], rect: { x: 0, y: 0, width: 10, height: 10 }, widthPx: 12, heightPx: 12, dpi: 300,
+    blockId: "flow_q", blockTitle: "选择题", blockType: "objective", pageNumber: 1, segmentIndex: 1,
+    questionNumbers: [1], rect: flowRect, widthPx: 12, heightPx: 12, dpi: 300,
     fileName: "crop.png",
   }]));
-  assert.equal((await request(
+  const cropRetry = await request(
     `/api/scanner/upload/sessions/${remote.sessionId}/pages/${remote.uploadTokens[0]}/crops`,
     { method: "POST", body: cropOk },
-  )).status, 200);
+  );
+  assert.equal(cropRetry.status, 200, await cropRetry.clone().text());
   const revision = () => db.get<{ correction_revision: number | null }>(
     "SELECT correction_revision FROM answer_block_crops WHERE source_record_id=?", remote.uploadTokens[0]);
   assert.equal((await revision())!.correction_revision, null, "legacy clients cannot certify a crop for cache reuse");

@@ -21,7 +21,7 @@ function stripHash<T extends { password_hash?: string }>(user: T): Omit<T, "pass
   return rest;
 }
 
-/** GET /api/teachers — 教师列表，默认包含停用教师，可按在职状态筛选。 */
+/** GET /api/teachers — 教师列表：默认仅在职；isActive=all 返回全部（教师管理页显式请求），0/1/true/false 按状态筛选。 */
 router.get("/", async (req: Request, res: Response) => {
   const page = req.query.page === undefined ? 1 : Number(req.query.page);
   const pageSize = req.query.pageSize === undefined ? 50 : Number(req.query.pageSize);
@@ -31,11 +31,14 @@ router.get("/", async (req: Request, res: Response) => {
   }
   const keyword = typeof req.query.keyword === "string" ? req.query.keyword.trim().slice(0, 100) : undefined;
   const rawStatus = typeof req.query.isActive === "string" ? req.query.isActive : undefined;
-  if (rawStatus !== undefined && !["0", "1", "true", "false"].includes(rawStatus)) {
-    res.status(400).json({ message: "isActive 仅支持 0、1、true 或 false" });
+  if (rawStatus !== undefined && !["0", "1", "true", "false", "all"].includes(rawStatus)) {
+    res.status(400).json({ message: "isActive 仅支持 0、1、true、false 或 all" });
     return;
   }
-  const isActive = rawStatus === undefined ? undefined : rawStatus === "1" || rawStatus === "true";
+  // 共享默认只给在职教师：班级、权限等选择器不传该参数，停用账号不该出现在可分配列表里。
+  const isActive: boolean | "all" | undefined = rawStatus === "all"
+    ? "all"
+    : rawStatus === undefined ? undefined : rawStatus === "1" || rawStatus === "true";
 
   const { teachers, total } = await userRepo.listTeachers({ keyword, page, pageSize, isActive });
   res.json({ teachers: teachers.map(stripHash), total, page, pageSize });

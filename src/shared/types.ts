@@ -1776,6 +1776,7 @@ export interface ReviewTraceItem {
   studentId: number;
   studentName: string;
   studentNumber: string;
+  blockId: string;
   blockTitle: string;
   rounds: ReviewRoundDetail[];
   finalScore: number | null;

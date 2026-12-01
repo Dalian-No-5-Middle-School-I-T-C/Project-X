@@ -4,7 +4,7 @@ import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import sharp from "sharp";
 import { startScannerFlowFixture } from "./scanner-upload-flow-fixture";
-import { cardFingerprint } from "../src/shared/cardVersion";
+import { cardFingerprint, layoutFingerprint } from "../src/shared/cardVersion";
 import { correctionCells, toggleCorrectionCell, type CorrectionDocument } from "../src/shared/scanCorrection";
 
 const fixture = await startScannerFlowFixture(0,"127.0.0.1",{scoreEditing:true,localScanner:true});
@@ -242,7 +242,18 @@ try {
   assert.equal((await items()).length,0,"unselected ordinary papers stay out of exception list after partial save");
   const complete = await fetch(`${fixture.baseUrl}/api/scanner/upload/sessions/${session.id}/complete`,{method:"POST",headers:{"X-Api-Key":info.key,"Content-Type":"application/json"},body:"{}"});
   assert.equal(complete.status,409); assert.equal((await complete.json()).code,"SESSION_CARD_VERSION_UNKNOWN");
+  // v72 起版式指纹与判分版本分开：旧混合哈希对不上时，逐页证据全部核验通过才允许升级，
+  // 证据不足则仍判「版本已变化」——先把一页识别凭据破坏，必须被拒。
   await db.run("UPDATE twain_scan_sessions SET card_version=?,version_source='upload' WHERE id=?","0".repeat(24),session.id);
+  const guardRow = await db.get<{source_id:string;recognition_json:string}>(
+    "SELECT source_id,recognition_json FROM scan_correction_pages WHERE source_type='twain_scan_record' AND source_id IN (SELECT id FROM twain_scan_records WHERE session_id=?) LIMIT 1",
+    session.id)!;
+  await db.run("UPDATE scan_correction_pages SET recognition_json='null' WHERE source_type='twain_scan_record' AND source_id=?",guardRow.source_id);
   await assert.rejects(sessionCorrection(card,session.id,"0",true),/版本已变化/);
+  await db.run("UPDATE scan_correction_pages SET recognition_json=? WHERE source_type='twain_scan_record' AND source_id=?",guardRow.recognition_json,guardRow.source_id);
+  const upgradedDoc = await sessionCorrection(card,session.id,"0",true);
+  assert(upgradedDoc.pages.length > 0, "旧版混合哈希在证据核验通过后按版式指纹升级");
+  assert.equal((await db.get<{layout_fingerprint:string}>("SELECT layout_fingerprint FROM twain_scan_sessions WHERE id=?",session.id))!.layout_fingerprint,
+    layoutFingerprint(card), "升级写入的是当前答题卡的版式指纹");
   console.log(`PASS legacy correction (${db.dialect}): v63 upgrade, signed recovery, saved-paper re-verification and authorization, stale source/receipt rejection, grade preservation, ordinary pending exclusion, resolved duplicate retention and unknown-session upload guard`);
 } finally { await fixture.close(); }

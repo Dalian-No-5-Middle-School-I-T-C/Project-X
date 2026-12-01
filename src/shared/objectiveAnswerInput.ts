@@ -45,7 +45,9 @@ export function parseObjectiveAnswerBlock(block: ObjectiveBlock, text: string): 
   if (lines.length === 1 && definitions.length > 0 && definitions.every((definition) => definition.mode === "single")) {
     chunks = Array.from(lines[0].replace(/[\s,，、;；]+/g, ""));
   } else if (lines.length === 1 && definitions.length > 1) {
-    chunks = lines[0].split(/[,，、;；]+|\s+(?=[A-H](?:[,，、;；\s]|$))/).map((chunk) => chunk.trim()).filter(Boolean);
+    // 空白后允许出现连续多个字母（如「AC BD」两题，或一题内「AC,BD」）；
+    // 只认单字母会把 AC BD 粘成 ACBD，第二题被判成缺答。
+    chunks = lines[0].split(/[,，、;；]+|\s+(?=[A-H]+(?:[,，、;；\s]|$))/).map((chunk) => chunk.trim()).filter(Boolean);
   } else {
     chunks = lines;
   }
@@ -100,6 +102,21 @@ export function applyObjectiveMultipleScoringRule(block: ObjectiveBlock, rule: O
       wrongOrExtraScore: rule.wrongOrExtraScore ?? 0
     };
   }
+}
+
+/** 取整卡范围内第一个未占用题号：跳过本块已占用（taken）与其他题块的冲突编号。 */
+export function nextFreeQuestionNumber(
+  card: AnswerCard,
+  excludedBlockId: string,
+  from: number,
+  taken: Iterable<number> = []
+): number {
+  const used = new Set(taken);
+  let candidate = Math.max(1, Math.trunc(Number.isFinite(from) ? from : 1));
+  while (used.has(candidate) || findQuestionNumberConflicts(card, excludedBlockId, [candidate]).length > 0) {
+    candidate += 1;
+  }
+  return candidate;
 }
 
 /** 整卡题号冲突检查；主观题号按有效正整数口径参与。 */

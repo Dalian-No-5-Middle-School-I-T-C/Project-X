@@ -18,7 +18,9 @@ type VersionedSession = {
 };
 
 export function needsCorrectionProvenance(session: VersionedSession) {
-  return !session.layout_fingerprint || session.version_source === "legacy_verified";
+  // 没有版式指纹时，服务端原来记录的 card_version 仍按旧口径放行（与 v72 前一致）；
+  // 只有「完全没有版本」或「调用方自报后被升级」的会话才要求逐页重新核验。
+  return (!session.layout_fingerprint && !session.card_version) || session.version_source === "legacy_verified";
 }
 
 function parseJson(raw: unknown): any {
@@ -138,9 +140,12 @@ export async function upgradeSessionLayoutVersions(db: DbAdapter, card: AnswerCa
     }
     return;
   }
-  const trustedUpload = session.version_source === "upload" && session.card_version === cardFingerprint(card);
+  // 服务端在识别/建会话时记下的 card_version 与当前卡全量哈希相等 = 卡内容确实没变；
+  // 只有历史未知（legacy）或调用方自报升级（legacy_verified）的版本不能凭它放行。
+  const trustedVersionSource = !["legacy", "legacy_verified"].includes(session.version_source);
+  const trustedUpload = trustedVersionSource && session.card_version === cardFingerprint(card);
   if (!trustedUpload) await verifySessionLayoutEvidence(db, card, sessionId);
-  const source = trustedUpload ? "upload" : "layout_verified";
+  const source = trustedUpload ? (session.version_source === "upload" ? "upload" : "layout_verified") : "layout_verified";
   await db.run(
     "UPDATE twain_scan_sessions SET layout_fingerprint=?,grading_version=?,version_source=? WHERE id=?",
     geometry, grading, source, sessionId,
@@ -218,9 +223,8 @@ export async function hasCorrectionProvenance(db: DbAdapter, card: AnswerCard, s
   return await correctionProvenanceState(db, card, sourceId) === "valid";
 }
 
-export function requiresCorrectionPageProvenance(card: AnswerCard, session: VersionedSession): boolean {
-  // 旧库当前完整混合哈希相等仍证明卡内容未变；但绝不把它写入或当作 layout_fingerprint。
-  return needsCorrectionProvenance(session) && session.card_version !== cardFingerprint(card);
+export function requiresCorrectionPageProvenance(session: VersionedSession): boolean {
+  return needsCorrectionProvenance(session);
 }
 
 export function assertCorrectionSessionVersion(card: AnswerCard, session: VersionedSession | null | undefined): asserts session is VersionedSession {
@@ -231,7 +235,7 @@ export async function assertCorrectionGroupVersion(db: DbAdapter, card: AnswerCa
   session: VersionedSession | null | undefined, sourceIds: string[]) {
   assertCorrectionSessionVersion(card, session);
   const fingerprints: string[] = [];
-  const required = requiresCorrectionPageProvenance(card, session);
+  const required = requiresCorrectionPageProvenance(session);
   if (required && !sourceIds.length) throw new Error("原卷不存在，请刷新");
   for (const id of sourceIds) {
     const page = await db.get<{ layout_fingerprint: string | null; layout_json: string; recognition_json: string }>(

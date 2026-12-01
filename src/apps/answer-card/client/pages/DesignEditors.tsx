@@ -107,6 +107,7 @@ import {
   applyObjectiveAnswerPreview,
   applyObjectiveMultipleScoringRule,
   findQuestionNumberConflicts,
+  nextFreeQuestionNumber,
   shiftObjectiveQuestionStart,
 } from "../../../../shared/objectiveAnswerInput";
 
@@ -411,14 +412,19 @@ export function ObjectiveEditor({ block, card, onChange }: {
                       objective.questions = normalized.slice(0, nextCount);
                     } else {
                       const toAdd = nextCount - normalized.length;
-                      const startNum = (objective.questionStart ?? 1) + normalized.length;
+                      let candidate = nextFreeQuestionNumber(card, block.id,
+                        (objective.questionStart ?? 1) + normalized.length,
+                        normalized.map((question) => question.questionNumber));
                       for (let i = 0; i < toAdd; i++) {
+                        candidate = nextFreeQuestionNumber(card, block.id, candidate,
+                          normalized.map((question) => question.questionNumber));
                         normalized.push({
-                          questionNumber: startNum + i,
+                          questionNumber: candidate,
                           mode: objective.mode,
                           optionCount: objective.optionCount,
                           score: objective.scorePerQuestion,
                         });
+                        candidate += 1;
                       }
                       objective.questions = normalized;
                     }
@@ -434,7 +440,8 @@ export function ObjectiveEditor({ block, card, onChange }: {
         <Button
           type="button" variant="outline" size="sm"
           onClick={() => {
-            const next = Math.max(...questions, 0) + 1;
+            // 新增题号必须在整卡范围内唯一：只按本块最大值 +1 会和后面的主观题/客观题撞号。
+            const next = nextFreeQuestionNumber(card, block.id, Math.max(...questions, 0) + 1, questions);
             onChange((draft) => {
               const objective = draft as ObjectiveBlock;
               objective.questions = normalizeObjectiveQuestions(objective);

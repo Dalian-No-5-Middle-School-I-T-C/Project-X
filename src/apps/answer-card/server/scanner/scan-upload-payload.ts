@@ -286,9 +286,15 @@ async function readScanUploadPayload(recordId: string): Promise<ScanUploadPayloa
     const expectedLayout = buildLayout(card).pages.find((page) => page.pageNumber === correction.layout.pageNumber);
     const session = await adapter.get<{ card_version: string | null; layout_fingerprint: string | null }>(
       "SELECT card_version,layout_fingerprint FROM twain_scan_sessions WHERE id=?", record.session_id);
-    const layoutMatches = correction.layoutFingerprint ? correction.layoutFingerprint === geometry
-      : expectedLayout && stableVersionStringify(correction.layout) === stableVersionStringify(expectedLayout)
-        && Boolean(session?.layout_fingerprint === geometry || session?.card_version === cardFingerprint(card));
+    // 旧行没有版面指纹时的证据：旧版混合哈希等于当前卡（等价于旧实现，内容完全未变），
+    // 或本页版式 JSON 与当前卡一致且会话带可核对凭据。缺一不可，避免按旧卡版式复用缓存。
+    const legacyCardVersionMatches = Boolean(correction.cardVersion) && correction.cardVersion === cardFingerprint(card);
+    const layoutEvidenceMatches = Boolean(expectedLayout)
+      && stableVersionStringify(correction.layout) === stableVersionStringify(expectedLayout)
+      && Boolean(session?.layout_fingerprint === geometry || session?.card_version === cardFingerprint(card));
+    const layoutMatches = correction.layoutFingerprint
+      ? correction.layoutFingerprint === geometry
+      : legacyCardVersionMatches || layoutEvidenceMatches;
     if (!layoutMatches) return null;
 
     const layoutPageNumber = correction.layout.pageNumber;

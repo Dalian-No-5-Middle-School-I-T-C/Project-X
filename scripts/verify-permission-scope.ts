@@ -1172,13 +1172,20 @@ async function main(): Promise<void> {
   ok(cropIdsOf(dCropList).includes("pc-b1-9003") && cropIdsOf(dCropList).includes("pc-b1-9001")
     && !cropIdsOf(dCropList).includes("pc-b1-9002"),
     `D 教师的清单含本人切片 + 跨切片待复核卷，不含无人开评的那份（实际 ${JSON.stringify([...new Set(cropIdsOf(dCropList))])}）`);
-  ok(!aCropList.includes(String(sids["9003"])) && !aCropList.includes("9003"),
+  // 按字段精确判定：响应体里新增的时间戳等数字会误伤裸子串匹配。
+  const listRowsOf = (body: string): Array<{ studentId?: number; studentNumber?: string }> => {
+    try { return (JSON.parse(body) as { rows?: Array<{ studentId?: number; studentNumber?: string }> }).rows ?? []; }
+    catch { return []; }
+  };
+  ok(listRowsOf(aCropList).every((row) => Number(row.studentId) !== sids["9003"] && row.studentNumber !== `S${sids["9003"]}`),
     "A 教师的清单响应体里读不到 D 教师切片学生的学号与学生 ID（横向越权不再只是「看不见图」）");
   const traceA = await get(`/api/review/exams/${examA}/trace?blockId=B1`, tokenA);
   const traceAIds = [...new Set((traceA.body?.data ?? []).map((t: { cropId: string }) => String(t.cropId)))];
   ok(traceA.status === 200 && traceAIds.includes("pc-b1-9001") && !traceAIds.includes("pc-b1-9003")
     && !traceAIds.includes("pc-b1-9002"),
     `阅卷溯源同样按逐生切片收口（实际 ${JSON.stringify(traceAIds)}）`);
+  ok((traceA.body?.data ?? []).every((row: { blockId?: string }) => row.blockId === "B1"),
+    "溯源响应携带 blockId，前端按题块二次过滤不再把行全滤掉");
   const traceD = await get(`/api/review/exams/${examA}/trace?blockId=B1`, tokenD);
   const traceDIds = [...new Set((traceD.body?.data ?? []).map((t: { cropId: string }) => String(t.cropId)))];
   ok(traceDIds.includes("pc-b1-9003") && !traceDIds.includes("pc-b1-9002"),

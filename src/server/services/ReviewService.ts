@@ -43,6 +43,7 @@ type CropRow = {
   block_type: string | null;
   status: string | null;
   claimed_by?: number | null;
+  final_score?: number | null;
 };
 
 async function recomputeStudentTotals(
@@ -659,16 +660,30 @@ async function persistReviewVote(params: ReviewSubmissionParams, db: DbAdapter):
         // Do not persist a partial set if a later question is disputed.
         if (!disputed) {
           finalScore = roundScore(resolvedQuestionScores.reduce((sum, question) => sum + question.score, 0));
+          // 逐题正式分是否真的变化：总分相同但各题互换（改票常见）同样是成绩变更。
+          let formalScoreDetailChanged = crop.final_score == null || Math.abs(Number(crop.final_score) - finalScore) > 1e-9;
           for (const resolved of resolvedQuestionScores) {
+            const prior = await tx.get<{ score: number }>(
+              "SELECT score FROM question_scores WHERE exam_id=? AND student_id=? AND question_number=? AND score_type=?",
+              params.examId, crop.student_id, resolved.item.questionNumber, resolved.item.scoreType
+            );
+            if (!prior || Math.abs(Number(prior.score) - resolved.score) > 1e-9) formalScoreDetailChanged = true;
             await tx.run(upsertSQL, params.examId, crop.student_id, resolved.item.questionNumber, null, crop.block_id, resolved.score, resolved.item.maxScore, resolved.item.scoreType, 1, params.userId, now);
           }
           const totals = await recomputeStudentTotals(tx, params.examId, crop.student_id!);
           totalScore = totals.totalScore;
           formalTotalChanged = totals.changed;
-          // 评审 P1：仅当本轮评阅写下正式分数并重算总分时才视为成绩变更 →
-          // 同一事务内按管理员策略处理公布状态
-          await markScoreMutated(tx, params.examId, params.userId, "review_submit");
+          // 评审 P1：逐题正式分或总分真的变化才视为成绩变更 → 按管理员策略处理公布状态；
+          // 一模一样的修订票不应撤回已公布考试。
+          if (formalScoreDetailChanged || totals.changed) {
+            await markScoreMutated(tx, params.examId, params.userId, "review_submit");
+          }
         }
+      }
+      // 评审 P1：已产生正式分的卷子，改票若把分差推过阈值，会产生「一边争议、一边旧正式分」的分叉。
+      // disputed 时上面的逐题写分被跳过，本事务还没有任何正式分写入，直接整票拒绝并回滚。
+      if (amendment && disputed) {
+        throw new ReviewValidationError("改票后评分差异达到争议阈值，本次改票未保存；如确认原评分有误，请联系管理员走争议处理");
       }
     }
 
@@ -912,6 +927,7 @@ export async function getReviewTrace(
     student_id: number;
     student_name: string;
     student_number: string | null;
+    block_id: string;
     block_title: string | null;
     status: string;
     score_breakdown: string | null;
@@ -960,6 +976,7 @@ export async function getReviewTrace(
       studentId: row.student_id,
       studentName: row.student_name,
       studentNumber: row.student_number ?? "",
+      blockId: row.block_id,
       blockTitle: row.block_title ?? "",
       rounds,
       finalScore: row.final_score,

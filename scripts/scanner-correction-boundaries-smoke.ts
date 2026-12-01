@@ -166,5 +166,38 @@ try {
       assert.equal(reads, refresh, "one whole-session read per refresh");
     }
   } finally { db.all = all; }
-  console.log(`PASS scanner correction boundaries (${db.dialect}): current-version provenance, lock-time source change, re-verification, selected-save rejection/recovery, sibling isolation and concurrent evidence cache`);
+  // 判分规则（答案/分值）变化不改版面指纹：打开订正后规则被改，保存必须按 gradingVersion 拦下。
+  const gradingGuard = await createSession("grading version guard");
+  const guardRecord = await addPage(gradingGuard.id, "91008");
+  await processScannerSession(card, gradingGuard.id, "validate");
+  await correction.storeCorrectionPage(card, "twain_scan_record", guardRecord.id, recognition("91008"));
+  const guardDoc = await correction.sessionCorrection(card, gradingGuard.id, "0", false);
+  const changedCard = (await new CardRepository().findById(card.id))!;
+  const objectiveIndex = changedCard.bodyBlocks.findIndex(block => block.type === "objective");
+  assert(objectiveIndex >= 0, "夹具必须有客观题块");
+  const originalBlockJson = JSON.stringify(changedCard.bodyBlocks[objectiveIndex]);
+  const mutableBlock = changedCard.bodyBlocks[objectiveIndex] as {
+    answerKey?: Record<string, string[]>;
+    questions?: Array<{ questionNumber: number; answerKey?: string[] }>;
+  };
+  const flippedKey = mutableBlock.answerKey?.["1"]?.[0] === "B" ? ["A"] : ["B"];
+  mutableBlock.answerKey = { ...(mutableBlock.answerKey ?? {}), "1": flippedKey };
+  for (const question of mutableBlock.questions ?? []) {
+    if (question.questionNumber === 1) question.answerKey = [...flippedKey];
+  }
+  await new CardRepository().updateCard(changedCard);
+  try {
+    await assert.rejects(
+      correction.saveSessionCorrection(card, gradingGuard.id, "0", edits(guardDoc), null, false),
+      /判分规则已变化/,
+    );
+  } finally {
+    const restoredCard = (await new CardRepository().findById(card.id))!;
+    const restoredIndex = restoredCard.bodyBlocks.findIndex(block => block.type === "objective");
+    if (restoredIndex >= 0) {
+      restoredCard.bodyBlocks[restoredIndex] = JSON.parse(originalBlockJson);
+      await new CardRepository().updateCard(restoredCard);
+    }
+  }
+  console.log(`PASS scanner correction boundaries (${db.dialect}): current-version provenance, lock-time source change, re-verification, selected-save rejection/recovery, sibling isolation, concurrent evidence cache and grading-version guard`);
 } finally { await fixture.close(); }
