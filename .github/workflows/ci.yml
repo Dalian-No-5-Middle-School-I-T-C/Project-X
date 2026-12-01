@@ -58,6 +58,14 @@ jobs:
       - name: Console build-info panel mounted regression
         run: npm run verify:console-build-info-ui
 
+      # Issue #321 自动更新选项：真实发布服务器 + 真 Express + 真 SQLite，验权限门、开关落库、限流与联网闸门。
+      - name: Update check service and route regression
+        run: npm run verify:update-check
+
+      # 同一件事的渲染结果：四种状态各自说什么、缺依据是否留「—」、点按钮是否真发请求。
+      - name: Update check card mounted regression
+        run: npm run verify:update-check-ui
+
       - name: Core logic verify suite
         run: npm run verify:core-logic
 
