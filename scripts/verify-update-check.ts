@@ -143,6 +143,34 @@ section("结论判定与落库往返");
   ok(sameSide?.state === "current", "两侧版本号相等时按版本判为已是最新，照抄记录里的 available");
   ok(normalizeUpdateStatus({ ...roundTrip, latestVersion: null }) === null, "声称发现新版本却没有最新版本号时判为没有可用记录");
   ok(normalizeUpdateStatus({ ...roundTrip, currentVersion: "0.0.0" }) === null, "本机版本是兜底值时整条记录不可用，不显示成结论");
+
+  // 装完新包重启：落库结论里的本机版本还是旧的，界面不能继续喊「有可用新版本 2.8.0」
+  const afterUpgrade = shared.reconcileStatusWithInstalled(
+    { ...roundTrip, state: "available", currentVersion: "2.7.1", latestVersion: "2.8.0" },
+    "2.8.0"
+  );
+  ok(afterUpgrade.state === "current", "本机已升到发布版本时结论自动改口为已是最新");
+  ok(afterUpgrade.currentVersion === "2.8.0", "重算时把本机版本换成运行期的真实值");
+  const stillBehind = shared.reconcileStatusWithInstalled(
+    { ...roundTrip, state: "available", currentVersion: "2.7.1", latestVersion: "2.8.0" },
+    "2.7.5"
+  );
+  ok(stillBehind.state === "available" && stillBehind.latestVersion === "2.8.0", "仍落后于最新发布时保持「发现新版本」，不一律作废");
+  const noVersion = shared.reconcileStatusWithInstalled(
+    { ...roundTrip, state: "available", currentVersion: "2.7.1", latestVersion: "2.8.0" },
+    null
+  );
+  ok(noVersion.state === "unavailable" && String(noVersion.reason).includes("本机版本已变化"), "运行期反而判不出版本时说结论作废，不拿旧结论接着展示");
+  ok(shared.reconcileStatusWithInstalled({ ...roundTrip, state: "unchecked", checkedAt: null }, "2.8.0").state === "unchecked", "没有结论时重算不无中生有");
+
+  // 随包文件名要落库，不封顶就会顶爆记录上限、让新鲜度闸门失效
+  const manyAssets = normalizeLatestRelease({
+    tag_name: "v2.8.0",
+    assets: Array.from({ length: 60 }, (_unused, i) => ({ name: `pkg-${i}-${"y".repeat(400)}` })),
+  });
+  ok(manyAssets!.assetNames.length <= 12, `资产名数量被封顶（实际 ${manyAssets!.assetNames.length}）`);
+  ok(manyAssets!.assetNames.every((n) => n.length <= 120), "单个资产名长度被截断");
+  ok(JSON.stringify(manyAssets).length < 16 * 1024, "一条归一化后的发布记录远小于落库上限");
 }
 
 // ── 3b. 本机版本的取用布局 ───────────────────────────────
@@ -274,11 +302,18 @@ try {
   const anon = await fetch(`${base}/api/app/update/status`);
   ok(anon.status === 401, `未登录读取更新状态被拒（${anon.status}）`);
   const teacherStatus = await fetch(`${base}/api/app/update/status`, { headers: teacherHeaders });
-  const teacherBody = await teacherStatus.json() as { ok: boolean; enabled: boolean; status: { state: string }; installed: { version: string | null } };
-  ok(teacherStatus.status === 200 && teacherBody.ok === true, "教师登录可读自己的更新状态（扫描端免登录同理）");
-  ok(teacherBody.enabled === false, "开关默认关闭：未经管理员同意不让生产实例主动连外网");
-  ok(teacherBody.status.state === "unchecked", "没有检查记录时状态是「尚未检查」");
-  ok(teacherBody.installed.version === installedVersion.version, "接口回的本机版本与运行期读到的同一个来源");
+  ok(teacherStatus.status === 403, `教师读不到部署版本信息（${teacherStatus.status}）——与 /api/admin/console/build 同一口径`);
+
+  // 扫描端的真实形态：免登录单机模式下没有登录身份，这条必须放行，否则卡片在扫描端是空的。
+  const { setAuthEnforced } = await import("../src/apps/answer-card/server/middleware");
+  setAuthEnforced(false);
+  const standalone = await fetch(`${base}/api/app/update/status`);
+  const standaloneBody = await standalone.json() as { ok: boolean; enabled: boolean; status: { state: string }; installed: { version: string | null } };
+  ok(standalone.status === 200 && standaloneBody.ok === true, "免登录单机模式下扫描端读本机结论放行");
+  ok(standaloneBody.enabled === false, "开关默认关闭：未经管理员同意不让生产实例主动连外网");
+  ok(standaloneBody.status.state === "unchecked", "没有检查记录时状态是「尚未检查」");
+  ok(standaloneBody.installed.version === installedVersion.version, "接口回的本机版本与运行期读到的同一个来源");
+  setAuthEnforced(true);
 
   const teacherCheck = await fetch(`${base}/api/app/update/check`, { method: "POST", headers: teacherHeaders });
   ok(teacherCheck.status === 403, `教师触发检查被权限挡下（${teacherCheck.status}）`);
@@ -329,8 +364,11 @@ try {
   const storedRow = await getMysqlDb().get<{ value: string }>("SELECT value FROM system_settings WHERE `key` = ?", "update_check_last_result");
   ok(Boolean(storedRow?.value), "检查结论落库（重启后仍能看到上次结果）");
   ok(JSON.parse(storedRow!.value).latestVersion === nextVersion, "落库内容与接口返回同一结论");
-  ok(!JSON.stringify(firstBody).includes(releaseUrl) && !JSON.stringify(firstBody).includes(`127.0.0.1:${releasePort}`), "响应不回传发布地址与本机端口（脱敏口径与控制台其余端点一致）");
-  ok(!JSON.stringify(firstBody).includes(tmpDir), "响应不含数据目录路径");
+  const firstJson = JSON.stringify(firstBody);
+  ok(!firstJson.includes("127.0.0.1") && !firstJson.includes(String(releasePort)), "响应里不含检查目标的地址与端口（换成泄露真实主机名的字段这条就会红）");
+  // 盘符写法只认 `X:\`：写成 [A-Za-z]:[\\/] 会把 https:// 里的 s:// 也算成路径，假红。
+  ok(!firstJson.includes(tmpDir) && !/[A-Za-z]:\\/.test(firstJson), "响应不含本机目录与盘符路径");
+  ok(!firstJson.includes(releaseUrl), "不回传配置的发布指针原值");
 
   // 连点限流：管理接口不该变成刷 GitHub 的按钮
   const hitsAfterFirst = releaseHits;
@@ -408,6 +446,21 @@ try {
     gate = await service.runScheduledCheck();
     ok(gate.ran === false && releaseHits === hits, "上一次结论还在有效期内时不重复联网（服务频繁重启不会变成反复打外网）");
 
+    /** 覆写落库结论的状态与检查时刻，用来单独演失败退避窗口。 */
+    async function overwriteStored(over: Record<string, unknown>): Promise<void> {
+      const row = await getMysqlDb().get<{ value: string }>("SELECT value FROM system_settings WHERE `key` = ?", "update_check_last_result");
+      await getMysqlDb().run("UPDATE system_settings SET value = ? WHERE `key` = ?", JSON.stringify({ ...JSON.parse(row!.value), ...over }), "update_check_last_result");
+    }
+
+    // 失败结论的退避窗口比正常节奏短：内网恢复后不该再白等 12 小时
+    await overwriteStored({ state: "unavailable", reason: "无法连接发布页（网络不通或被拦截)", checkedAt: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString() });
+    hits = releaseHits;
+    gate = await service.runScheduledCheck();
+    ok(gate.ran === true && releaseHits === hits + 1, "上次是失败结论且已过退避窗口时重查（网络恢复不用等满 12 小时）");
+    hits = releaseHits;
+    gate = await service.runScheduledCheck();
+    ok(gate.ran === false && releaseHits === hits, "刚失败时仍受退避窗口保护，不会每 5 分钟重试一次");
+
     // 脏数据不能把心跳打死：读不懂就当没有结论，重查一次
     await getMysqlDb().run("UPDATE system_settings SET value = ? WHERE `key` = ?", "{不是JSON", "update_check_last_result");
     let threw = false;
@@ -468,7 +521,7 @@ try {
 
     // 未配置指针时回到本仓库的发布页常量
     service.resetUpdateCheckRuntime();
-    const defaultTarget = await fetch(`${base}/api/app/update/status`, { headers: teacherHeaders });
+    const defaultTarget = await fetch(`${base}/api/app/update/status`, { headers: adminHeaders });
     ok(defaultTarget.status === 200, "读取口在指针缺失时仍可用");
 
     // 这一组用例都要指回假发布服务器：上面刚把指针删掉，不指回来就会打到真实 GitHub。
@@ -544,7 +597,12 @@ try {
   } catch {
     // 已经关过一次
   }
-  rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  try {
+    rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  } catch (error) {
+    // Windows 上目录被占用时，清理失败不该顶掉真正的失败原因与汇总行。
+    console.error("[cleanup] 临时目录未删除:", (error as Error).message, tmpDir);
+  }
 }
 
 /** 本机版本 +1 个修订号；用例用它构造「比本机新」的发布，不写死具体版本。 */

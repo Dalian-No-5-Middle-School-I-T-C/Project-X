@@ -72,6 +72,10 @@ export function compareVersions(a: unknown, b: unknown): number | null {
   return left.prerelease < right.prerelease ? -1 : 1;
 }
 
+/** 随包文件名的收录上限：结论要落库，不封顶就会顶爆读取端的记录上限而整条被判为不可用。 */
+export const MAX_ASSET_NAMES = 12;
+export const MAX_ASSET_NAME_CHARS = 120;
+
 /** `GET /repos/{owner}/{repo}/releases/latest` 响应里我们要用的子集。 */
 export type LatestRelease = {
   tag: string;
@@ -131,9 +135,13 @@ export function normalizeLatestRelease(raw: unknown): LatestRelease | null {
   const parts = parseVersion(tag);
   if (!parts) return null;
   const assets = Array.isArray(data.assets) ? data.assets : [];
+  // 随包文件名要落库，所以这里就限死数量与长度：不封顶的话一份异常长的资产清单会让落库结论
+  // 超过读取上限，整条记录被判为「没有结论」，新鲜度闸门随之失效，定时器就会反复联网。
   const assetNames = assets
     .map((asset) => (asset && typeof asset === "object" ? text((asset as Record<string, unknown>).name) : null))
-    .filter((name): name is string => name !== null);
+    .filter((name): name is string => name !== null)
+    .slice(0, MAX_ASSET_NAMES)
+    .map((name) => name.slice(0, MAX_ASSET_NAME_CHARS));
   const version = tag.replace(/^[vV]/, "");
   return {
     tag,
@@ -289,6 +297,30 @@ export function normalizeUpdateStatus(raw: unknown): UpdateStatus | null {
     assetNames: hasRelease ? assetNames : [],
     reason: resolvedState === "current" ? null : text(data.reason),
   };
+}
+
+/**
+ * 用运行期的本机版本复核一遍已存结论（Issue #321 评审）。
+ *
+ * 落库的结论记录的是「检查那一刻的本机版本」。管理员装完新包重启后，12 小时有效期内
+ * 界面会出现「本机版本 2.8.0」与徽标「发现新版本 2.8.0」并列——同一个数字既是被装的版本
+ * 又是待装的版本。这里按当前运行版本重算一次状态，让升级本身就把结论纠正过来，
+ * 不必等到下一次联网。两侧版本都判不出来时保持原样，不猜。
+ */
+export function reconcileStatusWithInstalled(status: UpdateStatus, installedVersion: string | null): UpdateStatus {
+  if (status.state !== "available" && status.state !== "current") return status;
+  if (!status.latestVersion || !status.checkedAt) return status;
+  if (installedVersion && installedVersion === status.currentVersion) return status;
+  const order = compareVersions(installedVersion, status.latestVersion);
+  if (order === null) {
+    // 本机版本现在判得出来了却和记录里的对不上，说明这台实例刚换过包：结论作废比硬留着更诚实。
+    return unavailableUpdateStatus({
+      checkedAt: status.checkedAt,
+      currentVersion: installedVersion,
+      reason: "本机版本已变化，上一次的检查结论不再适用，请重新检查",
+    });
+  }
+  return { ...status, currentVersion: installedVersion, state: order < 0 ? "available" : "current" };
 }
 
 /** 检查失败的原因只带类别，不带目标主机与内网地址（与控制台其余端点的脱敏口径一致）。 */

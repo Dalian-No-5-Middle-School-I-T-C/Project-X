@@ -25,6 +25,7 @@ import {
   emptyUpdateStatus,
   normalizeLatestRelease,
   normalizeUpdateStatus,
+  reconcileStatusWithInstalled,
   resolvedUpdateStatus,
   unavailableUpdateStatus,
   type UpdateStatus,
@@ -40,6 +41,8 @@ export const CHECK_TICK_MS = 5 * 60 * 1000;
 export const CHECK_INTERVAL_HOURS = 12;
 /** 手动检查的最小间隔，防止把管理接口当成刷 GitHub API 的按钮。 */
 export const MANUAL_CHECK_MIN_INTERVAL_MS = 60 * 1000;
+/** 上次检查没拿到结论时的重试窗口，比正常节奏短得多：内网恢复后不必白等 12 小时。 */
+export const FAILED_RETRY_AFTER_HOURS = 1;
 const FETCH_TIMEOUT_MS = 8 * 1000;
 /** releases/latest 的正常响应在几十 KB 量级；超过上限说明指针被指到别处。 */
 const MAX_RESPONSE_BYTES = 256 * 1024;
@@ -115,25 +118,51 @@ async function fetchLatestReleaseOnce(url: string): Promise<{ release: ReturnTyp
   if (Number.isFinite(declared) && declared > MAX_RESPONSE_BYTES) {
     return { release: null, reason: UPDATE_REASON_TOO_LARGE };
   }
-  // 按解码后的字节数判上限：带 content-encoding 时 content-length 是压缩后的大小，
-  // 只看它就能让一份解压后几百 MB 的响应先把内存吃掉再判失败。
-  let raw: ArrayBuffer;
+  // 按解码后的实际字节判上限，而且边读边判：content-length 在压缩或分块传输下要么是被压缩的
+  // 数字、要么干脆没有，等整份进内存再比大小就等于先让这台服务器吃下它。
+  let body: string;
   try {
-    raw = await response.arrayBuffer();
-  } catch {
+    body = await readCappedBody(response, MAX_RESPONSE_BYTES);
+  } catch (error) {
+    if (error instanceof BodyTooLargeError) return { release: null, reason: UPDATE_REASON_TOO_LARGE };
     return { release: null, reason: UPDATE_REASON_NETWORK };
-  }
-  if (raw.byteLength > MAX_RESPONSE_BYTES) {
-    return { release: null, reason: UPDATE_REASON_TOO_LARGE };
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(new TextDecoder("utf-8").decode(raw));
+    parsed = JSON.parse(body);
   } catch {
     return { release: null, reason: UPDATE_REASON_BAD_PAYLOAD };
   }
   const release = normalizeLatestRelease(parsed);
   return release ? { release, reason: null } : { release: null, reason: UPDATE_REASON_BAD_PAYLOAD };
+}
+
+/** 响应体超过上限；与网络失败分开，界面才能说明是「内容过大」而不是「连不上」。 */
+class BodyTooLargeError extends Error {}
+
+async function readCappedBody(response: Response, cap: number): Promise<string> {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    received += value.byteLength;
+    if (received > cap) {
+      await reader.cancel().catch(() => {});
+      throw new BodyTooLargeError("release payload too large");
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(received);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8").decode(merged);
 }
 
 /** 解析不出 origin 时返回 null（此时不做同源核对，交给后续 ok/体积判据兜住）。 */
@@ -166,10 +195,13 @@ export async function getUpdateCheckView(): Promise<UpdateCheckView> {
     readSetting(UPDATE_CHECK_RESULT_KEY),
   ]);
   const installed = readInstalledVersion();
+  const stored = parseStoredStatus(storedRaw);
   return {
     enabled: enabledRaw === "1",
     installed,
-    status: parseStoredStatus(storedRaw) ?? emptyUpdateStatus("尚未检查过新版本"),
+    status: stored
+      ? reconcileStatusWithInstalled(stored, installed.version)
+      : emptyUpdateStatus("尚未检查过新版本"),
   };
 }
 
@@ -240,8 +272,14 @@ export async function runScheduledCheck(intervalHours: number = CHECK_INTERVAL_H
   }
   const stored = await readSetting(UPDATE_CHECK_RESULT_KEY);
   const last = parseStoredStatus(stored);
-  if (last?.checkedAt && Date.now() - new Date(last.checkedAt).getTime() < intervalHours * 60 * 60 * 1000) {
-    return { ran: false, reason: "上次检查仍在有效期内" };
+  if (last?.checkedAt) {
+    // 上次没拿到结论时按更短的窗口重试：内网通了以后不该再白等满 12 小时。
+    const windowHours = last.state === "unavailable"
+      ? Math.min(intervalHours, FAILED_RETRY_AFTER_HOURS)
+      : intervalHours;
+    if (Date.now() - new Date(last.checkedAt).getTime() < windowHours * 60 * 60 * 1000) {
+      return { ran: false, reason: "上次检查仍在有效期内" };
+    }
   }
   await runUpdateCheck({ force: true });
   return { ran: true, reason: null };
@@ -253,7 +291,12 @@ export async function runScheduledCheck(intervalHours: number = CHECK_INTERVAL_H
  * 这台机器就再也查不到新版本了，而界面上看着只是「很久没检查」。
  */
 function parseStoredStatus(stored: string | null): UpdateStatus | null {
-  if (!stored || Buffer.byteLength(stored, "utf8") > MAX_STORED_STATUS_BYTES) return null;
+  if (!stored) return null;
+  if (Buffer.byteLength(stored, "utf8") > MAX_STORED_STATUS_BYTES) {
+    // 不吭声的话，运维只会看到界面一直是「尚未检查」，查不到是这条记录被拒了。
+    console.warn(`[UpdateCheck] 落库的检查结论超过 ${MAX_STORED_STATUS_BYTES} 字节上限，按未检查处理`);
+    return null;
+  }
   try {
     return normalizeUpdateStatus(JSON.parse(stored));
   } catch {

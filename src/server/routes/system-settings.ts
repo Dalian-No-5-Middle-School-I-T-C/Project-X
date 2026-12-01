@@ -60,7 +60,9 @@ router.get(
       const rows = (await getMysqlDb().all(
         "SELECT `key`, value FROM system_settings"
       )) as Array<{ key: string; value: string }>;
-      const settings: Record<string, string> = { auto_unpublish_on_score_change: "0", update_check_enabled: "0" };
+      // 不给 update_check_enabled 补默认值：这一页保存时会把整个 draft 回写，
+      // 掺进一个页面并不渲染的键，就会把别处刚改的开关按本页加载时的样子盖回去。
+      const settings: Record<string, string> = { auto_unpublish_on_score_change: "0" };
       for (const r of rows) settings[r.key] = r.value;
       // 免登录单机模式没有登录身份；清退学生背景需要管理员本人，前端据此隐藏入口。
       res.json({ ok: true, data: settings, authenticated: Boolean(req.user?.id) });

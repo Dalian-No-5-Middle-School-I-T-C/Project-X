@@ -5,13 +5,12 @@
  *
  * 为什么单开一条而不是放进 /api/admin/console：扫描端是免登录单机跑的，
  * 控制台那套 `requirePermission` 在没有登录身份时直接 401，扫描端读不到自己该不该升级。
- * 这里的读取口用 `authMiddleware`（与 `/api/system-settings/public` 同一口径：
- * 强制鉴权时必须有令牌，未强制时放行），触发检查仍然只给管理员。
+ * 这里两条端点都用 `requirePermissionCompat(SYSTEM_MANAGE)`：有登录身份时按权限判，
+ * 没有登录身份且未强制鉴权时放行——与 `/api/system-settings` 的读写同一口径。
  *
  * 返回内容只有版本号、发布时刻、发布页链接和失败原因，不含路径、主机与任何个人信息。
  */
 import { Router } from "express";
-import { authMiddleware } from "../middleware/auth";
 import { PERMISSIONS } from "../auth/permissions";
 import { requirePermissionCompat } from "../../apps/answer-card/server/middleware";
 import { getUpdateCheckView, runUpdateCheck } from "../services/updateCheck";
@@ -19,7 +18,10 @@ import { getUpdateCheckView, runUpdateCheck } from "../services/updateCheck";
 const router = Router();
 
 // GET /api/app/update/status — 当前检查结论与开关状态（不触发联网）
-router.get("/status", authMiddleware, async (_req, res) => {
+// 用 requirePermissionCompat(SYSTEM_MANAGE) 而不是裸 authMiddleware：本机版本与依据属于部署信息，
+// 同等内容的 /api/admin/console/build 就是只给管理员的，学生账号不该从这里读到。
+// compat 版在免登录单机模式（扫描端）下依旧放行，所以扫描端不受影响。
+router.get("/status", requirePermissionCompat(PERMISSIONS.SYSTEM_MANAGE), async (_req, res) => {
   try {
     const view = await getUpdateCheckView();
     res.setHeader("Cache-Control", "no-store");
