@@ -18,7 +18,7 @@ import { markScoreMutated } from "./examPublishEvents";
 import { resolveScannerExam } from "./scannerExam";
 import { analysisCache } from "./analysisCache";
 import { CardRepository } from "../repositories/CardRepository";
-import { assertCorrectionGroupVersion, assertCorrectionPageProvenance, assertCorrectionSessionVersion, correctionProvenanceState, correctionSourceFingerprint, needsCorrectionProvenance, STALE_CORRECTION_PROVENANCE, upgradeSessionLayoutVersions } from "./scanCorrectionProvenance";
+import { assertCorrectionGroupVersion, assertCorrectionPageProvenance, assertCorrectionSessionVersion, correctionProvenanceState, correctionSourceFingerprint, needsCorrectionProvenance, STALE_CORRECTION_PROVENANCE } from "./scanCorrectionProvenance";
 
 export async function storeCorrectionPage(card: AnswerCard, sourceType: CorrectionPage["sourceType"], sourceId: string | number,
   recognition: CombinedRecognitionResult, db = getMysqlDb()) {
@@ -69,15 +69,10 @@ async function loadSessionCorrection(card: AnswerCard, sessionId: string, groupI
   if (savedOwner && !receipt) throw new Error("原卷归属已变化，请重新打开成绩修改");
   const session = await getMysqlDb().get<{card_id:string;card_version:string|null;layout_fingerprint:string|null;version_source:string}>("SELECT card_id,card_version,layout_fingerprint,version_source FROM twain_scan_sessions WHERE id=?",sessionId);
   if (!session) throw new Error("扫描会话不存在");
-  // 打开整卡订正是「按组取两三页」的热路径，受读取预算约束：只有会话已经带着与当前卡一致的
-  // 可信 card_version 时才做廉价升级；需要逐页证据核验的旧会话交给 complete 与逐页恢复流程，
-  // 不在这里整会话扫库，也不因为证据不足而把可打开的卷拦死。
-  const trustedSessionVersion = !["legacy", "legacy_verified"].includes(session.version_source)
-    && session.card_version === cardFingerprint(card);
-  if (!session.layout_fingerprint && trustedSessionVersion) {
-    await upgradeSessionLayoutVersions(getMysqlDb(), card, sessionId);
-    session.layout_fingerprint = layoutFingerprint(card);
-  }
+  // 打开整卡订正是「按组取两三页」的热路径，受读取预算约束：这里不做整会话的版式升级
+  // （升级要逐页核对证据，会把几百行的会话全读一遍）。缺版面指纹的旧会话按下面的
+  // card_version 口径拦下确实被改过的卡，版式指纹由 complete / 识别路径补写，
+  // 每一页的快照与凭据仍各自复核。
   if (session.layout_fingerprint ? session.layout_fingerprint !== layoutFingerprint(card)
     : session.card_version && session.card_version !== cardFingerprint(card)) throw new Error("答题卡版本已变化，请核对原卷版本后重新识别");
   const groupIndex = Number(groupId);

@@ -31,7 +31,7 @@ try {
   const changed = await sharp({ create: { width: 2100, height: 2970, channels: 3, background: "red" } }).png().toBuffer();
   async function createSession(name: string) {
     const session = await store.createSession(card.id, name);
-    await db.run("UPDATE twain_scan_sessions SET card_version=?,version_source='native',status='completed' WHERE id=?", info.version, session.id);
+    await db.run("UPDATE twain_scan_sessions SET card_version=?,version_source='upload',status='completed' WHERE id=?", info.version, session.id);
     return session;
   }
   async function addPage(sessionId: string, number: string, index = 1, confidence = 1) {

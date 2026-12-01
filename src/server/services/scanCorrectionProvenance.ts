@@ -125,7 +125,7 @@ export async function verifySessionLayoutEvidence(
   return true;
 }
 
-/** 显式升级只写经过核验的几何/判分版本，并刷新旧混合哈希产生的恢复凭据。 */
+/** 显式升级只补写会话级的几何/判分版本；页面行留给识别与保存路径在人工核验后写。 */
 export async function upgradeSessionLayoutVersions(db: DbAdapter, card: AnswerCard, sessionId: string): Promise<void> {
   const session = await db.get<VersionedSession>(
     "SELECT card_id,card_version,layout_fingerprint,grading_version,version_source FROM twain_scan_sessions WHERE id=?",
@@ -150,27 +150,10 @@ export async function upgradeSessionLayoutVersions(db: DbAdapter, card: AnswerCa
     "UPDATE twain_scan_sessions SET layout_fingerprint=?,grading_version=?,version_source=? WHERE id=?",
     geometry, grading, source, sessionId,
   );
-  const recordIds = (await db.all<{ id: string }>(
-    "SELECT id FROM twain_scan_records WHERE session_id=?",
-    sessionId,
-  )).map((row) => row.id);
-  if (!recordIds.length) return;
-  const pages = await db.all<{ source_id: string; recovery_fingerprint: string | null }>(
-    `SELECT source_id,recovery_fingerprint FROM scan_correction_pages WHERE source_type=? AND source_id IN (${recordIds.map(() => "?").join(",")})`,
-    "twain_scan_record", ...recordIds,
-  );
-  for (const page of pages) {
-    await db.run(
-      "UPDATE scan_correction_pages SET layout_fingerprint=?,grading_version=? WHERE source_type='twain_scan_record' AND source_id=?",
-      geometry, grading, page.source_id,
-    );
-    if (page.recovery_fingerprint) {
-      await db.run(
-        "UPDATE scan_correction_pages SET recovery_fingerprint=? WHERE source_type='twain_scan_record' AND source_id=?",
-        await correctionSourceFingerprint(db, card, page.source_id), page.source_id,
-      );
-    }
-  }
+  // 这里刻意不碰 scan_correction_pages：恢复凭据哈希覆盖了页面的版式列，顺手补写就得连带
+  // 重签凭据，而本函数只核对图片尺寸与原识别结果，不核对图片内容 —— 换过原图的页会被洗成
+  // 「已核验」。未补写的页面行由各读取处的 layout_json 逐页比对兜底，真正的凭据由
+  // storeCorrectionPage / writePages 在带签名的重新识别之后写入。
 }
 
 /** Bind a server-verified recovery to this page, its corrected marks and its original bytes. */
