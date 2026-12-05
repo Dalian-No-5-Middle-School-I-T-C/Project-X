@@ -355,6 +355,53 @@ async function main(): Promise<void> {
       unpublishEvents.length === 1 && unpublishEvents[0].action === "unpublish",
       "自动撤回策略下多人多题批量改分只撤回一次并写一次事件");
 
+    section("负向错选扣分的存量负分参与批量加分/满分");
+    createCard("score-negative-outcome-card");
+    db.prepare(
+      "UPDATE objective_questions SET scoring_rule_json = ? WHERE block_id = ? AND question_number = 2"
+    ).run(
+      JSON.stringify({ type: "fixed_partial", partialScore: 3, wrongOrExtraScore: -1 }),
+      "obj-score-negative-outcome-card"
+    );
+    const negativeExam = createExam("score-negative-outcome-card", "负分客观题批量改分", 0);
+    seedStudentScore(negativeExam, studentA.id, -1, 0);
+    seedStudentScore(negativeExam, studentB.id, -6, 0);
+    for (const studentId of [studentA.id, studentB.id]) {
+      seedQuestionScore({ examId: negativeExam, studentId, questionNumber: 1, scoreType: "objective", score: 5, maxScore: 5, selectedOptions: ["A"] });
+      seedQuestionScore({
+        examId: negativeExam, studentId, questionNumber: 2, scoreType: "objective",
+        score: studentId === studentA.id ? -1 : -6, maxScore: 5, selectedOptions: ["A", "B"]
+      });
+    }
+    // 机改在 wrongOrExtraScore=-1 时会落 -1 分：这是合法存量，不是脏数据。
+    // 旧实现按 oldScore < 0 判异常，会让整批满分/加分 409。
+    const negativeAdd = await api(adminToken, `/api/exams/${negativeExam}/scores/batch`, "POST", {
+      studentIds: [studentA.id],
+      scores: [{ questionNumber: 2, scoreType: "objective", operation: "add", amount: 2 }]
+    });
+    const negativeAddScore = db.prepare(
+      "SELECT score FROM question_scores WHERE exam_id = ? AND student_id = ? AND question_number = 2 AND score_type = 'objective'"
+    ).get(negativeExam, studentA.id) as { score: number };
+    check(negativeAdd.status === 200 && negativeAddScore.score === 1,
+      `负分存量加 2 分得到合法 1 分（实际 ${negativeAdd.status}/${negativeAddScore.score}）`);
+    const negativeFull = await api(adminToken, `/api/exams/${negativeExam}/scores/batch`, "POST", {
+      studentIds: [studentA.id],
+      scores: [{ questionNumber: 2, scoreType: "objective", operation: "full" }]
+    });
+    const negativeFullScore = db.prepare(
+      "SELECT score FROM question_scores WHERE exam_id = ? AND student_id = ? AND question_number = 2 AND score_type = 'objective'"
+    ).get(negativeExam, studentA.id) as { score: number };
+    check(negativeFull.status === 200 && negativeFullScore.score === 5,
+      `负分存量可批量替换为满分（实际 ${negativeFull.status}/${negativeFullScore.score}）`);
+    // 超出判分规则支持范围（低于 -maxScore）的存量仍按脏数据拒绝，不能一律放行。
+    const beforeOutOfRange = snapshotExam(negativeExam);
+    const outOfRangeFull = await api(adminToken, `/api/exams/${negativeExam}/scores/batch`, "POST", {
+      studentIds: [studentB.id],
+      scores: [{ questionNumber: 2, scoreType: "objective", operation: "full" }]
+    });
+    check(outOfRangeFull.status === 409 && JSON.stringify(snapshotExam(negativeExam)) === JSON.stringify(beforeOutOfRange),
+      "低于 -maxScore 的存量仍判为异常且整批不写入");
+
     section("批量校验失败整批回滚");
     createCard("score-batch-rollback-card");
     const rollbackExam = createExam("score-batch-rollback-card", "批量改分回滚验证", 1);

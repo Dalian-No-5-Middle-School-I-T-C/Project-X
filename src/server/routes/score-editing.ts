@@ -616,7 +616,15 @@ router.post(
           }
           const maxScore = Number(existing.max_score);
           const oldScore = Number(existing.score);
-          if (!Number.isFinite(maxScore) || maxScore < 0 || !Number.isFinite(oldScore) || oldScore < 0 || oldScore > maxScore) {
+          // 判分规则配置了负向错选扣分时，机改会按 -maxScore 夹紧后把负分写进 question_scores。
+          // 这种存量负分不是脏数据：若按 oldScore < 0 直接判异常，批量满分/加分会把整批 409 掉。
+          const objectiveDefinition = operation.scoreType === "objective"
+            ? definitions.get(operation.questionNumber)!.definition
+            : null;
+          const allowsNegativeOutcome = Number(objectiveDefinition?.scoringRule?.wrongOrExtraScore ?? 0) < 0;
+          const minimumExistingScore = allowsNegativeOutcome ? -maxScore : 0;
+          if (!Number.isFinite(maxScore) || maxScore < 0 || !Number.isFinite(oldScore)
+            || oldScore < minimumExistingScore || oldScore > maxScore) {
             throw new ScoreBatchValidationError(409,
               `学生 ${studentId} 的题号 ${operation.questionNumber} 成绩数据异常`);
           }
@@ -627,10 +635,10 @@ router.post(
             throw new ScoreBatchValidationError(400,
               `学生 ${studentId} 的题号 ${operation.questionNumber} 目标分超出范围`);
           }
-          if (operation.scoreType === "objective") {
-            const definition = definitions.get(operation.questionNumber)!.definition;
-            if (!isLegalObjectiveScore(targetScore, maxScore, objectiveScoringStep(definition), definition.mode)) {
-              const candidates = objectiveScoreCandidates(maxScore, objectiveScoringStep(definition), definition.mode);
+          if (objectiveDefinition) {
+            const step = objectiveScoringStep(objectiveDefinition);
+            if (!isLegalObjectiveScore(targetScore, maxScore, step, objectiveDefinition.mode)) {
+              const candidates = objectiveScoreCandidates(maxScore, step, objectiveDefinition.mode);
               throw new ScoreBatchValidationError(400,
                 `学生 ${studentId} 的题号 ${operation.questionNumber} 目标分不属于合法分值：${candidates.join("、")}`);
             }
