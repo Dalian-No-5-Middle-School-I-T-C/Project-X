@@ -1,4 +1,6 @@
 import { useMemo } from "react";
+import { cn } from "../lib/utils";
+import { Input } from "./ui/v2";
 
 interface Props {
   /** 该题满分；<=0 时只保留输入框（缺少满分信息时兜底） */
@@ -11,6 +13,16 @@ interface Props {
 }
 
 const round2 = (v: number) => Math.round(v * 100) / 100;
+
+const padButtonClass = (active: boolean, disabled?: boolean): string => cn(
+  "min-h-8 min-w-9 rounded-md border px-2 py-1 text-sm tabular-nums touch-manipulation",
+  "transition-colors duration-(--px-dur-1) ease-standard",
+  "outline-none focus-visible:shadow-focus",
+  active
+    ? "border-primary bg-primary text-primary-foreground"
+    : "border-border bg-secondary text-foreground hover:border-border-strong",
+  disabled ? "cursor-default opacity-50" : "cursor-pointer",
+);
 
 /**
  * 网阅打分（Issue #173）：每题同时提供“输入 + 按钮”两种模式。
@@ -38,73 +50,45 @@ export function QuestionScorePad({ maxScore, step, value, onChange, disabled }: 
 
   const current = Number.isFinite(numericValue) ? Math.max(0, Math.min(numericValue, maxScore)) : 0;
 
-  const btnStyle = (active = false): React.CSSProperties => ({
-    minHeight: 30,
-    minWidth: 34,
-    padding: "3px 8px",
-    fontSize: 13,
-    fontWeight: active ? 600 : 400,
-    borderRadius: 7,
-    border: active ? "2px solid var(--primary)" : "1px solid var(--border)",
-    background: active ? "var(--primary)" : "var(--surface)",
-    color: active ? "#fff" : "var(--text-primary)",
-    cursor: disabled ? "default" : "pointer",
-    touchAction: "manipulation",
-    whiteSpace: "nowrap",
-  });
-
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 8, minWidth: 0 }}>
-      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-        <input
+    <div className="flex min-w-0 flex-col gap-2">
+      <div className="flex items-center gap-2">
+        <Input
           type="number"
           min={0}
           max={maxScore > 0 ? maxScore : undefined}
           step={step}
           value={value}
           disabled={disabled}
-          onChange={(e) => onChange(e.target.value)}
-          style={{
-            width: 86,
-            padding: "6px 8px",
-            borderRadius: 6,
-            border: "1px solid var(--border)",
-            fontSize: 14,
-            background: "var(--surface)",
-            color: "var(--text-primary)",
-            boxSizing: "border-box",
-          }}
+          onChange={(event) => onChange(event.target.value)}
+          className="h-control-sm w-24 text-sm tabular-nums"
         />
         {maxScore > 0 && (
-          <span style={{ fontSize: 12, color: "var(--muted)" }}>
-            满分 {maxScore}
-          </span>
+          <span className="text-xs text-muted-foreground">满分 {maxScore}</span>
         )}
       </div>
 
       {maxScore > 0 && (
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+        <div className="flex flex-wrap items-center gap-1.5">
           {enumValues.length > 0 ? (
-            <>
-              {enumValues.map((v) => (
-                <button
-                  key={v}
-                  type="button"
-                  disabled={disabled}
-                  onClick={() => commit(v)}
-                  style={btnStyle(Number.isFinite(numericValue) && round2(numericValue) === v)}
-                >
-                  {v % 1 > 0 ? v.toFixed(1) : v}
-                </button>
-              ))}
-            </>
+            enumValues.map((v) => (
+              <button
+                key={v}
+                type="button"
+                disabled={disabled}
+                onClick={() => commit(v)}
+                className={padButtonClass(Number.isFinite(numericValue) && round2(numericValue) === v, disabled)}
+              >
+                {v % 1 > 0 ? v.toFixed(1) : v}
+              </button>
+            ))
           ) : (
             <>
-              <button type="button" disabled={disabled} onClick={() => commit(0)} style={btnStyle(current === 0)}>
+              <button type="button" disabled={disabled} onClick={() => commit(0)} className={padButtonClass(current === 0, disabled)}>
                 0
               </button>
               {step === 0.5 && (
-                <button type="button" disabled={disabled} onClick={() => commit(0.5)} style={btnStyle(current === 0.5)}>
+                <button type="button" disabled={disabled} onClick={() => commit(0.5)} className={padButtonClass(current === 0.5, disabled)}>
                   0.5
                 </button>
               )}
@@ -112,7 +96,7 @@ export function QuestionScorePad({ maxScore, step, value, onChange, disabled }: 
                 type="button"
                 disabled={disabled}
                 onClick={() => commit(current - step)}
-                style={btnStyle(false)}
+                className={padButtonClass(false, disabled)}
                 title={`减 ${step}`}
               >
                 −{step}
@@ -121,12 +105,12 @@ export function QuestionScorePad({ maxScore, step, value, onChange, disabled }: 
                 type="button"
                 disabled={disabled}
                 onClick={() => commit(current + step)}
-                style={btnStyle(false)}
+                className={padButtonClass(false, disabled)}
                 title={`加 ${step}`}
               >
                 +{step}
               </button>
-              <button type="button" disabled={disabled} onClick={() => commit(maxScore)} style={btnStyle(current === maxScore)}>
+              <button type="button" disabled={disabled} onClick={() => commit(maxScore)} className={padButtonClass(current === maxScore, disabled)}>
                 满分
               </button>
             </>

@@ -467,8 +467,8 @@ try {
   secondGroupResolved = true;
   await act(async () => { confirm.click(); });
   await settle();
-  assert.equal(uploads.length, 3, "后处理页首传会带上所有识别成功的卷，已处理组也在其中");
-  assert.deepEqual(uploads.map(item => item.name), ["扫描_10001", "扫描_10003", "扫描_10002"]);
+  assert.equal(uploads.length, 2, "首传只带无存疑题的卷，处理完的失败卷补传一次");
+  assert.deepEqual(uploads.map(item => item.name), ["扫描_10003", "扫描_10002"]);
   for (const upload of uploads) {
     assert.equal(upload.cardVersion, scanVersion, "补传必须上报扫描当时的卡版本");
     assert.notEqual(upload.cardVersion, version, "不能改用页面后来拉到的最新卡指纹");
@@ -477,7 +477,7 @@ try {
     assert.equal(upload.kind, "scan");
     assert.equal(upload.pages.length, 1);
   }
-  assert.equal(uploads.some(item => item.name === "扫描_10001"), true, "存疑卷也要先上传，复核在服务器侧完成");
+  assert.equal(uploads.some(item => item.name === "扫描_10001"), false, "存疑卷在老师确认前不得随首传自动上传（#381 P0-3）");
 
   // ── 队列进度：处理完一条后条数减少、已处理计数保留 ──
   await settle();
@@ -502,8 +502,8 @@ try {
   assert(uploads.some(item => item.name === "扫描_10001" && item.localSessionId === "scan-1"), "存疑题全部确认后仍要补传到远端");
   assert(puts.some(entry => entry.groupId === "2" && !entry.draft), "仅本地模式的改分仍然正式入库");
   assert.equal(uploads.length, 3, "已经上传过的存疑卷不能再建第二份回执");
-  assert(notices.some(message => message.includes("已随本批上传")),
-    "已上传组的本机改分必须指路 Web 成绩修改，不能静默留在本机");
+  assert(notices.some(message => message.includes("已加入上传队列")),
+    "存疑卷确认后必须补传到远端，并明确提示已加入上传队列");
 
   // ── 续扫第二批：groupId 跨会话重号，删除与选择都必须按会话隔离 ──
   await act(async () => { root.unmount(); });

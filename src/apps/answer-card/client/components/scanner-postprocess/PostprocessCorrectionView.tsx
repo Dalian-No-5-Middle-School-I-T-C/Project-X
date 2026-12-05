@@ -40,6 +40,10 @@ export interface PostprocessCorrectionViewProps {
   visible?: boolean;
   /** 停留角度按账号隔离：同机多人共用时不能沿用别人的旋转角。 */
   userId?: number | null;
+  /** 同一批次的上一份/下一份与换卷入口。 */
+  hasPrevGroup?: boolean;
+  hasNextGroup?: boolean;
+  onNavigateGroup?: (direction: -1 | 1) => void;
   /** 放弃半成品续传成功后回调：调用方要清掉自己的「已入队」标记，否则改完不会再整卷上传 */
   onUploadAbandoned?: () => void;
   /** 保存成功后的同步回调：返回字符串会显示在状态栏（远端同步失败也必须如实显示）。 */
@@ -159,7 +163,7 @@ function SubjectiveScoreInput({ row, disabled, onCommit }: {
 
 export function PostprocessCorrectionView({
   channel, sessionId, groupId, initialSaved = false, draftOnly = false, highlightQuestion, visible = true,
-  userId, onUploadAbandoned, onSaved,
+  userId, hasPrevGroup = false, hasNextGroup = false, onNavigateGroup, onUploadAbandoned, onSaved,
 }: PostprocessCorrectionViewProps) {
   const url = channel.correctionUrl(sessionId, groupId);
   const [document, setDocument] = useState<CorrectionDocument | null>(null);
@@ -433,7 +437,7 @@ export function PostprocessCorrectionView({
     setMessage("");
   }
 
-  async function save() {
+  async function save(advance = false) {
     setSaving(true);
     setMessage("");
     try {
@@ -457,6 +461,7 @@ export function PostprocessCorrectionView({
       await onSaved();
       // 重拉文档同步 revision，并把「未保存」状态归零
       setLoadTick(tick => tick + 1);
+      if (advance && hasNextGroup) onNavigateGroup?.(1);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "保存失败");
     } finally {
@@ -485,6 +490,8 @@ export function PostprocessCorrectionView({
         {draftRestored && dirty && <Badge tone="info" dot>已恢复本机草稿</Badge>}
         {missing && <Badge tone="warning" dot>缺坐标</Badge>}
         <div className="ml-auto flex items-center gap-2">
+          <Button size="sm" variant="outline" disabled={!hasPrevGroup || saving} onClick={() => onNavigateGroup?.(-1)}>上一份</Button>
+          <Button size="sm" variant="outline" disabled={!hasNextGroup || saving} onClick={() => onNavigateGroup?.(1)}>下一份</Button>
           <Button size="sm" variant="outline" disabled={pageIndex === 0 || saving} onClick={() => setPageIndex(i => i - 1)}>上一页</Button>
           <span className="tabular-nums">{pageIndex + 1} / {document.pages.length}</span>
           <Button size="sm" variant="outline" disabled={pageIndex === document.pages.length - 1 || saving} onClick={() => setPageIndex(i => i + 1)}>下一页</Button>
@@ -506,7 +513,10 @@ export function PostprocessCorrectionView({
               <Button variant="primary" size="sm" icon={<Save />} disabled loading>保存修改</Button>
             </Tip>
           ) : (
-            <Button variant="primary" size="sm" icon={<Save />} disabled={!dirty || saving || errors.length > 0 || locked} loading={saving} onClick={() => void save()}>保存修改</Button>
+            <>
+              <Button variant="outline" size="sm" icon={<Save />} disabled={!dirty || saving || errors.length > 0 || locked || !hasNextGroup} loading={saving} onClick={() => void save(true)}>保存并下一份</Button>
+              <Button variant="primary" size="sm" icon={<Save />} disabled={!dirty || saving || errors.length > 0 || locked} loading={saving} onClick={() => void save()}>保存修改</Button>
+            </>
           )}
           {uploadResumable && uploadCardId && (
             <Button size="sm" variant="outline" onClick={() => {

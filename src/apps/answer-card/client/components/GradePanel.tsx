@@ -1,9 +1,10 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
-import { AlertTriangle, ArrowLeft, CheckCircle2, ChevronLeft, ChevronRight, ClipboardList, ZoomIn, ZoomOut, RotateCw, RotateCcw, PenLine, Save } from "lucide-react";
+import { AlertTriangle, ArrowLeft, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, ZoomIn, ZoomOut, RotateCw, RotateCcw, PenLine, Save } from "lucide-react";
 import { fetchJson, mediaUrl } from "../auth/api";
 import { ScorePad } from "./ScorePad";
+import { QuestionScorePad } from "./QuestionScorePad";
 import { AnnotationOverlay } from "./AnnotationOverlay";
-import type { ReviewBlockCropItem, ReviewAnnotation, ReviewSession, ReviewSubmitResult } from "../../../../shared/types";
+import type { RecentReviewedCrop, ReviewBlockCropItem, ReviewAnnotation, ReviewSession, ReviewSubmitResult } from "../../../../shared/types";
 import { Button, EmptyState, Kbd, Spinner } from "./ui/v2";
 import { cn } from "../lib/utils";
 import { retryMediaTicketImage } from "../lib/mediaTicketRetry";
@@ -24,6 +25,10 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
   const [annotateMode, setAnnotateMode] = useState<"text" | "drawing" | false>(false);
   const isTouchDevice = typeof window !== "undefined" && ("ontouchstart" in window || navigator.maxTouchPoints > 0);
   const [draftScores, setDraftScores] = useState<Record<string, number>>({});
+  const [questionDrafts, setQuestionDrafts] = useState<Record<string, Record<string, string>>>({});
+  const [recentReviews, setRecentReviews] = useState<RecentReviewedCrop[]>([]);
+  const [recentOpen, setRecentOpen] = useState(false);
+  const [amendTarget, setAmendTarget] = useState<RecentReviewedCrop | null>(null);
   const [saving, setSaving] = useState(false);
   const [claiming, setClaiming] = useState(false);
   const [sessionLoaded, setSessionLoaded] = useState(false);
@@ -43,6 +48,27 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
   const maxScore = current?.maxScore ?? 0;
   // 是否已为本卷显式选过分数（防止未选分时误提交 0 分）
   const hasEnteredScore = current ? draftScores[current.id] !== undefined : false;
+  const perQuestionEntries = Object.entries(current?.questionMaxScores ?? {})
+    .filter(([, questionMax]) => Number(questionMax) > 0);
+  const supportsPerQuestionList = scoringMode === "per_question" && perQuestionEntries.length > 0;
+  const questionValue = (number: string): string => {
+    if (!current) return "";
+    const draft = questionDrafts[current.id]?.[number];
+    if (draft !== undefined) return draft;
+    const saved = current.questionScores?.[number];
+    return saved != null ? String(saved) : "";
+  };
+  const setQuestionValue = (number: string, value: string) => {
+    if (!current) return;
+    setQuestionDrafts((prev) => ({
+      ...prev,
+      [current.id]: { ...(prev[current.id] ?? {}), [number]: value },
+    }));
+  };
+  const perQuestionComplete = supportsPerQuestionList && perQuestionEntries.every(([number]) => {
+    const raw = questionValue(number);
+    return raw.trim() !== "" && Number.isFinite(Number(raw));
+  });
 
   const pendingSession = useRef(Promise.resolve());
   const sessionUrl = `/api/review-session/exams/${examId}/blocks/${encodeURIComponent(blockId)}`;
@@ -74,6 +100,33 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
       setClaiming(false);
     }
   }, [examId, blockId, claiming]);
+
+  // 提交后队列清空时自动续领一份；池里没有卷只提示批完，不当作错误。
+  const autoClaimNext = useCallback(async () => {
+    try {
+      const res = await fetchJson<{ ok: boolean; data?: ReviewBlockCropItem; error?: string }>(
+        `/api/review-pool/exams/${examId}/blocks/${encodeURIComponent(blockId)}/claim`,
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) }
+      );
+      if (res.ok && res.data) {
+        setQueue([res.data]);
+        setCurrentIndex(0);
+        setError(null);
+        return;
+      }
+      setError("本题块暂无可领取的试卷，已全部批完。");
+      setErrorTone("success");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "自动续领失败";
+      if (/暂无可用试卷|没有可领取/.test(message)) {
+        setError("本题块暂无可领取的试卷，已全部批完。");
+        setErrorTone("success");
+      } else {
+        setError(message);
+        setErrorTone("error");
+      }
+    }
+  }, [examId, blockId]);
 
   // 选分、翻页和提交都写同一个会话，按操作顺序落库。
   const saveSession = useCallback((idx: number, scores: Record<string, number>, cropId?: string) => {
@@ -129,6 +182,41 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
 
   useEffect(() => { void loadConfig(); }, [loadConfig]);
 
+  const loadRecentReviews = useCallback(async () => {
+    try {
+      const res = await fetchJson<{ ok: boolean; data: RecentReviewedCrop[] }>(
+        `/api/review/exams/${examId}/blocks/${encodeURIComponent(blockId)}/recent-reviewed?limit=20`
+      );
+      if (res.ok) setRecentReviews(res.data.filter((item) => item.canAmend));
+    } catch {
+      // 改票列表只是辅助入口，读取失败不打断正常批阅。
+    }
+  }, [examId, blockId]);
+
+  useEffect(() => { void loadRecentReviews(); }, [loadRecentReviews]);
+
+  function startAmendment(item: RecentReviewedCrop) {
+    setAmendTarget(item);
+    setError(null);
+    setRecentOpen(false);
+    const existingIndex = queue.findIndex((entry) => entry.id === item.id);
+    if (existingIndex >= 0) {
+      setCurrentIndex(existingIndex);
+    } else {
+      setQueue((prev) => [item, ...prev]);
+      setCurrentIndex(0);
+    }
+    setDraftScores((prev) => ({ ...prev, [item.id]: item.myLastVote.score }));
+    if (item.myLastVote.questionScores) {
+      setQuestionDrafts((prev) => ({
+        ...prev,
+        [item.id]: Object.fromEntries(
+          Object.entries(item.myLastVote.questionScores!).map(([number, score]) => [number, String(score)])
+        ),
+      }));
+    }
+  }
+
   // 当前切块变化时加载批注
   useEffect(() => {
     activePartId.current = part?.id;
@@ -172,8 +260,9 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
 
     try {
       const score = scoreOverride ?? draftScores[current.id] ?? 0;
+      const isAmendment = amendTarget?.id === current.id;
       const res = await fetchJson<ReviewSubmitResult>(
-        `/api/review/exams/${examId}/block-crops/${encodeURIComponent(current.id)}/submit`,
+        `/api/review/exams/${examId}/block-crops/${encodeURIComponent(current.id)}/${isAmendment ? "amend" : "submit"}`,
         {
           method: "POST",
           body: JSON.stringify({
@@ -183,7 +272,7 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
               ...(scoringMode === "per_question" ? { score } : {}),
             })),
             ...(scoringMode === "per_question" ? {} : { blockTotalScore: score }),
-            status: "reviewed",
+            ...(isAmendment ? { expectedVersion: amendTarget.expectedVersion } : { status: "reviewed" }),
           }),
         }
       );
@@ -200,6 +289,8 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
           setError(`该卷已标记为争议：${res.disputeReason}`);
           setErrorTone("error");
         }
+        if (isAmendment) setAmendTarget(null);
+        void loadRecentReviews();
 
         // 清除草稿
         const newScores = { ...draftScores };
@@ -210,13 +301,88 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
         setQueue((prev) => prev.filter((item) => item.id !== current.id));
         setCurrentIndex(0);
         saveSession(0, newScores);
-        void fetchQueue().then(setQueue).catch((err: Error) => setError(err.message));
+        void fetchQueue().then((entries) => {
+          setQueue(entries);
+          if (entries.length === 0) void autoClaimNext();
+        }).catch((err: Error) => setError(err.message));
       }
     } catch (err: any) {
       setError(err.message);
     }
     setSaving(false);
-  }, [current, saving, draftScores, examId, currentIndex, queue.length, maxScore, goTo, saveSession, scoringMode, supportsPerQuestion, fetchQueue]);
+  }, [current, saving, draftScores, examId, currentIndex, queue.length, maxScore, goTo, saveSession, scoringMode, supportsPerQuestion, fetchQueue, autoClaimNext, amendTarget, loadRecentReviews]);
+
+  // 逐题评分：按权威逐题满分逐项提交，全部填齐才能交卷。
+  const handleSubmitPerQuestion = useCallback(async () => {
+    if (!current || saving || current.reviewIssue) return;
+    const entries = Object.entries(current.questionMaxScores ?? {})
+      .filter(([, questionMax]) => Number(questionMax) > 0);
+    if (entries.length === 0) return;
+    const drafts = questionDrafts[current.id] ?? {};
+    const readValue = (number: string) => {
+      const draft = drafts[number];
+      if (draft !== undefined) return draft;
+      const saved = current.questionScores?.[number];
+      return saved != null ? String(saved) : "";
+    };
+    const missing = entries.filter(([number]) => {
+      const raw = readValue(number);
+      return raw.trim() === "" || !Number.isFinite(Number(raw));
+    });
+    if (missing.length > 0) {
+      setError(`请先填写第 ${missing.map(([number]) => number).join("、")} 题分数`);
+      setErrorTone("error");
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      const isAmendment = amendTarget?.id === current.id;
+      const res = await fetchJson<ReviewSubmitResult>(
+        `/api/review/exams/${examId}/block-crops/${encodeURIComponent(current.id)}/${isAmendment ? "amend" : "submit"}`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            scores: entries.map(([number]) => ({
+              questionNumber: Number(number),
+              scoreType: current.blockType || "subjective",
+              score: Number(readValue(number)),
+            })),
+            ...(isAmendment ? { expectedVersion: amendTarget.expectedVersion } : { status: "reviewed" }),
+          }),
+        }
+      );
+      if (!res.ok) throw new Error("提交失败，请刷新后重试");
+      if (res.rankingsRecalculated === false) {
+        setError(`分数已保存，但排名/赋分重算失败：${res.rankingError ?? "未知错误"}，请联系管理员重算`);
+        setErrorTone("error");
+      } else if (res.assignedScoresRecalculated === false) {
+        setError(`分数已保存，但赋分重算失败：${res.assignedScoreError ?? "未知错误"}，请联系管理员重算`);
+        setErrorTone("error");
+      } else if (res.disputed) {
+        setError(`该卷已标记为争议：${res.disputeReason ?? ""}`);
+        setErrorTone("error");
+      }
+      if (isAmendment) setAmendTarget(null);
+      void loadRecentReviews();
+      setQuestionDrafts((prev) => {
+        const next = { ...prev };
+        delete next[current.id];
+        return next;
+      });
+      setQueue((prev) => prev.filter((item) => item.id !== current.id));
+      setCurrentIndex(0);
+      saveSession(0, draftScores);
+      void fetchQueue().then((remaining) => {
+        setQueue(remaining);
+        if (remaining.length === 0) void autoClaimNext();
+      }).catch((err: Error) => setError(err.message));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "提交失败");
+      setErrorTone("error");
+    }
+    setSaving(false);
+  }, [current, saving, examId, questionDrafts, draftScores, saveSession, fetchQueue, autoClaimNext, amendTarget, loadRecentReviews]);
 
   // 缩放
   const zoomIn = () => setZoom((z) => Math.min(4, z + 0.25));
@@ -261,7 +427,8 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
       if (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.closest("input, textarea, select"))) return;
       if (e.key === "Enter" && !saving && current) {
         e.preventDefault();
-        handleSubmit();
+        if (supportsPerQuestionList) void handleSubmitPerQuestion();
+        else void handleSubmit();
       }
       if (e.key === "ArrowLeft" && currentIndex > 0) {
         goTo(currentIndex - 1);
@@ -272,7 +439,7 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [currentIndex, queue.length, saving, current, handleSubmit, goTo]);
+  }, [currentIndex, queue.length, saving, current, handleSubmit, handleSubmitPerQuestion, supportsPerQuestionList, goTo]);
 
   if (!sessionLoaded) return <div role="status" className="flex justify-center p-6"><Spinner size={20} /></div>;
 
@@ -401,9 +568,28 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
 
         {/* 右侧: 打分面板 */}
         <div className="flex flex-col overflow-auto border-l border-border-subtle p-4">
-          {scoringMode === "per_question" && !supportsPerQuestion ? (
+          {supportsPerQuestionList ? (
+            <div className="flex flex-col gap-3">
+              <p className="text-sm text-muted-foreground">逐题评分：满分合计 {maxScore} 分</p>
+              {perQuestionEntries.map(([number, questionMax]) => (
+                <div key={number} className="flex flex-col gap-2 rounded-lg border border-border-subtle bg-secondary p-3">
+                  <div className="flex items-baseline justify-between gap-2 text-sm">
+                    <span className="font-medium text-foreground">第 {number} 题</span>
+                    <span className="text-xs text-muted-foreground">满分 {questionMax} 分</span>
+                  </div>
+                  <QuestionScorePad
+                    maxScore={Number(questionMax)}
+                    step={current?.hasHalfPoint === 1 ? 0.5 : 1}
+                    value={questionValue(number)}
+                    onChange={(value) => setQuestionValue(number, value)}
+                    disabled={saving}
+                  />
+                </div>
+              ))}
+            </div>
+          ) : scoringMode === "per_question" && !supportsPerQuestion ? (
             <div className="rounded-lg bg-destructive-soft px-3.5 py-3 text-base text-destructive-fg">
-              本题块采用「逐题评分」。此面板只支持题块总分，请返回阅卷列表选择逐题评分入口；如需在此打分，请管理员把评分模式改为「题块总分」。
+              本题块采用「逐题评分」，但没有可用的逐题满分契约。请刷新后重试；仍无契约请联系管理员检查题块配置。
             </div>
           ) : (
             <ScorePad
@@ -418,6 +604,44 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
           )}
 
           <div className="flex-1" />
+
+          {/* 最近已批 · 限时改票 */}
+          {recentReviews.length > 0 && (
+            <div className="mb-3 rounded-lg border border-border-subtle bg-secondary p-2.5">
+              <button
+                type="button"
+                className="flex w-full items-center justify-between gap-2 text-sm font-medium text-foreground"
+                onClick={() => setRecentOpen((open) => !open)}
+                aria-expanded={recentOpen}
+              >
+                <span>最近已批 · 可改票（{recentReviews.length}）</span>
+                <ChevronDown className={cn("size-4 shrink-0 transition-transform", recentOpen && "rotate-180")} />
+              </button>
+              {recentOpen && (
+                <div className="mt-2 flex max-h-48 flex-col gap-1.5 overflow-auto">
+                  {recentReviews.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => startAmendment(item)}
+                      className="flex items-center justify-between gap-2 rounded-md border border-border-subtle bg-card px-2 py-1.5 text-left text-xs hover:border-border-strong"
+                    >
+                      <span className="min-w-0 flex-1 truncate">
+                        {item.studentName || item.studentNumber || item.id}
+                      </span>
+                      <span className="shrink-0 tabular-nums text-muted-foreground">{item.myLastVote.score} 分</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+          {amendTarget && (
+            <div className="mb-3 flex items-center gap-2 rounded-lg bg-info-soft px-3 py-2 text-sm text-info-foreground" role="status">
+              <ClipboardList className="size-4 shrink-0" />
+              正在改票：{amendTarget.studentName || amendTarget.studentNumber || amendTarget.id}，提交后覆盖本人最后一票。
+            </div>
+          )}
 
           {/* 错误提示 */}
           {error && (
@@ -444,8 +668,11 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
             className="mb-2 min-h-14 text-lg [touch-action:manipulation]"
             icon={<Save className="size-5" />}
             loading={saving}
-            disabled={!current || Boolean(current.reviewIssue) || (scoringMode === "per_question" && !supportsPerQuestion) || !hasEnteredScore}
-            onClick={() => handleSubmit()}
+            disabled={!current || Boolean(current.reviewIssue) || saving
+              || (supportsPerQuestionList
+                ? !perQuestionComplete
+                : (scoringMode === "per_question" && !supportsPerQuestion) || !hasEnteredScore)}
+            onClick={() => { if (supportsPerQuestionList) void handleSubmitPerQuestion(); else void handleSubmit(); }}
           >
             {saving ? "保存中..." : "保存并下一份"}
           </Button>

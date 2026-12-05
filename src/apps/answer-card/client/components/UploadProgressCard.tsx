@@ -56,6 +56,12 @@ export function UploadProgressCard({ region }: { region?: HTMLElement | null }) 
   const visible = snap.jobs.filter((j) => !dismissed.has(j.id) || j.status === "error" || Boolean(j.reviewCards?.length));
   if (visible.length === 0) return null;
 
+  const retryable = visible.filter((job) => job.status === "error");
+  const cancellable = visible.filter((job) =>
+    job.status === "queued" || job.status === "creating" || job.status === "uploading"
+    || job.status === "paused" || job.status === "completing");
+  const finished = visible.filter((job) => job.status === "done" || job.status === "cancelled");
+
   const seen = new Set<string>();
   const conflictCards = new Map(visible.map(job => [job.id, uniqueScanConflictCards([
     ...(job.reviewCards ?? []), ...(job.failures ?? []).flatMap(f => f.conflicts ?? []),
@@ -78,8 +84,49 @@ export function UploadProgressCard({ region }: { region?: HTMLElement | null }) 
       // 「图片去向 / 开始扫描 / 导入阅卷」等按钮。没有侧栏的页面沿用 1rem。
       style={region ? undefined : { top: "calc(var(--px-page-header-h) + 0.5rem)", right: "var(--px-scanner-upload-right, 1rem)" }}
     >
-      <div className="flex shrink-0 items-center justify-end gap-2 pr-1">
+      <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 pr-1">
         <ServerStatusIndicator />
+        {retryable.length > 0 && (
+          <Button
+            variant="outline"
+            size="sm"
+            type="button"
+            className="h-7 bg-card px-2 text-xs shadow-1"
+            icon={<RefreshCw size={12} />}
+            onClick={() => retryable.forEach((job) => scannerUploadManager.retryFailed(job.id))}
+          >
+            全部重试（{retryable.length}）
+          </Button>
+        )}
+        {cancellable.length > 0 && (
+          <Button
+            variant="outline"
+            size="sm"
+            type="button"
+            className="h-7 bg-card px-2 text-xs shadow-1"
+            icon={<XCircle size={12} />}
+            onClick={() => cancellable.forEach((job) => scannerUploadManager.cancelJob(job.id))}
+          >
+            全部取消（{cancellable.length}）
+          </Button>
+        )}
+        {finished.length > 0 && (
+          <Button
+            variant="outline"
+            size="sm"
+            type="button"
+            className="h-7 bg-card px-2 text-xs shadow-1"
+            icon={<X size={12} />}
+            onClick={() => {
+              for (const job of finished) {
+                scannerUploadManager.dismissJob(job.id);
+                setDismissed((prev) => new Set(prev).add(job.id));
+              }
+            }}
+          >
+            清理已结束（{finished.length}）
+          </Button>
+        )}
         <Button
           variant="outline"
           size="sm"

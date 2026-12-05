@@ -704,6 +704,12 @@ function App() {
     }
   }, [mode, exams.length]);
 
+  // 制卡器内直接新建/导入答题卡时也要有考试列表可选，不能只在考试管理页加载。
+  useEffect(() => {
+    if (!showNewCardModal && !showImportCardModal) return;
+    if (exams.length === 0) void loadExams();
+  }, [showNewCardModal, showImportCardModal, exams.length, loadExams]);
+
   function clearAutoSaveTimer() {
     if (autoSaveTimerRef.current !== null) {
       window.clearTimeout(autoSaveTimerRef.current);

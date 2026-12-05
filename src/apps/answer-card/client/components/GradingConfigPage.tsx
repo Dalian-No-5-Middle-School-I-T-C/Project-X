@@ -57,6 +57,7 @@ export function GradingConfigPage({ examId }: Props) {
   const [batchRounding, setBatchRounding] = useState("");
   const [batchHasHalf, setBatchHasHalf] = useState("");
   const [batchReviewMode, setBatchReviewMode] = useState("");
+  const [batchArbitrator, setBatchArbitrator] = useState("");
   // PR #189 修复：批量调整也需要覆盖评分模式 + 拆分策略（管理员可改字段）
   const [batchScoringMode, setBatchScoringMode] = useState("");
   const [batchScoreDistribution, setBatchScoreDistribution] = useState("");
@@ -158,6 +159,8 @@ export function GradingConfigPage({ examId }: Props) {
     if (batchRounding) body.rounding = batchRounding;
     if (batchHasHalf) body.hasHalfPoint = Number(batchHasHalf);
     if (batchReviewMode) body.reviewMode = Number(batchReviewMode);
+    if (batchArbitrator === "__none__") body.arbitratorId = null;
+    else if (batchArbitrator) body.arbitratorId = Number(batchArbitrator);
     // PR #189 修复：批量弹窗也支持覆盖评分模式 / 拆分策略
     if (batchScoringMode) {
       body.scoringMode = batchScoringMode;
@@ -180,6 +183,7 @@ export function GradingConfigPage({ examId }: Props) {
       setBatchRounding("");
       setBatchHasHalf("");
       setBatchReviewMode("");
+      setBatchArbitrator("");
       setBatchScoringMode("");
       setBatchScoreDistribution("");
       load();
@@ -187,6 +191,9 @@ export function GradingConfigPage({ examId }: Props) {
       setApplyingBatch(false);
     }
   };
+
+  const arbitratorLabel = (id: number | null | undefined) =>
+    id ? arbitrators.find((item) => item.id === id)?.name ?? `教师${id}` : "未指定";
 
   if (loading) {
     return (
@@ -408,7 +415,7 @@ export function GradingConfigPage({ examId }: Props) {
                             ? "三评"
                             : "—"}
                     </span>
-                    <span>仲裁: {config?.arbitratorId ? `教师${config.arbitratorId}` : "未指定"}</span>
+                    <span>仲裁: {arbitratorLabel(config?.arbitratorId)}</span>
                   </span>
                 </label>
               );
@@ -490,6 +497,21 @@ export function GradingConfigPage({ examId }: Props) {
                   <SelectItem value="1">单评</SelectItem>
                   <SelectItem value="2">双评</SelectItem>
                   <SelectItem value="3">三评</SelectItem>
+                </SelectContent>
+              </Select>
+            </Field>
+
+            <Field label="仲裁人">
+              <Select value={batchArbitrator || KEEP} onValueChange={(v) => setBatchArbitrator(v === KEEP ? "" : v)}>
+                <SelectTrigger aria-label="仲裁人">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={KEEP}>不修改</SelectItem>
+                  <SelectItem value="__none__">清空仲裁人</SelectItem>
+                  {arbitrators.map((a) => (
+                    <SelectItem key={a.id} value={String(a.id)}>{a.name}</SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </Field>

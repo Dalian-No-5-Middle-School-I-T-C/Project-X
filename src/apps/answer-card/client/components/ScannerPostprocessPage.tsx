@@ -118,9 +118,8 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
         setRemoteCard(loaded.remote);
         return { batches: {}, metas: {}, card: display, waitingSessions: stillRunning, confirmed: false };
       }
-      // 记入学号、判分成功的卷（含仍带存疑标记的）都已随批上传，存疑状态随回执返回；
-      // 失败组与冲突副本还没有学号或归属，服务端无处挂这份成绩，继续留在本机处理，
-      // 处理完（改考号/重识别）由下面的补传路径上传。
+      // 存疑卷必须先由老师确认再上传（#381 P0-3）：首传只带无存疑题的卷，失败组与冲突
+      // 副本同样留在本机处理，处理完（改考号/重识别/确认存疑）由补传路径上传。
       for (const [sid, next] of Object.entries(nextBatches)) {
         for (const result of next.results) {
           if (result.needsReviewCount > 0) abnormalSeen.current.add(`${sid}/${result.groupId}`);
@@ -232,6 +231,17 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
     ));
   }, [batches, activeSessions, sessionLayouts, card]);
   const queue = useMemo(() => buildPostprocessQueue(groups), [groups]);
+  const activeSessionGroups = useMemo(
+    () => active ? groups.filter((group) => group.sessionId === active.sessionId) : [],
+    [active, groups],
+  );
+  const activeGroupIndex = active
+    ? activeSessionGroups.findIndex((group) => group.groupId === active.groupId)
+    : -1;
+  const navigateActiveGroup = (direction: -1 | 1) => {
+    const target = activeSessionGroups[activeGroupIndex + direction];
+    if (target) setActive(target);
+  };
 
   const handleQueueCurrent = useCallback((sessionId: string, groupId: string, itemId?: string) => {
     setQueueCurrent({ sessionId, groupId, itemId });
@@ -652,6 +662,9 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
             highlightQuestion={highlight}
             visible={view === "correction"}
             userId={userId}
+            hasPrevGroup={activeGroupIndex > 0}
+            hasNextGroup={activeGroupIndex >= 0 && activeGroupIndex < activeSessionGroups.length - 1}
+            onNavigateGroup={navigateActiveGroup}
             onUploadAbandoned={() => queuedByPage.current.delete(`${active.sessionId}/${active.groupId}`)}
             onSaved={() => syncAfterFix(active.sessionId, active.groupId)}
           />
@@ -758,6 +771,8 @@ function ensureFirstUploads(
   let missingVersion = false;
   for (const [sessionId, batch] of Object.entries(batches)) {
     for (const result of batch.results) {
+      // 存疑卷在老师确认前不得自动上传；确认后的补传走 syncAfterFix。
+      if (result.needsReviewCount > 0) continue;
       const outcome = queueCleanGroup(cardId, uploadCardId, sessionId, metas[sessionId], result, queued);
       if (outcome === "queued") count += 1;
       if (outcome === "missing-version") missingVersion = true;
