@@ -18,7 +18,7 @@ function install(name: string, value: unknown) {
   globals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
   Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
 }
-for (const name of ["window", "document", "navigator", "localStorage", "HTMLElement", "HTMLAnchorElement", "HTMLButtonElement", "HTMLInputElement", "HTMLSelectElement", "HTMLTextAreaElement", "DocumentFragment", "Element", "Node", "NodeFilter", "Event", "CustomEvent", "getComputedStyle", "MutationObserver"]) {
+for (const name of ["window", "document", "navigator", "localStorage", "HTMLElement", "HTMLAnchorElement", "HTMLButtonElement", "HTMLInputElement", "HTMLSelectElement", "HTMLTextAreaElement", "HTMLFormElement", "DocumentFragment", "Element", "Node", "NodeFilter", "Event", "CustomEvent", "getComputedStyle", "MutationObserver"]) {
   install(name, name === "window" ? dom.window : (dom.window as unknown as Record<string, unknown>)[name]);
 }
 install("IS_REACT_ACT_ENVIRONMENT", true);
@@ -91,6 +91,7 @@ console.log("\n── 有构建信息");
     runtime: { now: STARTED_AT, startedAt: STARTED_AT, uptimeSeconds: 93_784, node: "v22.23.4", platform: "linux-x64" },
   });
   ok(text.includes("服务器版本与更新时间"), "区块标题渲染");
+  ok(text.includes("版本更新检查"), "Issue #321 的版本更新检查卡随控制台一起渲染（挂载被摘掉时这条会红）");
   ok(text.includes("2.7.2"), "版本号来自构建信息");
   ok(text.includes("abc1234"), "短提交号渲染");
   ok(text.includes("linux-x64"), "运行平台渲染");

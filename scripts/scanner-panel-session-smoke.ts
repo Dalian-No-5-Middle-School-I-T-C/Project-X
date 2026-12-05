@@ -200,6 +200,8 @@ try {
     onScanSessionAbandoned: (_cardId: string, sid: string) => { abandonedSessions.push(sid); },
   }))); });
   await settle();
+  // Issue #321：版本更新检查卡要随扫描设置一起出现在扫描端（挂载被删掉时这条会红）。
+  assert(document.body.textContent?.includes("版本更新检查"), "Update check card is mounted in the scanner settings column");
   const checkbox = document.querySelector<HTMLButtonElement>('[role="checkbox"]');
   assert(checkbox, "Actual legacy-mode control is mounted");
   await act(async () => { checkbox.click(); });

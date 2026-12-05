@@ -1,7 +1,7 @@
 # AGENTS.md
 
 *最近一次核对：2026-10-18；依据当前实现、构建配置与近期变更记录。*
-*最近一次更新：2026-11-07，仅添加约束，未改动项目说明。*
+*最近一次更新：2026-12-01，为 Issue #321 的新版本检查补一条验证入口，未改动其他项目说明。*
 
 ## 项目与部署边界
 
@@ -167,6 +167,7 @@ README 开发环境建议 Node.js 24+；当前 CI 使用 Node.js 22。命令以 
 | Windows ia32 交叉打包 | `npm run package:scanner:win32:cross`；MSI 编译及虚拟机路线见交叉打包文档 |
 | 产物完整性 | `npm run verify:release-integrity`、`npm run release:hash:check`；后者针对已生成的发布产物 |
 | 构建信息与服务器更新时间 | `npm run verify:build-info`；安装包由 `release-build.yml` 在 CI 与手动运行时构建，发版在 Actions 里跑 `release-publish.yml` |
+| 新版本检查（Issue #321） | `npm run verify:update-check`（真 HTTP + 真 SQLite：权限、限流、定时闸门、脏数据）与 `npm run verify:update-check-ui`（组件挂载渲染）。开关 `system_settings.update_check_enabled` 默认关闭，只查不装 |
 | 健康检查 | `GET /api/app/health`；业务验收继续走实际操作、持久化及结果读取 |
 
 - 代码改动运行类型检查、相关专项测试和受影响目标的构建；共享代码影响两端时检查两端。纯文档改动检查路径、命令与 diff 即可。

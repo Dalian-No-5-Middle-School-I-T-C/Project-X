@@ -1,5 +1,17 @@
 # Project-X CHANGELOG
 
+## 2026-12-01：新增自动更新检查选项（Issue #321）
+
+- **做什么**：管理员控制台与扫描端「扫描设置」各多出一张「版本更新检查」卡，显示本机版本、最新发布版本、发布时间与上次检查时刻，并有「立即检查」和「自动检查新版本」开关。只查不装：服务端不下载、不替换、不重启，安装包未代码签名，装不装仍由人决定。
+- **判据**：比对基准取本机运行版本——打包部署取随包的 `build-info.json`，源码直跑取 `package.json`。`0.0.0` 这类兜底值不作为版本号，读不出本机版本时结论是「暂时无法确定」，不会显示成「有新版本」或「已是最新」。最新发布来自本仓库的 `releases/latest`，草稿与预发布天然排除。
+- **默认关闭**：`system_settings.update_check_enabled` 默认 `0`。没经过管理员同意，不让生产服务器主动连外网。定时任务每 5 分钟醒一次只为让刚打开的开关尽快生效，真正联网节奏由「上次结论是否已过期（12 小时）」决定，服务频繁重启不会变成反复打外网；库里躺着读不懂的脏值时按「没有结论」重查，而不是让心跳停摆。
+- **接口**：`GET /api/app/update/status`（登录可读，扫描端免登录同理）与 `POST /api/app/update/check`（仅 `system:manage`）。读取口没放进 `/api/admin/console`，因为那套 `requirePermission` 在没有登录身份时直接 401，扫描端会读不到自己的版本结论。60 秒内的重复触发回 429 并给出等待秒数。
+- **脱敏与边界**：目标地址固定为本仓库，只允许 `PROJECTX_LATEST_RELEASE_URL` 覆盖且必须是非凭据的 http/https；响应只给版本、时刻、发布页链接与原因，不含地址、端口、目录。发布页链接只收 https，`javascript:`、`file:`、`http:` 一律回落到仓库发布页——前者是点击即执行的风险，后者会被扫描端 https-only 的外链闸门挡成死链。
+- **评审后修正**：读取口从 `authMiddleware` 收紧为 `requirePermissionCompat(SYSTEM_MANAGE)`（同等内容的 `/api/admin/console/build` 本就只给管理员，学生账号不该从这里读到部署版本；compat 版在免登录单机模式下仍放行，扫描端不受影响）；跳转改为跟随但只认与配置来源同一 origin 的回答（同源补斜杠之类的规范化跳转仍采信）；响应上限改按解码后字节边读边判，压缩或分块时不再先把整份读进内存；装完新包重启后按运行期版本重算状态，不会出现「本机 2.8.0」与「发现新版本 2.8.0」并列；随包资产名封顶 12 条 / 每条 120 字符，避免落库结论顶爆读取上限导致新鲜度闸门失效；失败结论按 1 小时退避而不是等满 12 小时；`GET /api/system-settings` 不再给 `update_check_enabled` 补默认值——全局设置页保存时会回写整个 draft，掺进一个本页不渲染的键会把别处刚改的开关盖回去。
+- **验证**：`npm run typecheck` 通过；`verify:update-check` 116/0（假发布服务器 + 真 Express + 真 SQLite：权限矩阵含免登录单机放行、开关取值校验与不落库、结论落库、限流未联网、定时闸门与失败退避、脏 JSON、超时、非 http 指针、跨源跳转不采信与同源跳转采信、按解码后字节判体积上限、并发共用一次联网、三种部署布局取版本、升级后结论自洽）；`verify:update-check-ui` 35 项通过（四种状态渲染、缺依据留「—」、点按钮真发 POST 并刷新、限流保留旧结论、开关写入 `update_check_enabled`）；`npm run build:web` 与 `npm run build:scanner` 均构建通过；复跑未受影响项：`verify:build-info` 59/0、`verify:console-build-info-ui` 全过、`verify:security-critical` 431/0、`verify:auth` 149/0、`verify:core-logic` ALL PASS、`verify:scanner-panel-session` 三件 PASS、`verify:student-web-settings` 通过、`verify:release-integrity` 73/0。
+- **测试有效性反向核对**（改坏实现必须变红，改回即绿）：摘掉路由权限门 → 2 项变红；绕过定时开关闸门 → 2 项变红；放行兜底值 `0.0.0` → 5 项变红；删掉扫描端的卡片挂载 → `verify:scanner-panel-session` 报 `Update check card is mounted...` 失败。其中定时闸门那条起初测不出来（结论太新时先被新鲜度闸门挡住），已改为把落库结论改到过期，让两道闸门各自被单独验。
+- **已知边界**：`npm run build:server` 在本机跑不完——`src/apps/answer-card/server/ocr-models.ts` 引用的 `@tesseract.js-data/chi_sim` 与 `/eng` 在 `package-lock.json` 有登记，本机 `node_modules` 却没装；已用同提交 `c1d7fe6a` 的零改动工作树复用同一份 `node_modules` 复现同一条 `Cannot find module`，属本机依赖不全而非本改动引入，`npm ci` 后无此项。MariaDB 侧未跑（本机无实例），本次没有表结构与迁移改动，写入走既有 `buildUpsertSQL` 双方言路径；真实扫描仪与安装包内的界面验收仍需现场。
+
 ## 2026-11-07：发布构建只跳过纯文档改动，发版核对与失败重试收口
 
 - **构建触发**：推 `main` 与指向 `main` 的 PR 只跳过纯文档改动（根目录 `*.md`、`readus/**`、`docs/**`）。安装包内的 `licenses/*.md` 仍会触发；排除表不会漏掉新增代码目录，工作流、脚本、源码与原生件改动仍会触发完整打包检测。

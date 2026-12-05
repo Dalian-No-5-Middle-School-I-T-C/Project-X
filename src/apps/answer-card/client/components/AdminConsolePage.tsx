@@ -4,6 +4,7 @@ import { fetchJson } from "../auth/api";
 import { cn } from "../lib/utils";
 import type { BuildInfo } from "../../../../shared/buildInfo";
 import { Button, Field, Input, Switch, Card } from "./ui/v2";
+import { UpdateCheckCard } from "./UpdateCheckCard";
 
 interface Props {
   onBack: () => void;
@@ -307,6 +308,10 @@ export function AdminConsolePage({ onBack }: Props) {
           <p className="text-xs text-muted-foreground">构建信息加载失败，或服务端未提供该接口。</p>
         )}
       </SectionCard>
+
+      {/* 版本更新检查（Issue #321）：与上面那块是两件事——「服务器版本与更新时间」说这台机器跑的是
+          哪次构建，这一块说发布页上有没有更新的正式版。 */}
+      <UpdateCheckCard showAutoCheckSwitch />
 
       {/* 近期活动 */}
       <SectionCard title="实体生命周期" >
