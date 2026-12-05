@@ -43,6 +43,8 @@ export const CHECK_INTERVAL_HOURS = 12;
 export const MANUAL_CHECK_MIN_INTERVAL_MS = 60 * 1000;
 /** 上次检查没拿到结论时的重试窗口，比正常节奏短得多：内网恢复后不必白等 12 小时。 */
 export const FAILED_RETRY_AFTER_HOURS = 1;
+/** 结论写入时刻允许落在未来的容差；超出后按过期处理，时钟回拨不会让检查永久停摆。 */
+const CLOCK_SKEW_TOLERANCE_MS = 5 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 8 * 1000;
 /** releases/latest 的正常响应在几十 KB 量级；超过上限说明指针被指到别处。 */
 const MAX_RESPONSE_BYTES = 256 * 1024;
@@ -277,7 +279,11 @@ export async function runScheduledCheck(intervalHours: number = CHECK_INTERVAL_H
     const windowHours = last.state === "unavailable"
       ? Math.min(intervalHours, FAILED_RETRY_AFTER_HOURS)
       : intervalHours;
-    if (Date.now() - new Date(last.checkedAt).getTime() < windowHours * 60 * 60 * 1000) {
+    // 主机时钟被 NTP 往回调后 checkedAt 会落在未来，年龄恒为负而永远「在有效期内」。
+    // 只接受数分钟内的写入容差，未来超出这个范围的记录按过期重查。
+    const ageMs = Date.now() - new Date(last.checkedAt).getTime();
+    const withinWriteTolerance = ageMs >= -CLOCK_SKEW_TOLERANCE_MS;
+    if (withinWriteTolerance && ageMs < windowHours * 60 * 60 * 1000) {
       return { ran: false, reason: "上次检查仍在有效期内" };
     }
   }

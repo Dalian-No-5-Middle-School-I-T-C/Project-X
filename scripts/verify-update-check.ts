@@ -364,6 +364,15 @@ try {
   const storedRow = await getMysqlDb().get<{ value: string }>("SELECT value FROM system_settings WHERE `key` = ?", "update_check_last_result");
   ok(Boolean(storedRow?.value), "检查结论落库（重启后仍能看到上次结果）");
   ok(JSON.parse(storedRow!.value).latestVersion === nextVersion, "落库内容与接口返回同一结论");
+
+  // 全局设置页保存时整份回写草稿：更新检查自有的键不能混进这份读取结果，
+  // 否则页面打开期间别的标签页/定时检查改过的开关与结论会被旧快照盖回去。
+  const settingsPage = await fetch(`${base}/api/system-settings`, { headers: adminHeaders });
+  const settingsPageBody = await settingsPage.json() as { data: Record<string, string> };
+  ok(!Object.hasOwn(settingsPageBody.data, "update_check_enabled")
+    && !Object.hasOwn(settingsPageBody.data, "update_check_last_result"),
+  "全局设置读取不返回更新检查自有的开关与结论");
+  ok(settingsPageBody.data.auto_unpublish_on_score_change !== undefined, "全局设置读取仍返回页面自身的设置项");
   const firstJson = JSON.stringify(firstBody);
   ok(!firstJson.includes("127.0.0.1") && !firstJson.includes(String(releasePort)), "响应里不含检查目标的地址与端口（换成泄露真实主机名的字段这条就会红）");
   // 盘符写法只认 `X:\`：写成 [A-Za-z]:[\\/] 会把 https:// 里的 s:// 也算成路径，假红。
@@ -460,6 +469,12 @@ try {
     hits = releaseHits;
     gate = await service.runScheduledCheck();
     ok(gate.ran === false && releaseHits === hits, "刚失败时仍受退避窗口保护，不会每 5 分钟重试一次");
+
+    // 时钟被 NTP 往回调：结论时刻落在未来，年龄变负不能让它永久停在「有效期内」
+    await overwriteStored({ checkedAt: new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString() });
+    hits = releaseHits;
+    gate = await service.runScheduledCheck();
+    ok(gate.ran === true && releaseHits === hits + 1, "检查时刻落在未来（时钟回拨）时按过期重查，不会永久免检");
 
     // 脏数据不能把心跳打死：读不懂就当没有结论，重查一次
     await getMysqlDb().run("UPDATE system_settings SET value = ? WHERE `key` = ?", "{不是JSON", "update_check_last_result");

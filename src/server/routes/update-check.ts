@@ -48,7 +48,9 @@ router.post("/check", requirePermissionCompat(PERMISSIONS.SYSTEM_MANAGE), async 
     }
     const view = await getUpdateCheckView();
     res.setHeader("Cache-Control", "no-store");
-    res.json({ ok: true, ...view, checkedNow: true });
+    // 结论落库失败时 service 仍把本次结果返回：这里用返回的 status 覆盖读库快照，
+    // 否则 checkedNow=true 却展示上一次（或「尚未检查」）的旧结论。
+    res.json({ ok: true, ...view, status: result.status, checkedNow: true });
   } catch (error: any) {
     res.status(502).json({ ok: false, error: error?.message ?? "检查新版本失败" });
   }
