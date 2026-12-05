@@ -404,7 +404,12 @@ export async function getAvailableBlocksForTeacher(
       if (crop.student_id != null && votedStudentIds.has(Number(crop.student_id))) return false;
       return !essayReviewIssue(essays.get(crop.id), crop.id);
     }).length;
-    const claimableNow = Math.min(claimableCount, quotaLeft, globalLeft);
+    // 特权阅卷人（管理员/学年主任）在领取接口里不受持有量配额限制（ReviewPoolService 的
+    // assertHeldQuota 显式豁免）。这里的「还能领多少」也必须按同一口径算，否则配额一满
+    // 就会把 canEnter 为 true 的题块显示成「已完成」，让他们进不去处理积压与争议卷。
+    const claimableNow = isPrivileged
+      ? claimableCount
+      : Math.min(claimableCount, quotaLeft, globalLeft);
 
     let totalCount: number;
     let assignedToMe: number;

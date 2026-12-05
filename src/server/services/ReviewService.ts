@@ -4,6 +4,7 @@ import { getMysqlDb, buildUpsertSQL } from "../db";
 import type { DbAdapter } from "../db";
 import { CardRepository } from "../repositories/CardRepository";
 import { recomputeExamRankingsCoalesced, roundScore } from "./rankingUpdate";
+import { analysisCache } from "./analysisCache";
 import { markScoreMutated } from "./examPublishEvents";
 import { canGradeBlock } from "../../apps/answer-card/server/middleware";
 import {
@@ -554,6 +555,8 @@ async function persistReviewVote(params: ReviewSubmissionParams, db: DbAdapter):
   let disputeReason = "";
   let finalScore: number | null = null;
   let formalTotalChanged = false;
+  // 逐题正式分是否变化：总分相同但各题互换时排名不用重算，分析缓存仍必须失效。
+  let formalScoreDetailChanged = false;
 
   // P0-2: 争议检测 + 状态更新全部在事务内执行
   await db.transaction(async (tx) => {
@@ -673,7 +676,7 @@ async function persistReviewVote(params: ReviewSubmissionParams, db: DbAdapter):
         if (!disputed) {
           finalScore = roundScore(resolvedQuestionScores.reduce((sum, question) => sum + question.score, 0));
           // 逐题正式分是否真的变化：总分相同但各题互换（改票常见）同样是成绩变更。
-          let formalScoreDetailChanged = crop.final_score == null || Math.abs(Number(crop.final_score) - finalScore) > 1e-9;
+          formalScoreDetailChanged = crop.final_score == null || Math.abs(Number(crop.final_score) - finalScore) > 1e-9;
           for (const resolved of resolvedQuestionScores) {
             const prior = await tx.get<{ score: number }>(
               "SELECT score FROM question_scores WHERE exam_id=? AND student_id=? AND question_number=? AND score_type=?",
@@ -759,6 +762,10 @@ async function persistReviewVote(params: ReviewSubmissionParams, db: DbAdapter):
     assignedScoreError = rankingError;
     console.error(`[Review] 排名重算失败 exam=${params.examId} crop=${params.cropId}:`, err);
   }
+
+  // 逐题正式分变化而总分不变（如两题互换分值）时排名不用重算，但分析缓存里的逐题数据
+  // 已经过期；缓存没有 TTL，不在这里失效会让逐题分析一直显示旧分。
+  if (formalScoreDetailChanged) analysisCache.invalidateExam(params.examId);
 
   return {
     ok: true,

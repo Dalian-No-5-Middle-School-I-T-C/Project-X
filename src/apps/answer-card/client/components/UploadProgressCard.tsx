@@ -60,7 +60,10 @@ export function UploadProgressCard({ region }: { region?: HTMLElement | null }) 
   const cancellable = visible.filter((job) =>
     job.status === "queued" || job.status === "creating" || job.status === "uploading"
     || job.status === "paused" || job.status === "completing");
-  const finished = visible.filter((job) => job.status === "done" || job.status === "cancelled");
+  // 带未处理冲突卡的 done 任务仍有待办：它们被显式保留在浮窗里，不能被「清理已结束」
+  // 连冲突处理入口和请求上下文一起收走（自动收起逻辑也按同一条件跳过）。
+  const finished = visible.filter((job) =>
+    (job.status === "done" || job.status === "cancelled") && !job.reviewCards?.length);
 
   const seen = new Set<string>();
   const conflictCards = new Map(visible.map(job => [job.id, uniqueScanConflictCards([

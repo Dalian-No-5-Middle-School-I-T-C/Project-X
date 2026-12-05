@@ -688,6 +688,17 @@ section("17. 客观题人工改分步进 —— 按计分规则的实际分值�
   check("固定部分分规则保持原分值", objectiveScoringStep({
     score: 5, optionCount: 4, scoringRule: { type: "fixed_partial", partialScore: 3 },
   }) === 3);
+  // 判分规则还能产出 wrongOrExtraScore（错选/多选扣分）。固定部分分 2 + 错选 1 时
+  // 机改可落 1 分，人工改分步进必须是 1，不能把合法的 1 分判成非法。
+  const wrongOutcomeStep = objectiveScoringStep({
+    score: 6, optionCount: 4, scoringRule: { type: "fixed_partial", partialScore: 2, wrongOrExtraScore: 1 },
+  });
+  check("错选计分参与步进计算（2 与 1 的公约数为 1）", wrongOutcomeStep === 1);
+  check("机改可产生的 1 分可通过人工改分校验", isLegalObjectiveScore(1, 6, wrongOutcomeStep));
+  const negativeWrongStep = objectiveScoringStep({
+    score: 6, optionCount: 4, scoringRule: { type: "per_selected_count", partialScores: { 2: 4 }, wrongOrExtraScore: -2 },
+  });
+  check("负向扣分按绝对值参与步进（4 与 |-2| 的公约数为 2）", negativeWrongStep === 2);
 }
 
 async function runValidate(

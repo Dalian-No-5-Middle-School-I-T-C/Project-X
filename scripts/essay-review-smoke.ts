@@ -255,6 +255,10 @@ try {
   assert.equal(validateArbitrationScores([1], zeroRule, { 1: 0 }).ok, true, "显式 0 分是合法仲裁分值");
   assert.equal(validateArbitrationScores([1], zeroRule, { 1: null }).ok, false, "题目空值不通过分值校验");
   assert.equal(validateArbitrationScores([1], zeroRule, null).ok, false, "整体缺省不通过分值校验");
+  // 权威满分带小数、步长仍是 1 时，满分本身就是合法端点（2.5/1 除不尽不该拒绝）。
+  const fractionalRule = [{ number: 1, maxScore: 2.5, step: 1 }];
+  assert.equal(validateArbitrationScores([1], fractionalRule, { 1: 2.5 }).ok, true, "小数满分可以按满分提交");
+  assert.equal(validateArbitrationScores([1], fractionalRule, { 1: 2.4 }).ok, false, "非满分仍须按步长填写");
   assert.equal((await resolve(first.id)).status, 409);
   const resolved = await resolve(last.id);
   assert.equal(resolved.status, 200, await resolved.clone().text());
@@ -344,7 +348,14 @@ try {
     assert.equal((await db.get("SELECT total_score FROM student_scores WHERE exam_id=? AND student_id=?", exam, student)).total_score, 39);
     await db.run("UPDATE exams SET score_published = 1 WHERE id = ?", exam);
     await db.run("DELETE FROM exam_publish_events WHERE exam_id = ?", exam);
+    // 分析缓存没有 TTL：逐题正式分互换而总分不变时不会触发排名重算，改票落库后必须
+    // 主动失效，否则逐题分析会一直拿着旧分数。
+    const { analysisCache } = await import("../src/server/services/analysisCache");
+    const analysisCacheKey = `verify:${exam}:all`;
+    analysisCache.set(analysisCacheKey, { stale: true });
+    assert.ok(analysisCache.get(analysisCacheKey), "分析缓存夹具已写入");
     const swapped = await amendShort([{ questionNumber: 2, scoreType: "subjective", score: 5.5 }, { questionNumber: 3, scoreType: "subjective", score: 2 }]);
+    assert.equal(analysisCache.get(analysisCacheKey), undefined, "逐题分互换（总分不变）后分析缓存被失效");
     assert.equal(swapped.status, 200, await swapped.clone().text());
     assert.equal((await swapped.json()).finalScore, 7, "总分不变但逐题分互换");
     assert.equal((await db.get("SELECT total_score FROM student_scores WHERE exam_id=? AND student_id=?", exam, student)).total_score, 39, "学生总分不变");
@@ -444,7 +455,33 @@ try {
     [[student, 90, 1, 100], [other, 80, 2, 0]],
     "两名学生逐行：名次 1/2、百分位 100/0"
   );
-  console.log(`${db.dialect}: ${parts.length} ordered panels, incomplete receipt and files, late first page, legacy claim, student renumbering and reuse, ambiguous replay, inherited half-point vote 20.5, invalid draft rejected with claim and votes retained, ceil double review 5.5 + 1 = 6.5, block full mark 8.5, sparse double reviews 1.5 + 1.5 + 1 = 4, unreachable totals return 422 with claims and votes retained, arbitration 32, latest import 45, amendment identical keeps publish / disputed rejected / changed unpublishes, ranking binding 1/2 pct 100/0`);
+  // 特权阅卷人的可领份数不能被持有量配额截断：领取接口对管理员/学年主任豁免配额，
+  // 题块选择页若把 remainingForMe 截成 0，就会把可进入的题块显示成「已完成」。
+  {
+    const { getAvailableBlocksForTeacher } = await import("../src/server/services/ReviewAssignmentService");
+    const { MAX_HELD_PAPERS_TOTAL } = await import("../src/shared/reviewPoolLimits");
+    const quotaAdmin = await user("quota-admin", 1);
+    for (let index = 0; index < MAX_HELD_PAPERS_TOTAL; index += 1) {
+      await db.run(`INSERT INTO answer_block_crops(id,card_id,exam_id,student_id,source_type,source_record_id,
+        block_id,block_type,page_number,segment_index,question_numbers,rect_json,image_path,width_px,height_px,dpi,status,claimed_by)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        `quota-held-${index}`, card.id, exam, student, "twain_scan_record", `quota-held-${index}`,
+        "quota-held", "subjective", 1, index, "[]", "{}", "unused.png", 10, 10, 150, "ready", quotaAdmin);
+    }
+    for (let index = 0; index < 3; index += 1) {
+      await db.run(`INSERT INTO answer_block_crops(id,card_id,exam_id,student_id,source_type,source_record_id,
+        block_id,block_type,page_number,segment_index,question_numbers,rect_json,image_path,width_px,height_px,dpi,status)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        `quota-target-${index}`, card.id, exam, student, "twain_scan_record", `quota-target-${index}`,
+        "quota-target", "subjective", 1, index, "[]", "{}", "unused.png", 10, 10, 150, "ready");
+    }
+    const privilegedBlocks = await getAvailableBlocksForTeacher(exam, quotaAdmin, db, { role_id: 1, role_name: "admin" });
+    const target = privilegedBlocks.find((block) => block.blockId === "quota-target");
+    assert.ok(target, "特权阅卷人可见自由领卷题块");
+    assert.equal(target!.remainingForMe, 3, "全局配额已满时，特权阅卷人的可领份数仍按免费配额计算");
+    assert.equal(target!.canEnter, true, "特权阅卷人仍被允许进入该题块");
+  }
+  console.log(`${db.dialect}: ${parts.length} ordered panels, incomplete receipt and files, late first page, legacy claim, student renumbering and reuse, ambiguous replay, inherited half-point vote 20.5, invalid draft rejected with claim and votes retained, ceil double review 5.5 + 1 = 6.5, block full mark 8.5, sparse double reviews 1.5 + 1.5 + 1 = 4, unreachable totals return 422 with claims and votes retained, arbitration 32, latest import 45, amendment identical keeps publish / disputed rejected / changed unpublishes, analysis cache invalidated on question swap, privileged quota exempt, ranking binding 1/2 pct 100/0`);
 } finally {
   server.close();
   await once(server, "close");

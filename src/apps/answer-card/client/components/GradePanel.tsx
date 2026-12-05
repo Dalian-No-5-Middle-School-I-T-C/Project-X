@@ -31,6 +31,8 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
   const [amendTarget, setAmendTarget] = useState<RecentReviewedCrop | null>(null);
   const [saving, setSaving] = useState(false);
   const [claiming, setClaiming] = useState(false);
+  /** 手动「领取下一份」与提交后的自动续领共用这把在途锁。 */
+  const claimingRef = useRef(false);
   const [sessionLoaded, setSessionLoaded] = useState(false);
   const [annotations, setAnnotations] = useState<ReviewAnnotation[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -79,9 +81,18 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
     return res.data.entries;
   }, [examId, blockId]);
 
+  const appendClaimedPaper = useCallback((paper: ReviewBlockCropItem) => {
+    setQueue((prev) => {
+      if (prev.some((item) => item.id === paper.id)) return prev;
+      setCurrentIndex(prev.length);
+      return [...prev, paper];
+    });
+  }, []);
+
   // Issue #174: 从试卷池领取下一份（题块总分模式同样走池，避免重复批阅）
   const claimNext = useCallback(async () => {
-    if (claiming) return;
+    if (claimingRef.current) return;
+    claimingRef.current = true;
     setClaiming(true);
     setError(null);
     try {
@@ -90,27 +101,29 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
         { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) }
       );
       if (!res.ok || !res.data) throw new Error(res.error ?? "领卷失败");
-      setQueue((prev) => {
-        setCurrentIndex(prev.length);
-        return [...prev, res.data!];
-      });
+      appendClaimedPaper(res.data);
     } catch (err: any) {
       setError(err.message);
     } finally {
+      claimingRef.current = false;
       setClaiming(false);
     }
-  }, [examId, blockId, claiming]);
+  }, [examId, blockId, appendClaimedPaper]);
 
   // 提交后队列清空时自动续领一份；池里没有卷只提示批完，不当作错误。
+  // 与手动领取共用 claimingRef：并发两次领取会在服务端预留两份卷，后到的响应若直接
+  // 覆盖队列，先领到的那份就此消失在界面里，直到领取超时才回到池中。
   const autoClaimNext = useCallback(async () => {
+    if (claimingRef.current) return;
+    claimingRef.current = true;
+    setClaiming(true);
     try {
       const res = await fetchJson<{ ok: boolean; data?: ReviewBlockCropItem; error?: string }>(
         `/api/review-pool/exams/${examId}/blocks/${encodeURIComponent(blockId)}/claim`,
         { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) }
       );
       if (res.ok && res.data) {
-        setQueue([res.data]);
-        setCurrentIndex(0);
+        appendClaimedPaper(res.data);
         setError(null);
         return;
       }
@@ -125,8 +138,11 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
         setError(message);
         setErrorTone("error");
       }
+    } finally {
+      claimingRef.current = false;
+      setClaiming(false);
     }
-  }, [examId, blockId]);
+  }, [examId, blockId, appendClaimedPaper]);
 
   // 选分、翻页和提交都写同一个会话，按操作顺序落库。
   const saveSession = useCallback((idx: number, scores: Record<string, number>, cropId?: string) => {

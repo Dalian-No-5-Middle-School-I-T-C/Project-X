@@ -41,6 +41,9 @@ export function arbitrationScoreError(value: number, rule: ArbitrationQuestionRu
   }
   if (!Number.isFinite(value)) return `第${rule.number}题需要填写有效分数`;
   if (value < 0 || value > rule.maxScore) return `第${rule.number}题分数须在 0 至 ${rule.maxScore} 分之间`;
+  // 满分本身就是合法端点：权威满分可能带小数（如 2.5 分而步长取 1），不能因为除不尽步长
+  // 就拒绝仲裁人给满分。普通网阅校验（ReviewService）已是同一口径。
+  if (Math.abs(value - rule.maxScore) <= 1e-7) return null;
   const steps = value / rule.step;
   if (Math.abs(steps - Math.round(steps)) > 1e-7) {
     return `第${rule.number}题分数须按 ${rule.step} 分的步长填写`;

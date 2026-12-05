@@ -149,10 +149,18 @@ export function objectiveScoringStep(
   const fallback = definition.score / (definition.optionCount || 1);
   const rule = definition.scoringRule;
   if (!rule) return fallback;
-  if (rule.type === "fixed_partial") return rule.partialScore;
-  const values = rule.type === "per_selected_count"
-    ? Object.values(rule.partialScores)
-    : Object.values(rule.partialScoresByCorrectCount).flatMap((row) => Object.values(row ?? {}));
+  const wrongOrExtra = Number(rule.wrongOrExtraScore ?? 0);
+  const hasWrongOutcome = Number.isFinite(wrongOrExtra) && Math.abs(wrongOrExtra) > 0;
+  // 没有错选计分时保持原语义（含部分分为 0 的退化规则）。
+  if (rule.type === "fixed_partial" && !hasWrongOutcome) return rule.partialScore;
+  const values = rule.type === "fixed_partial"
+    ? [rule.partialScore]
+    : rule.type === "per_selected_count"
+      ? Object.values(rule.partialScores)
+      : Object.values(rule.partialScoresByCorrectCount).flatMap((row) => Object.values(row ?? {}));
+  // 错选/多选扣分同样是判分规则实际会产出的分值（例如固定部分分 2 分、错选记 1 分）。
+  // 只按部分分求步进会把机改已经落库的合法分数判成非法，老师一改就被 400。
+  if (hasWrongOutcome) values.push(Math.abs(wrongOrExtra));
   let step = 0;
   for (const value of values) {
     const scaled = Math.round(Math.abs(Number(value)) * 1000);
