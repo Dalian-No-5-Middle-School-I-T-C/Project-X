@@ -150,6 +150,14 @@ function ScannerAppInner({ onUploadRegion }: { onUploadRegion: (node: HTMLDivEle
     else clearActivePostprocess(user.id);
   }, [selectedCardId, selectedCardTitle, postSessions, page, user?.id, liveScanSessionId]);
 
+  // 后处理批次被全部清空后回工作台：page 停在 postprocess 会落到选卡页，且保留已选卡。
+  useEffect(() => {
+    if (page !== "postprocess" || !selectedCardId || postSessions.length > 0) return;
+    clearActivePostprocess(user?.id);
+    clearPostprocessView(selectedCardId, user?.id);
+    setPage("workspace");
+  }, [page, selectedCardId, postSessions.length, user?.id]);
+
   // 登出/会话过期时清掉工作台选择，避免下一个登录账号继承上一人的扫描会话。
   // 同账号重登也要忘掉上次选卡：否则空的内存列表会按「刚才那张卡」写回去，把已保存批次盖掉。
   useEffect(() => {
@@ -196,6 +204,7 @@ function ScannerAppInner({ onUploadRegion }: { onUploadRegion: (node: HTMLDivEle
         cardTitle={selectedCardTitle}
         sessions={postSessions}
         userId={user?.id ?? null}
+        onSessionRemoved={(sessionId) => setPostSessions(prev => prev.filter(item => item.sessionId !== sessionId))}
         onBack={() => { clearActivePostprocess(user?.id); clearPostprocessView(selectedCardId, user?.id); setPage("workspace"); }}
         onContinueScan={() => {
           clearPostprocessView(selectedCardId, user?.id);

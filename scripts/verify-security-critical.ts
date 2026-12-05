@@ -645,12 +645,16 @@ async function main(): Promise<void> {
     const scannerKeyHeaders = { "X-Api-Key": "key-scanner" };
     const rowCount = (sql: string, ...args: unknown[]) =>
       (db.prepare(sql).get(...args) as { count: number }).count;
-    async function newScanSession(pageCount?: number | string): Promise<{ status: number; sessionId: string; token: string }> {
+    async function newScanSession(
+      pageCount?: number | string,
+      options: { cardId?: string; cardVersion?: string } = {},
+    ): Promise<{ status: number; sessionId: string; token: string }> {
       const response = await fetch(`${base}/api/scanner/upload/sessions`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...scannerKeyHeaders },
         body: JSON.stringify({
-          cardId: "critical-card", cardVersion: criticalCardVersion, name: "安全批次验收", dpi: 300, paperSize: "A4",
+          cardId: options.cardId ?? "critical-card", cardVersion: options.cardVersion ?? criticalCardVersion,
+          name: "安全批次验收", dpi: 300, paperSize: "A4",
           ...(pageCount === undefined ? {} : { pageCount })
         })
       });
@@ -1830,7 +1834,25 @@ async function main(): Promise<void> {
       "被拒的上传不产生任何改写，已入库成绩对应的页面原样保留");
 
     // ── R07：切块清单字段收敛，落盘路径由服务端决定
-    const r07Session = await newScanSession();
+    // 切块上传现在还会核对清单坐标与当前版式；critical-card 本体是无题块的空卡，
+    // 这里给这条用例建一张带客观题块的专用卡，坐标取当前布局里的真实切块矩形。
+    const { createDefaultCard } = await import("../src/shared/defaultCard");
+    const { buildLayout } = await import("../src/shared/layout");
+    const cropCard = createDefaultCard("critical-crop-card", "shuxue", "A4");
+    cropCard.bodyBlocks = [{
+      id: "r07-block", type: "objective", title: "第 1 题", questionStart: 1, questionCount: 1,
+      optionCount: 4, mode: "single", scorePerQuestion: 5, density: "normal", answerKey: { "1": ["A"] },
+    }];
+    await new CardRepository().createCard(cropCard);
+    await new CardRepository().updateCard(cropCard);
+    const cropCardVersion = await serverCardVersion("critical-crop-card");
+    const cropPage = buildLayout(cropCard).pages.find(page => page.pageNumber === 1)!;
+    const cropBlock = cropPage.blocks.find(block => (block as { blockId?: string }).blockId === "r07-block") as
+      | { frameRect?: { x: number; y: number; width: number; height: number }; rect: { x: number; y: number; width: number; height: number } }
+      | undefined;
+    const cropRect = cropBlock?.frameRect ?? cropBlock?.rect;
+    if (!cropRect) throw new Error("切块夹具：布局页上缺少 r07-block");
+    const r07Session = await newScanSession(undefined, { cardId: "critical-crop-card", cardVersion: cropCardVersion });
     db.prepare("UPDATE twain_scan_records SET ocr_status='uploaded', identity_json=?, student_id=? WHERE id=?")
       .run(JSON.stringify({ status: "verified", code: "OK", cardId: "critical-card", pageNumber: 1 }), "S1001", r07Session.token);
     const evilManifestForm = new FormData();
@@ -1842,11 +1864,23 @@ async function main(): Promise<void> {
     const evilManifestBody = await evilManifest.json() as { message?: string };
     check(evilManifest.status === 400 && (evilManifestBody.message ?? "").includes("切块清单无效"),
       "清单里的 pageNumber=\"../../evil\" 被 400 拒绝（不再参与落盘文件名）");
+    // 坐标与当前版式不一致的切块要被 409 拒绝（新版式校验的负例）。
+    const badRectForm = new FormData();
+    badRectForm.append("crops", new Blob([pngBytes], { type: "image/png" }), "crop.png");
+    badRectForm.append("manifest", JSON.stringify([
+      { ...validManifest("crop.png"), blockId: "r07-block", segmentIndex: 1, rect: { ...cropRect, x: cropRect.x + 50 } }
+    ]));
+    const badRect = await fetch(cropsUrl(r07Session.sessionId, r07Session.token), {
+      method: "POST", headers: scannerKeyHeaders, body: badRectForm
+    });
+    const badRectBody = await badRect.json() as { code?: string };
+    check(badRect.status === 409 && badRectBody.code === "SCAN_LAYOUT_MISMATCH",
+      "切块坐标与当前版式不一致时 409 拒绝（不按客户端坐标落盘）");
     const escapedTarget = path.join(dataRoot, "..", "r07-escaped.png");
     const pathOverrideForm = new FormData();
     pathOverrideForm.append("crops", new Blob([pngBytes], { type: "image/png" }), "crop.png");
     pathOverrideForm.append("manifest", JSON.stringify([
-      { ...validManifest("crop.png"), path: escapedTarget, imagePath: escapedTarget, extra: "x" }
+      { ...validManifest("crop.png"), blockId: "r07-block", segmentIndex: 1, rect: cropRect, path: escapedTarget, imagePath: escapedTarget, extra: "x" }
     ]));
     const pathOverride = await fetch(cropsUrl(r07Session.sessionId, r07Session.token), {
       method: "POST", headers: scannerKeyHeaders, body: pathOverrideForm

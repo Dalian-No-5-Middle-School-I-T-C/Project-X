@@ -47,6 +47,7 @@ export function GradeLadder() {
   const [selectedExamId, setSelectedExamId] = useState<number | null>(null);
   const [selectedGroupId, setSelectedGroupId] = useState<number | null>(null);
   const [crossMode, setCrossMode] = useState<"week" | "selected" | "group">("week");
+  const [selectedCrossExamIds, setSelectedCrossExamIds] = useState<number[]>([]);
 
   // 天梯开关
   const [ladderEnabled, setLadderEnabled] = useState<boolean | null>(null);
@@ -110,7 +111,13 @@ export function GradeLadder() {
       } else if (scope === "group" && selectedGroupId) {
         url = `/api/ladder/exam-groups/${selectedGroupId}`;
       } else if (scope === "cross") {
-        url = `/api/ladder/cross-exam?mode=${crossMode}`;
+        if (crossMode === "selected" && selectedCrossExamIds.length === 0) {
+          setData(null);
+          setError("请至少选择一场考试后再查看跨考榜单");
+          return;
+        }
+        url = `/api/ladder/cross-exam?mode=${crossMode}`
+          + (crossMode === "selected" ? `&examIds=${selectedCrossExamIds.join(",")}` : "");
       } else {
         setBusy(false);
         return;
@@ -126,7 +133,7 @@ export function GradeLadder() {
     } finally {
       setBusy(false);
     }
-  }, [scope, selectedExamId, selectedGroupId, crossMode]);
+  }, [scope, selectedExamId, selectedGroupId, crossMode, selectedCrossExamIds]);
 
   useEffect(() => {
     if (ladderEnabled || isAdmin) {
@@ -263,6 +270,26 @@ export function GradeLadder() {
               <SelectItem value="group">大考组模式</SelectItem>
             </SelectContent>
           </Select>
+        )}
+
+        {scope === "cross" && crossMode === "selected" && (
+          <div className="flex max-h-28 w-full flex-wrap gap-1.5 overflow-auto rounded-md border border-border-subtle bg-card p-2">
+            {exams.length === 0 && <span className="text-xs text-muted-foreground">暂无可选考试</span>}
+            {exams.map((exam) => {
+              const active = selectedCrossExamIds.includes(exam.id);
+              return (
+                <Button
+                  key={exam.id}
+                  size="sm"
+                  variant={active ? "primary" : "outline"}
+                  onClick={() => setSelectedCrossExamIds((prev) =>
+                    active ? prev.filter((id) => id !== exam.id) : [...prev, exam.id])}
+                >
+                  {exam.name}{exam.subject ? ` · ${exam.subject}` : ""}
+                </Button>
+              );
+            })}
+          </div>
         )}
 
         <Button

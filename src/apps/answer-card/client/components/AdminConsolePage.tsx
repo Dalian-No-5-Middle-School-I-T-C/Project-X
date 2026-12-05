@@ -3,7 +3,7 @@ import { AlertTriangle, CheckCircle2, RefreshCw } from "lucide-react";
 import { fetchJson } from "../auth/api";
 import { cn } from "../lib/utils";
 import type { BuildInfo } from "../../../../shared/buildInfo";
-import { Button, Field, Input, Switch, Card } from "./ui/v2";
+import { Button, Checkbox, Field, Input, Switch, Card } from "./ui/v2";
 
 interface Props {
   onBack: () => void;
@@ -168,6 +168,8 @@ export function AdminConsolePage({ onBack }: Props) {
   const [dataQuality, setDataQuality] = useState<DataQuality | null>(null);
   const [policies, setPolicies] = useState<RetentionPolicy[]>([]);
   const [softDeleted, setSoftDeleted] = useState<SoftDeletedExam[] | null>(null);
+  const [restoreSelected, setRestoreSelected] = useState<Set<number>>(() => new Set());
+  const [restoringBatch, setRestoringBatch] = useState(false);
   const [build, setBuild] = useState<BuildStatus | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const [msg, setMsg] = useState<{ tone: "success" | "error"; text: string } | null>(null);
@@ -232,6 +234,30 @@ export function AdminConsolePage({ onBack }: Props) {
     } catch (e: any) {
       setMsg({ tone: "error", text: e?.message || "恢复失败" });
     }
+  };
+
+  const restoreSelectedExams = async () => {
+    const ids = [...restoreSelected];
+    if (ids.length === 0) return;
+    if (!window.confirm(`确认恢复选中的 ${ids.length} 场考试？恢复后师生重新可见。`)) return;
+    setRestoringBatch(true);
+    setMsg(null);
+    let restored = 0;
+    const failed: number[] = [];
+    for (const examId of ids) {
+      try {
+        await fetchJson(`/api/admin/console/exams/${examId}/restore`, { method: "POST" });
+        restored += 1;
+      } catch {
+        failed.push(examId);
+      }
+    }
+    setRestoringBatch(false);
+    setRestoreSelected(new Set());
+    setRefreshTick((t) => t + 1);
+    setMsg(failed.length
+      ? { tone: "error", text: `已恢复 ${restored} 场，失败 ${failed.length} 场：${failed.map((id) => `#${id}`).join("、")}` }
+      : { tone: "success", text: `已恢复 ${restored} 场考试，对师生重新可见` });
   };
 
   return (
@@ -429,9 +455,39 @@ export function AdminConsolePage({ onBack }: Props) {
           <p className="text-xs text-muted-foreground">当前没有被保留策略清理的考试。</p>
         ) : (
           <div className="flex flex-col gap-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setRestoreSelected(
+                  restoreSelected.size === softDeleted.length ? new Set() : new Set(softDeleted.map((item) => item.examId))
+                )}
+              >
+                {restoreSelected.size === softDeleted.length ? "取消全选" : "全选"}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={restoreSelected.size === 0 || restoringBatch}
+                loading={restoringBatch}
+                onClick={() => void restoreSelectedExams()}
+              >
+                批量恢复（{restoreSelected.size}）
+              </Button>
+            </div>
             {softDeleted.map((e) => (
-              <div key={e.examId} className="flex items-center justify-between rounded-md border border-border-subtle bg-secondary px-3 py-2 text-sm">
-                <span className="text-foreground">
+              <div key={e.examId} className="flex items-center justify-between gap-3 rounded-md border border-border-subtle bg-secondary px-3 py-2 text-sm">
+                <Checkbox
+                  checked={restoreSelected.has(e.examId)}
+                  onCheckedChange={(checked) => setRestoreSelected((prev) => {
+                    const next = new Set(prev);
+                    if (checked === true) next.add(e.examId);
+                    else next.delete(e.examId);
+                    return next;
+                  })}
+                  aria-label={`选择考试 #${e.examId}`}
+                />
+                <span className="min-w-0 flex-1 truncate text-foreground">
                   #{e.examId} {e.examName ?? "（已删除考试）"}
                   {e.subject ? <span className="ml-2 text-xs text-muted-foreground">{e.subject}</span> : null}
                 </span>

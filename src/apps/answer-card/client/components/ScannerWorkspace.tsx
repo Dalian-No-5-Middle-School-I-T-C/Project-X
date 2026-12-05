@@ -28,7 +28,7 @@ import { SkinSwitcher } from "./SkinSwitcher";
 import type { AnswerCard, CombinedGradingBatchResult, CombinedGradingRow } from "../../../../shared/types";
 import { buildLayout } from "../../../../shared/layout";
 import { mapImportedScanPages } from "../../../../shared/scanPages";
-import { cardFingerprint } from "../../../../shared/cardVersion";
+import { cardFingerprint, gradingVersion, layoutFingerprint } from "../../../../shared/cardVersion";
 import {
   Badge,
   Button,
@@ -178,7 +178,10 @@ export function ScannerWorkspace({ cardId, cardTitle, onBack, skin, onSkinChange
       setGradingResult(result);
       if (uploadCard) {
         const card = uploadCard;
-        if (result.cardVersion !== cardFingerprint(card)) throw new Error("识别期间答题卡版本发生变化，请重新导入");
+        const cardVersion = cardFingerprint(card);
+        const cardLayoutVersion = layoutFingerprint(card);
+        const cardGradingVersion = gradingVersion(card);
+        if (result.cardVersion !== cardVersion) throw new Error("识别期间答题卡版本发生变化，请重新导入");
         const pages = mapImportedScanPages(result.rows.length, buildLayout(uploadCard).pages.length, uploadCard.sided);
         const groups = new Map<string, Array<{ file: File; page: typeof pages[number]; uploadPayloadUrl?: string }>>();
         result.rows.forEach((row, index) => {
@@ -192,7 +195,9 @@ export function ScannerWorkspace({ cardId, cardTitle, onBack, skin, onSkinChange
         for (const [groupId, group] of groups) {
           const id = scannerUploadManager.startUpload({
             trackResults: true, kind: "import", identityMode: legacyIdentity ? "legacy" : "strict",
-            cardId, cardVersion: cardFingerprint(card), name: `导入_${cardTitle}_第${Number(groupId) + 1}份`,
+            cardId, cardVersion,
+            layoutFingerprint: cardLayoutVersion, gradingVersion: cardGradingVersion,
+            name: `导入_${cardTitle}_第${Number(groupId) + 1}份`,
             paperSize: uploadCard.paper.size,
             pages: group.map(({ file, page, uploadPayloadUrl }) => ({ ...page, uploadPayloadUrl, getBlob: async () => file })),
           });

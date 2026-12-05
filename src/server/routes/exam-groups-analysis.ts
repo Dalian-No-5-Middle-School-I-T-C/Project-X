@@ -5,6 +5,7 @@ import { examClassJoin, examClassId, examClassJoinedAt } from "../services/examC
 import { ZipArchive } from "archiver";
 import XLSX from "xlsx";
 import { competitionRank } from "../../shared/ranking";
+import { buildExamGroupExportOverview, examGroupSubjectLabels, selectExamGroupExportMembers, type ExamGroupExportScore } from "../services/examGroupExport";
 import { AnalysisRepository } from "../repositories/AnalysisRepository";
 import { getAnalysisThresholds } from "../services/analysisConfig";
 import { decryptField } from "../lib/field-crypto";
@@ -503,11 +504,15 @@ router.post("/export", requireReadableGroup, requireGroupViewScores, async (req:
   try {
     const db = getMysqlDb();
     const groupId = Number(req.params.groupId);
-    const { includeOverview = true, subjectExamIds = [], includeObjectiveSub = true, includeSubjectiveSub = true }
-      = req.body as {
-        includeOverview?: boolean; subjectExamIds?: number[];
-        includeObjectiveSub?: boolean; includeSubjectiveSub?: boolean;
-      };
+    const input = (req.body ?? {}) as {
+      includeOverview?: boolean; subjectExamIds?: number[];
+      includeObjectiveSub?: boolean; includeSubjectiveSub?: boolean;
+    };
+    const {
+      includeOverview = true,
+      includeObjectiveSub = true,
+      includeSubjectiveSub = true,
+    } = input;
 
     const group = await db.get(`
       SELECT eg.name, eg.total_score_mode
@@ -516,17 +521,24 @@ router.post("/export", requireReadableGroup, requireGroupViewScores, async (req:
     if (!group) { res.status(404).json({ message: "大考不存在" }); return; }
 
     const members = await db.all(`
-      SELECT egm.exam_id, e.name as exam_name, e.subject as subject, egm.sort_order
+      SELECT egm.exam_id, e.name as exam_name, e.subject as subject, egm.sort_order, e.assigned_formula
       FROM exam_group_members egm
       JOIN exams e ON e.id = egm.exam_id
       WHERE egm.group_id = ? AND ${EXAM_NOT_SOFT_DELETED_SQL}
       ORDER BY egm.sort_order, egm.id
-    `, groupId) as Array<{ exam_id: number; exam_name: string; subject: string | null; sort_order: number }>;
+    `, groupId) as Array<{ exam_id: number; exam_name: string; subject: string | null; sort_order: number; assigned_formula: string | null }>;
 
     if (members.length === 0) {
       res.status(400).json({ message: "大考中没有关联考试" });
       return;
     }
+
+    const selection = selectExamGroupExportMembers(members, input.subjectExamIds);
+    if (!selection.ok) {
+      res.status(400).json({ message: selection.message });
+      return;
+    }
+    const selectedExamIds = new Set(selection.examIds);
 
     // Set headers for ZIP
     const safeName = group.name.replace(/[\\/:*?"<>|]/g, "_");
@@ -543,7 +555,7 @@ router.post("/export", requireReadableGroup, requireGroupViewScores, async (req:
         SELECT
           ss.student_id, ss.exam_id, ss.total_score, ss.assigned_score,
           u.student_number, u.name,
-          c.name as class_name
+          c.id as class_id, c.name as class_name
         FROM student_scores ss
         JOIN users u ON u.id = ss.student_id
         ${examClassJoin("ss.student_id", "ss.exam_id")}
@@ -551,89 +563,14 @@ router.post("/export", requireReadableGroup, requireGroupViewScores, async (req:
         LEFT JOIN grades g ON g.id = c.grade_id
         WHERE ss.exam_id IN (${memberIds.map(() => "?").join(",")})
         ORDER BY (c.id IS NOT NULL AND c.archived_at IS NULL AND g.archived_at IS NULL) DESC, ${examClassJoinedAt()} DESC, c.id DESC
-      `, ...memberIds) as Array<{
-        student_id: number; exam_id: number; total_score: number; assigned_score: number | null;
-        student_number: string; name: string; class_name: string | null;
-      }>;
+      `, ...memberIds) as ExamGroupExportScore[];
 
       allScores.sort((a, b) => memberIds.indexOf(a.exam_id) - memberIds.indexOf(b.exam_id));
-
-      // Build student map
-      const stuMap = new Map<number, { number: string; name: string; className: string; exams: Map<number, { raw: number; assigned: number | null }> }>();
-      for (const s of allScores) {
-        if (!stuMap.has(s.student_id)) {
-          stuMap.set(s.student_id, {
-            number: s.student_number, name: s.name,
-            className: s.class_name || "未知班级", exams: new Map()
-          });
-        }
-        stuMap.get(s.student_id)!.exams.set(s.exam_id, { raw: s.total_score, assigned: s.assigned_score });
-      }
-
-      // Build overview rows
-      const overviewHeaders = ["班级", "姓名", "总分", "总分年排", "总分班排"];
-      for (const m of members) {
-        const sub = m.subject || `科目${m.exam_id}`;
-        overviewHeaders.push(`${sub}原始分`, `${sub}年排`, `${sub}班排`);
-      }
-
-      const overviewRows: Record<string, string | number>[] = [];
-      for (const [, stu] of stuMap) {
-        let totalRaw = 0;
-        for (const m of members) {
-          const score = stu.exams.get(m.exam_id);
-          totalRaw += score?.raw ?? 0;
-        }
-
-        const row: Record<string, string | number> = {
-          "班级": stu.className, "姓名": stu.name, "总分": totalRaw
-        };
-        for (const m of members) {
-          const score = stu.exams.get(m.exam_id);
-          const sub = m.subject || `科目${m.exam_id}`;
-          row[`${sub}原始分`] = score?.raw ?? "";
-          row[`${sub}年排`] = "";
-          row[`${sub}班排`] = "";
-        }
-        overviewRows.push(row);
-      }
-
-      // Sort by total descending
-      overviewRows.sort((a, b) => (b["总分"] as number) - (a["总分"] as number));
-
-      // Fill ranks — dense ranking
-      competitionRank(overviewRows, (r) => r["总分"] as number, (r, rank) => { r["总分年排"] = rank; });
-      const cgMap = new Map<string, typeof overviewRows>();
-      for (const r of overviewRows) {
-        const key = r["班级"] as string;
-        if (!cgMap.has(key)) cgMap.set(key, []);
-        cgMap.get(key)!.push(r);
-      }
-      for (const cg of cgMap.values()) {
-        competitionRank(cg, (r) => r["总分"] as number, (r, rank) => { r["总分班排"] = rank; });
-      }
-
-      // Fill per-subject ranks
-      for (const m of members) {
-        const sub = m.subject || `科目${m.exam_id}`;
-        const rawKey = `${sub}原始分`;
-        const grKey = `${sub}年排`;
-        const crKey = `${sub}班排`;
-
-        const sorted = [...overviewRows].sort((a, b) => (b[rawKey] as number || 0) - (a[rawKey] as number || 0));
-        const withScore = sorted.filter((r) => r[rawKey] !== "");
-        competitionRank(withScore, (r) => r[rawKey] as number, (r, rank) => { r[grKey] = rank; });
-
-        const classSorted = new Map<string, typeof withScore>();
-        for (const r of withScore) {
-          const key = r["班级"] as string;
-          if (!classSorted.has(key)) classSorted.set(key, []);
-          classSorted.get(key)!.push(r);
-        }
-        for (const cs of classSorted.values()) {
-          competitionRank(cs, (r) => r[rawKey] as number, (r, rank) => { r[crKey] = rank; });
-        }
-      }
+      const { headers: overviewHeaders, rows: overviewRows } = buildExamGroupExportOverview(
+        members,
+        allScores,
+        group.total_score_mode === "assigned" ? "assigned" : "raw",
+      );
 
       const wsOverview = XLSX.utils.json_to_sheet(overviewRows, { header: overviewHeaders });
       const overviewWb = XLSX.utils.book_new();
@@ -643,9 +580,9 @@ router.post("/export", requireReadableGroup, requireGroupViewScores, async (req:
     }
 
     // ── 2. Per-subject sheets ──
-    const exportExams = subjectExamIds.length > 0
-      ? members.filter((m) => subjectExamIds.includes(m.exam_id))
-      : members;
+    const exportExams = members.filter((m) => selectedExamIds.has(m.exam_id));
+    // 同科目多场考试使用与总览一致的消歧名，ZIP 内的工作表文件名不能互相覆盖。
+    const subjectLabels = examGroupSubjectLabels(members);
 
     for (const m of exportExams) {
       // Get question scores
@@ -668,46 +605,56 @@ router.post("/export", requireReadableGroup, requireGroupViewScores, async (req:
       // Get total scores for ranking
       const scoreRows = await db.all(`
         SELECT ss.student_id, ss.total_score, ss.assigned_score,
-               ss.objective_score, ss.subjective_score
-        FROM student_scores ss WHERE ss.exam_id = ?
+               ss.objective_score, ss.subjective_score,
+               u.student_number, u.name
+        FROM student_scores ss
+        JOIN users u ON u.id = ss.student_id
+        WHERE ss.exam_id = ?
         ORDER BY ss.total_score DESC
       `, m.exam_id) as Array<{
         student_id: number; total_score: number; assigned_score: number | null;
         objective_score: number; subjective_score: number;
+        student_number: string; name: string;
       }>;
 
       // Build grade rank — dense ranking
       const gradeRankMap = new Map<number, number>();
       competitionRank(scoreRows, (r) => r.total_score, (r, rank) => { gradeRankMap.set(r.student_id, rank); });
 
-      // Class rank — dense ranking within each class
+      // Class rank — dense ranking within each class (按班级 ID 分组：同名班级不是同一个班)
       const classSorted = await db.all(`
-        SELECT ss.student_id, ss.total_score, c.name as class_name
+        SELECT ss.student_id, ss.total_score, c.id as class_id, c.name as class_name
         FROM student_scores ss
         ${examClassJoin("ss.student_id", "ss.exam_id")}
         LEFT JOIN classes c ON c.id = ${examClassId()}
         LEFT JOIN grades g ON g.id = c.grade_id
         WHERE ss.exam_id = ?
         ORDER BY ss.total_score DESC, (c.id IS NOT NULL AND c.archived_at IS NULL AND g.archived_at IS NULL) DESC, ${examClassJoinedAt()} DESC, c.id DESC
-      `, m.exam_id) as Array<{ student_id: number; total_score: number; class_name: string | null }>;
+      `, m.exam_id) as Array<{ student_id: number; total_score: number; class_id: number | null; class_name: string | null }>;
       const classRankMap = new Map<number, number>();
+      const studentClassName = new Map<number, string | null>();
       const cGroups = new Map<string, Array<{ student_id: number; total_score: number }>>();
       for (const cs of classSorted) {
-        const key = cs.class_name || "__unassigned__";
+        const key = cs.class_id == null ? "__unassigned__" : String(cs.class_id);
         if (!cGroups.has(key)) cGroups.set(key, []);
         cGroups.get(key)!.push({ student_id: cs.student_id, total_score: cs.total_score });
+        if (!studentClassName.has(cs.student_id)) studentClassName.set(cs.student_id, cs.class_name);
       }
       for (const cg of cGroups.values()) {
         competitionRank(cg, (r) => r.total_score, (r, rank) => { classRankMap.set(r.student_id, rank); });
       }
 
-      // Per-student map of question scores
+      // Per-student map of question scores and identity (班级/姓名/考号)
       const stuQsMap = new Map<number, Map<number, { score: number; maxScore: number; type: string }>>();
+      const studentInfo = new Map<number, { studentNumber: string; name: string; className: string | null }>();
       for (const qs of qsRows) {
         if (!stuQsMap.has(qs.student_id)) stuQsMap.set(qs.student_id, new Map());
         stuQsMap.get(qs.student_id)!.set(qs.question_number, {
           score: qs.score, maxScore: qs.max_score, type: qs.score_type
         });
+        if (!studentInfo.has(qs.student_id)) {
+          studentInfo.set(qs.student_id, { studentNumber: qs.student_number, name: qs.name, className: qs.class_name });
+        }
       }
 
       // Determine question list
@@ -722,10 +669,9 @@ router.post("/export", requireReadableGroup, requireGroupViewScores, async (req:
       const subQuestions = qList.filter((q) => q.score_type === "subjective");
 
       // Build headers
-      const headers = ["班级", "姓名", "原始分", "年排", "班排"];
-      if (scoreRows.some((s) => s.assigned_score != null && s.assigned_score !== s.total_score)) {
-        headers.push("赋分");
-      }
+      const includeAssigned = scoreRows.some((s) => s.assigned_score != null && s.assigned_score !== s.total_score);
+      const headers = ["班级", "姓名", "考号", "原始分", "年排", "班排"];
+      if (includeAssigned) headers.push("赋分");
       headers.push("客观分", "主观分");
 
       if (includeObjectiveSub && objQuestions.length > 0) {
@@ -739,16 +685,20 @@ router.post("/export", requireReadableGroup, requireGroupViewScores, async (req:
       const sheetRows: Record<string, string | number>[] = [];
       for (const sr of scoreRows) {
         const qsMap = stuQsMap.get(sr.student_id);
+        const info = studentInfo.get(sr.student_id);
         const row: Record<string, string | number> = {
-          "班级": qsRows.find((q) => q.student_id === sr.student_id)?.class_name || "未知班级",
-          "姓名": qsRows.find((q) => q.student_id === sr.student_id)?.name || "",
+          // 只有总分、没有逐题行的学生也要保留班级/姓名/考号：退回总分查询与班级查询的字段。
+          "班级": info?.className ?? studentClassName.get(sr.student_id) ?? "未知班级",
+          "姓名": info?.name || sr.name || "",
+          "考号": info?.studentNumber || sr.student_number || "",
           "原始分": sr.total_score,
           "年排": gradeRankMap.get(sr.student_id) || 0,
           "班排": classRankMap.get(sr.student_id) || 0,
           "客观分": sr.objective_score,
           "主观分": sr.subjective_score
         };
-        if (sr.assigned_score != null && sr.assigned_score !== sr.total_score) {
+        // 赋分列存在时写出每一名学生的非空赋分；与原始分相同不等于「没有赋分」。
+        if (includeAssigned && sr.assigned_score != null) {
           row["赋分"] = sr.assigned_score;
         }
 
@@ -767,7 +717,8 @@ router.post("/export", requireReadableGroup, requireGroupViewScores, async (req:
         sheetRows.push(row);
       }
 
-      const subjectName = m.subject || m.exam_name;
+      const subjectName = (m.subject ? subjectLabels.get(m.exam_id) ?? m.subject : m.exam_name)
+        .replace(/[\\/:*?"<>|]/g, "_");
       const wsSubject = XLSX.utils.json_to_sheet(sheetRows, { header: headers });
       const subjectWb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(subjectWb, wsSubject, "成绩");

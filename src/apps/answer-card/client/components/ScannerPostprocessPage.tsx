@@ -30,11 +30,13 @@ export interface ScannerPostprocessPageProps {
   onBack: () => void;
   /** 同一答题卡继续扫下一批：回到工作台并自动开扫，新批次累加到本页。 */
   onContinueScan?: () => void;
+  /** 空批次已从后端删除：父级同步移出会话列表，恢复标记也随之下线。 */
+  onSessionRemoved?: (sessionId: string) => void;
   /** 停留位置按账号隔离：同机多人共用时不互相改写恢复位置。 */
   userId?: number | null;
 }
 
-export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, onContinueScan, userId, onUploadRegion }: ScannerPostprocessPageProps) {
+export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, onContinueScan, onSessionRemoved, userId, onUploadRegion }: ScannerPostprocessPageProps) {
   const [view, setView] = useState<View>("results");
   const [localCard, setLocalCard] = useState<AnswerCard | null>(null);
   const [remoteCard, setRemoteCard] = useState<AnswerCard | null>(null);
@@ -58,6 +60,11 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
   const [waitingAttempt, setWaitingAttempt] = useState(0);
   const [stoppingWait, setStoppingWait] = useState(false);
   const [resumedFromCrash, setResumedFromCrash] = useState(false);
+  const [removedSessions, setRemovedSessions] = useState<Set<string>>(() => new Set());
+  const activeSessions = useMemo(
+    () => sessions.filter(session => !removedSessions.has(session.sessionId)),
+    [sessions, removedSessions],
+  );
   /** 本页见过的异常组（sid/gid）：失败卷与冲突副本还没建过回执，订正后允许补传一次。
    *  识别成功的卷（含存疑卷）已在 reload 的首传里排队，不再建第二份回执。 */
   const abnormalKey = `projectx-postprocess-abnormal/${cardId}`;
@@ -92,7 +99,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
       const nextBatches: Record<string, ScanBatchResponse> = {};
       const nextMetas: Record<string, SessionMeta> = {};
       const stillRunning: string[] = [];
-      for (const { sessionId } of sessions) {
+      for (const { sessionId } of activeSessions) {
         try {
           const batch = omitPreviewDiscardedGroups(await channel.results(sessionId), discarded, sessionId);
           nextBatches[sessionId] = batch;
@@ -111,9 +118,8 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
         setRemoteCard(loaded.remote);
         return { batches: {}, metas: {}, card: display, waitingSessions: stillRunning, confirmed: false };
       }
-      // 记入学号、判分成功的卷（含仍带存疑标记的）都已随批上传，存疑状态随回执返回；
-      // 失败组与冲突副本还没有学号或归属，服务端无处挂这份成绩，继续留在本机处理，
-      // 处理完（改考号/重识别）由下面的补传路径上传。
+      // 存疑卷必须先由老师确认再上传（#381 P0-3）：首传只带无存疑题的卷，失败组与冲突
+      // 副本同样留在本机处理，处理完（改考号/重识别/确认存疑）由补传路径上传。
       for (const [sid, next] of Object.entries(nextBatches)) {
         for (const result of next.results) {
           if (result.needsReviewCount > 0) abnormalSeen.current.add(`${sid}/${result.groupId}`);
@@ -146,7 +152,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
     } finally {
       setLoading(false);
     }
-  }, [cardId, sessions, channel, abnormalKey, isRemoteUploadOn]);
+  }, [cardId, activeSessions, channel, abnormalKey, isRemoteUploadOn]);
 
   useEffect(() => { void reload(); }, [reload]);
 
@@ -206,7 +212,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
     const localPageCount = localCard ? buildLayout(localCard).pages.length : 0;
     const remotePageCount = remoteCard ? buildLayout(remoteCard).pages.length : 0;
     const map: Record<string, { pageCount: number; layoutStale: boolean }> = {};
-    for (const { sessionId } of sessions) {
+    for (const { sessionId } of activeSessions) {
       map[sessionId] = matchingLayoutPageCount({
         cardVersion: metas[sessionId]?.cardVersion ?? null,
         localFingerprint, localPageCount, remoteFingerprint, remotePageCount,
@@ -214,17 +220,28 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
       });
     }
     return map;
-  }, [sessions, batches, metas, localCard, remoteCard]);
+  }, [activeSessions, batches, metas, localCard, remoteCard]);
   const layoutStale = Object.values(sessionLayouts).some(entry => entry.layoutStale);
   const groups = useMemo(() => {
     if (!card) return [];
-    return sessions.flatMap(({ sessionId }) => buildPostprocessGroups(
+    return activeSessions.flatMap(({ sessionId }) => buildPostprocessGroups(
       batches[sessionId] ?? { results: [], failures: [] },
       sessionId,
       sessionLayouts[sessionId]?.pageCount ?? 0,
     ));
-  }, [batches, sessions, sessionLayouts, card]);
+  }, [batches, activeSessions, sessionLayouts, card]);
   const queue = useMemo(() => buildPostprocessQueue(groups), [groups]);
+  const activeSessionGroups = useMemo(
+    () => active ? groups.filter((group) => group.sessionId === active.sessionId) : [],
+    [active, groups],
+  );
+  const activeGroupIndex = active
+    ? activeSessionGroups.findIndex((group) => group.groupId === active.groupId)
+    : -1;
+  const navigateActiveGroup = (direction: -1 | 1) => {
+    const target = activeSessionGroups[activeGroupIndex + direction];
+    if (target) setActive(target);
+  };
 
   const handleQueueCurrent = useCallback((sessionId: string, groupId: string, itemId?: string) => {
     setQueueCurrent({ sessionId, groupId, itemId });
@@ -286,7 +303,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
   }, [view]);
   const issueGroups = useMemo(() => new Set(queue.map(item => `${item.sessionId}/${item.groupId}`)).size, [queue]);
   const uploaded = useMemo(() => Object.values(batches).flatMap(b => b.results).filter(r => r.saved).length, [batches]);
-  const remoteCancelledUploadCount = useMemo(() => sessions.reduce((count, { sessionId }) => {
+  const remoteCancelledUploadCount = useMemo(() => activeSessions.reduce((count, { sessionId }) => {
     if (metas[sessionId]?.status !== "cancelled") return count;
     const uploadCardId = card?.id ?? cardId;
     return count + (batches[sessionId]?.results ?? [])
@@ -298,7 +315,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
           && !isGroupQueued(cardId, sessionId, result.groupId)
           && !scannerUploadManager.hasGroupUpload(uploadCardId, result.groupId, sessionId);
       }).length;
-  }, 0), [batches, card?.id, cardId, metas, queueRevision, sessions]);
+  }, 0), [batches, card?.id, cardId, metas, queueRevision, activeSessions]);
 
   /**
    * 仅本地模式的「保存成绩入库」：扫描完成后本页会自动接管工作台视图，
@@ -310,7 +327,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
     try {
       let failures = 0;
       let savedGroups = 0;
-      for (const { sessionId } of sessions) {
+      for (const { sessionId } of activeSessions) {
         // 存疑卷一起提交（issue #352）：低置信度只作为复核标记，不拦入库。
         // failures 里的那些没有学号或没有完整页，本来就不在 results 里，跟着提交只会写出无主成绩。
         const groupIds = (batches[sessionId]?.results ?? [])
@@ -341,7 +358,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
       const uploadCardId = card?.id ?? cardId;
       let queued = 0;
       let missingVersion = false;
-      for (const { sessionId } of sessions) {
+      for (const { sessionId } of activeSessions) {
         if (metas[sessionId]?.status !== "cancelled") continue;
         for (const result of batches[sessionId]?.results ?? []) {
           if (result.saved || result.needsReviewCount > 0) continue;
@@ -363,19 +380,66 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
     }
   }
 
+  /** 按组重新识别/重判异常卷：普通卷不重跑 OCR，识别失败的卷才重新识别。 */
+  async function handleRetryGroups(targets: Array<{ sessionId: string; groupIds: string[] }>) {
+    let ok = 0;
+    let failed = 0;
+    const messages: string[] = [];
+    for (const target of targets) {
+      let res: Response;
+      let data: { message?: string; results?: Array<{ ok: boolean; message?: string }>; warnings?: unknown };
+      try {
+        res = await channel.request(channel.retryGroupsUrl(target.sessionId), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          // 远端上传模式只刷新预览：本机 validate 会给同会话其它组写回执、甚至撤回已公布成绩。
+          body: JSON.stringify({ groupIds: target.groupIds, ...(isRemoteUploadOn() ? { previewOnly: true } : {}) }),
+        });
+        data = await res.json().catch(() => ({}));
+      } catch (error) {
+        failed += target.groupIds.length;
+        messages.push(error instanceof Error ? error.message : `批次 ${target.sessionId.slice(0, 6)} 重新识别失败`);
+        continue;
+      }
+      if (!res.ok) {
+        failed += target.groupIds.length;
+        messages.push(data.message || `批次 ${target.sessionId.slice(0, 6)} 重新识别失败`);
+        continue;
+      }
+      for (const result of data.results ?? []) {
+        if (result.ok) ok += 1;
+        else {
+          failed += 1;
+          if (result.message) messages.push(result.message);
+        }
+      }
+      if (Array.isArray(data.warnings)) messages.push(...data.warnings.filter((item): item is string => typeof item === "string"));
+    }
+    // 部分会话失败也要刷新已处理的组，不能让界面停在重识别前的旧状态。
+    await reload();
+    return { ok, failed, messages };
+  }
+
   async function handleDelete(targets: Array<{ sessionId: string; groupIds: string[] }>, force: boolean) {
     if (!targets.length) { notify.error("没有选中的卷子"); return; }
     const uploadCardId = card?.id ?? cardId;
+    const blockedByUpload: string[] = [];
     for (const target of targets) {
       for (const groupId of target.groupIds) {
         const message = scannerUploadManager.localGroupDeleteBlock(uploadCardId, groupId, target.sessionId);
-        if (message) { notify.error(message); return; }
+        if (!message) continue;
+        const label = groups.find(entry => entry.sessionId === target.sessionId && entry.groupId === groupId);
+        blockedByUpload.push(label?.studentId || `组 ${groupId}`);
       }
+    }
+    // 上传拦截必须抛出到结果页：直接返回会被当成删除成功并清空勾选。
+    if (blockedByUpload.length) {
+      throw Object.assign(new Error("所选卷正在上传或还有失败页待传，已停止删除"), { blockedByUpload });
     }
     for (const target of targets) {
       for (const groupId of target.groupIds) {
         const gate = scannerUploadManager.releaseGroupForLocalDelete(uploadCardId, groupId, target.sessionId);
-        if (!gate.ok) { notify.error(gate.message); return; }
+        if (!gate.ok) throw new Error(gate.message);
         if (gate.forgetLedger) {
           forgetQueuedGroup(cardId, target.sessionId, groupId);
           queuedByPage.current.delete(`${target.sessionId}/${groupId}`);
@@ -412,6 +476,18 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
       // 前面的会话可能已经删掉，后面的 409 不能让界面还停在旧列表上。
       if (finished || deleted > 0) await reload();
     }
+  }
+
+  async function handleDeleteSession(sessionId: string) {
+    if ((batches[sessionId]?.results.length ?? 0) > 0) {
+      throw new Error("该批次仍保留答卷，不能直接清理会话");
+    }
+    const response = await channel.request(`/api/scanner/scan/${sessionId}`, { method: "DELETE" });
+    const data = await response.json().catch(() => ({} as { message?: string }));
+    if (!response.ok) throw new Error(data.message || "清理空会话失败");
+    setRemovedSessions(previous => new Set(previous).add(sessionId));
+    onSessionRemoved?.(sessionId);
+    notify.success("空扫描批次已清理");
   }
 
   /**
@@ -549,7 +625,11 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
         <PostprocessResultsView
           groups={groups}
           channel={channel}
+          sessions={activeSessions}
+          remote={isRemoteUploadOn()}
           onDelete={handleDelete}
+          onDeleteSession={handleDeleteSession}
+          onRetryGroups={handleRetryGroups}
           onSaveAll={isRemoteUploadOn()
             ? (remoteCancelledUploadCount > 0 ? saveAllRemote : undefined)
             : saveAllLocal}
@@ -581,6 +661,10 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
             draftOnly={isRemoteUploadOn()}
             highlightQuestion={highlight}
             visible={view === "correction"}
+            userId={userId}
+            hasPrevGroup={activeGroupIndex > 0}
+            hasNextGroup={activeGroupIndex >= 0 && activeGroupIndex < activeSessionGroups.length - 1}
+            onNavigateGroup={navigateActiveGroup}
             onUploadAbandoned={() => queuedByPage.current.delete(`${active.sessionId}/${active.groupId}`)}
             onSaved={() => syncAfterFix(active.sessionId, active.groupId)}
           />
@@ -687,6 +771,8 @@ function ensureFirstUploads(
   let missingVersion = false;
   for (const [sessionId, batch] of Object.entries(batches)) {
     for (const result of batch.results) {
+      // 存疑卷在老师确认前不得自动上传；确认后的补传走 syncAfterFix。
+      if (result.needsReviewCount > 0) continue;
       const outcome = queueCleanGroup(cardId, uploadCardId, sessionId, metas[sessionId], result, queued);
       if (outcome === "queued") count += 1;
       if (outcome === "missing-version") missingVersion = true;

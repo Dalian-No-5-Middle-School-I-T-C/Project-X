@@ -98,6 +98,78 @@ export function objectiveBlockTotalScore(block: ObjectiveBlock): number {
   return Math.round(sum * 100) / 100;
 }
 
+/** 客观题人工改分的合法候选值：步进值始终不超过满分，并保留满分。 */
+export function objectiveScoreCandidates(
+  maxScore: number,
+  step: number,
+  mode: ObjectiveMode = "multiple"
+): number[] {
+  const max = Number.isFinite(maxScore) ? Math.max(0, maxScore) : 0;
+  if (max === 0) return [0];
+  if (mode === "single") return [0, max];
+  const interval = Number.isFinite(step) && step > 0 ? step : max;
+  const values = new Set<number>([0]);
+  for (let index = 1; index * interval < max; index += 1) {
+    values.add(Math.round(index * interval * 1000) / 1000);
+  }
+  values.add(Math.round(max * 1000) / 1000);
+  return [...values].sort((left, right) => left - right);
+}
+
+/** 后端与前端共用同一合法分值规则，避免界面可选但接口拒绝。 */
+export function isLegalObjectiveScore(
+  score: number,
+  maxScore: number,
+  step: number,
+  mode: ObjectiveMode = "multiple"
+): boolean {
+  if (!Number.isFinite(score)) return false;
+  return objectiveScoreCandidates(maxScore, step, mode)
+    .some((candidate) => Math.abs(candidate - score) < 1e-9);
+}
+
+function scaledGcd(left: number, right: number): number {
+  let a = left;
+  let b = right;
+  while (b !== 0) {
+    const next = a % b;
+    a = b;
+    b = next;
+  }
+  return a;
+}
+
+/**
+ * 人工改分步进：按计分规则实际能产生的分值求最大公约数。
+ * 多选规则常给出 2/4 这类分档，用「满分 ÷ 选项数」当步进会把合法分值判成非法。
+ */
+export function objectiveScoringStep(
+  definition: Pick<ObjectiveQuestionDefinition, "score" | "optionCount" | "scoringRule">
+): number {
+  const fallback = definition.score / (definition.optionCount || 1);
+  const rule = definition.scoringRule;
+  if (!rule) return fallback;
+  const wrongOrExtra = Number(rule.wrongOrExtraScore ?? 0);
+  const hasWrongOutcome = Number.isFinite(wrongOrExtra) && Math.abs(wrongOrExtra) > 0;
+  // 没有错选计分时保持原语义（含部分分为 0 的退化规则）。
+  if (rule.type === "fixed_partial" && !hasWrongOutcome) return rule.partialScore;
+  const values = rule.type === "fixed_partial"
+    ? [rule.partialScore]
+    : rule.type === "per_selected_count"
+      ? Object.values(rule.partialScores)
+      : Object.values(rule.partialScoresByCorrectCount).flatMap((row) => Object.values(row ?? {}));
+  // 错选/多选扣分同样是判分规则实际会产出的分值（例如固定部分分 2 分、错选记 1 分）。
+  // 只按部分分求步进会把机改已经落库的合法分数判成非法，老师一改就被 400。
+  if (hasWrongOutcome) values.push(Math.abs(wrongOrExtra));
+  let step = 0;
+  for (const value of values) {
+    const scaled = Math.round(Math.abs(Number(value)) * 1000);
+    if (!Number.isFinite(scaled) || scaled <= 0) continue;
+    step = step === 0 ? scaled : scaledGcd(step, scaled);
+  }
+  return step > 0 ? step / 1000 : fallback;
+}
+
 export function findObjectiveQuestion(
   card: AnswerCard,
   questionNumber: number

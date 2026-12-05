@@ -32,8 +32,10 @@ import {
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { gradeCombinedRecognition, gradeObjectiveQuestion, gradeObjectiveRecognition, gradeSessionStudentResults, gradeSubjectiveRecognition, normalizeObjectiveQuestions, objectiveBlockTotalScore, objectiveQuestionDefinitions } from "../src/shared/grading";
+import { gradeCombinedRecognition, gradeObjectiveQuestion, gradeObjectiveRecognition, gradeSessionStudentResults, gradeSubjectiveRecognition, isLegalObjectiveScore, normalizeObjectiveQuestions, objectiveBlockTotalScore, objectiveQuestionDefinitions, objectiveScoreCandidates, objectiveScoringStep } from "../src/shared/grading";
 import { applyScorePerQuestion } from "../src/apps/answer-card/client/cardModel";
+import { findQuestionNumberConflicts, nextFreeQuestionNumber, parseObjectiveAnswerBlock } from "../src/shared/objectiveAnswerInput";
+import { buildExamGroupExportOverview } from "../src/server/services/examGroupExport";
 import { createDefaultCard } from "../src/shared/defaultCard";
 import { applySubjectTemplate } from "../src/shared/cardTemplates";
 import {
@@ -611,6 +613,92 @@ section("14. 客观题总分单一事实源 —— 卡面标题与导出弹窗�
 
   check("0.3 × 10 求和不产生浮点尾差",
     objectiveBlockTotalScore(objectiveBlock(10, 0.3, Array.from({ length: 10 }, () => 0.3))) === 3);
+}
+
+section("15. objectiveAnswerInput —— 单行空白分题与整卡题号冲突");
+{
+  const multi = objectiveBlock(2, 2, [2, 2]);
+  multi.mode = "multi";
+  for (const question of multi.questions!) question.mode = "multi";
+  const spaced = parseObjectiveAnswerBlock(multi, "AC BD");
+  check("多选块单行「AC BD」按空白拆成两题，而不是粘成 ACBD",
+    spaced.errors.length === 0 && spaced.rows.length === 2 &&
+    spaced.rows[0].options.join("") === "AC" && spaced.rows[1].options.join("") === "BD");
+  const commaed = parseObjectiveAnswerBlock(multi, "AC,BD");
+  check("多选块单行「AC,BD」同样拆成两题",
+    commaed.errors.length === 0 &&
+    commaed.rows[0].options.join("") === "AC" && commaed.rows[1].options.join("") === "BD");
+  const singleLetters = objectiveBlock(2, 2, [2, 2]);
+  singleLetters.mode = "multi";
+  const letters = parseObjectiveAnswerBlock(singleLetters, "A B");
+  check("多选块里写「A B」仍按两题解析",
+    letters.errors.length === 0 && letters.rows[0].options.join("") === "A" && letters.rows[1].options.join("") === "B");
+
+  const subjectiveQ2: SubjectiveBlock = {
+    id: "sub2",
+    type: "subjective",
+    title: "主观题",
+    questions: [{ id: "s2", number: 2, score: 5, style: "plain_subjective", kind: "lined_answer", minHeightMm: 30 }]
+  };
+  const conflictCard = card("yuwen", [objectiveBlock(2, 2, [2, 2]), subjectiveQ2]);
+  check("整卡题号冲突能跨块发现（客观 2 与主观 2 撞号）",
+    JSON.stringify(findQuestionNumberConflicts(conflictCard, "obj", [2])) === "[2]" &&
+    findQuestionNumberConflicts(conflictCard, "obj", [3]).length === 0);
+
+  // 新增题号要同时避开本块已占用的空洞题号和其他题块的占用。
+  const holed = objectiveBlock(3, 2, [2, 2, 2]);
+  holed.questions![2].questionNumber = 4; // 本块题号：1、2、4
+  const holeCard = card("yuwen", [holed, { ...subjectiveQ2, questions: [{ ...subjectiveQ2.questions[0], number: 5 }] }]);
+  check("本块题号有空洞时新增题号补洞而不是跳过", nextFreeQuestionNumber(holeCard, "obj", 3, [1, 2, 4]) === 3);
+  check("补洞时若与其他题块撞号继续顺延", nextFreeQuestionNumber(holeCard, "obj", 4, [1, 2, 4]) === 6);
+  check("普通连续题号直接取末尾 +1", nextFreeQuestionNumber(conflictCard, "obj", 3) === 3);
+}
+
+section("16. 大考导出总览 —— 同科目多场考试各自成列");
+{
+  const members = [
+    { exam_id: 1, exam_name: "期中", subject: "数学", sort_order: 1, assigned_formula: null },
+    { exam_id: 2, exam_name: "期末", subject: "数学", sort_order: 2, assigned_formula: null },
+    { exam_id: 3, exam_name: "期中", subject: "语文", sort_order: 3, assigned_formula: null },
+  ];
+  const scores = [
+    { student_id: 1, exam_id: 1, total_score: 80, assigned_score: null, student_number: "001", name: "甲", class_id: 1, class_name: "一班" },
+    { student_id: 1, exam_id: 2, total_score: 90, assigned_score: null, student_number: "001", name: "甲", class_id: 1, class_name: "一班" },
+    { student_id: 1, exam_id: 3, total_score: 70, assigned_score: null, student_number: "001", name: "甲", class_id: 1, class_name: "一班" },
+  ];
+  const { headers, rows } = buildExamGroupExportOverview(members, scores, "raw");
+  const row = rows[0];
+  check("同科目多场考试导出表头不重名", new Set(headers).size === headers.length);
+  check("同科目两场考试的原始分分别保留", row["数学（期中）原始分"] === 80 && row["数学（期末）原始分"] === 90);
+  check("无重名的科目仍用裸科目名作列键", headers.includes("语文原始分") && row["语文原始分"] === 70);
+  check("总分为参与考试分数之和", row["原始总分"] === 240);
+}
+
+section("17. 客观题人工改分步进 —— 按计分规则的实际分值取公约数");
+{
+  const perSelectedStep = objectiveScoringStep({
+    score: 6, optionCount: 4, scoringRule: { type: "per_selected_count", partialScores: { 1: 2, 2: 4 } },
+  });
+  check("分组给分规则取 2/4 的公约数 2，而不是 6÷4", perSelectedStep === 2);
+  check("规则给出的 2 分与 4 分都是合法分值", isLegalObjectiveScore(2, 6, perSelectedStep) && isLegalObjectiveScore(4, 6, perSelectedStep));
+  check("候选仍包含 0 与满分 6", JSON.stringify(objectiveScoreCandidates(6, perSelectedStep)) === JSON.stringify([0, 2, 4, 6]));
+  check("按选对项数给分同样按规则分值计算", objectiveScoringStep({
+    score: 6, optionCount: 4, scoringRule: { type: "by_correct_count", partialScoresByCorrectCount: { 3: { 1: 2, 2: 4 } } },
+  }) === 2);
+  check("固定部分分规则保持原分值", objectiveScoringStep({
+    score: 5, optionCount: 4, scoringRule: { type: "fixed_partial", partialScore: 3 },
+  }) === 3);
+  // 判分规则还能产出 wrongOrExtraScore（错选/多选扣分）。固定部分分 2 + 错选 1 时
+  // 机改可落 1 分，人工改分步进必须是 1，不能把合法的 1 分判成非法。
+  const wrongOutcomeStep = objectiveScoringStep({
+    score: 6, optionCount: 4, scoringRule: { type: "fixed_partial", partialScore: 2, wrongOrExtraScore: 1 },
+  });
+  check("错选计分参与步进计算（2 与 1 的公约数为 1）", wrongOutcomeStep === 1);
+  check("机改可产生的 1 分可通过人工改分校验", isLegalObjectiveScore(1, 6, wrongOutcomeStep));
+  const negativeWrongStep = objectiveScoringStep({
+    score: 6, optionCount: 4, scoringRule: { type: "per_selected_count", partialScores: { 2: 4 }, wrongOrExtraScore: -2 },
+  });
+  check("负向扣分按绝对值参与步进（4 与 |-2| 的公约数为 2）", negativeWrongStep === 2);
 }
 
 async function runValidate(

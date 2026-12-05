@@ -4,7 +4,7 @@ import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import sharp from "sharp";
 import { startScannerFlowFixture } from "./scanner-upload-flow-fixture";
-import { cardFingerprint } from "../src/shared/cardVersion";
+import { cardFingerprint, layoutFingerprint } from "../src/shared/cardVersion";
 import { correctionCells, toggleCorrectionCell, type CorrectionDocument } from "../src/shared/scanCorrection";
 
 const fixture = await startScannerFlowFixture(0,"127.0.0.1",{scoreEditing:true,localScanner:true});
@@ -15,7 +15,7 @@ try {
   const { CardRepository } = await import("../src/server/repositories/CardRepository");
   const store = await import("../src/apps/answer-card/server/database/scan-store");
   const { recognizeSessionCorrection, recognizeStudentCorrection, sessionCorrection, storeCorrectionPage, studentCorrection, saveStudentCorrection } = await import("../src/server/services/scanCorrection");
-  const { hasCorrectionProvenance } = await import("../src/server/services/scanCorrectionProvenance");
+  const { correctionProvenanceState, correctionSourceFingerprint, hasCorrectionProvenance, upgradeSessionLayoutVersions } = await import("../src/server/services/scanCorrectionProvenance");
   const { processScannerSession } = await import("../src/server/services/scannerSubmissions");
   const { listPendingScans, confirmPendingScan } = await import("../src/server/services/scannerPending");
   const db = getMysqlDb(), card = (await new CardRepository().findById(info.cardId))!;
@@ -242,7 +242,50 @@ try {
   assert.equal((await items()).length,0,"unselected ordinary papers stay out of exception list after partial save");
   const complete = await fetch(`${fixture.baseUrl}/api/scanner/upload/sessions/${session.id}/complete`,{method:"POST",headers:{"X-Api-Key":info.key,"Content-Type":"application/json"},body:"{}"});
   assert.equal(complete.status,409); assert.equal((await complete.json()).code,"SESSION_CARD_VERSION_UNKNOWN");
+  // v72 起版式指纹与判分版本分开：会话自带的旧混合哈希对不上当前卡时，直接判「版本已变化」，
+  // 不能靠订正打开动作把它当成新版；哈希与当前卡一致时按旧口径放行。打开订正不整会话扫库，
+  // 版式指纹仍由 complete / 识别路径补写。
   await db.run("UPDATE twain_scan_sessions SET card_version=?,version_source='upload' WHERE id=?","0".repeat(24),session.id);
   await assert.rejects(sessionCorrection(card,session.id,"0",true),/版本已变化/);
-  console.log(`PASS legacy correction (${db.dialect}): v63 upgrade, signed recovery, saved-paper re-verification and authorization, stale source/receipt rejection, grade preservation, ordinary pending exclusion, resolved duplicate retention and unknown-session upload guard`);
+  await db.run("UPDATE twain_scan_sessions SET card_version=?,version_source='upload' WHERE id=?",cardFingerprint(card),session.id);
+  const reopenedLegacy = await sessionCorrection(card,session.id,"0",true);
+  assert(reopenedLegacy.pages.length > 0, "与当前卡一致的旧哈希仍可打开订正");
+  assert.equal((await db.get<{layout_fingerprint:string|null}>("SELECT layout_fingerprint FROM twain_scan_sessions WHERE id=?",session.id))!.layout_fingerprint,
+    null, "打开订正不整会话补写版式指纹");
+  // 会话级升级只补写会话自己的版式/判分版本：恢复凭据的哈希覆盖了页面行的版式列，升级若顺手
+  // 补写就得重签凭据，而它只核对图片尺寸与原识别结果、不核对图片内容 —— 换过原图的页会被
+  // 洗成「已核验」。页面版式由各读取处的 layout_json 比对兜底，凭据留待真正的逐页核验与保存
+  // 重签，重新识别则一律置空。
+  const redBytes = await sharp({create:{width:2100,height:2970,channels:3,background:"red"}}).png().toBuffer();
+  async function unstampedPage(tag:string) {
+    const legacy = await store.createSession(card.id,`legacy layout upgrade ${tag}`);
+    await db.run("UPDATE twain_scan_sessions SET card_version=NULL,version_source='legacy',status='completed' WHERE id=?",legacy.id);
+    const imagePath = path.join(process.env.ANSWER_CARD_DATA_DIR!,`legacy-upgrade-${tag}.png`);
+    await writeFile(imagePath,bytes);
+    const record = await store.createScanRecord({sessionId:legacy.id,cardId:card.id,pageNum:1,imagePath});
+    await db.run("UPDATE twain_scan_records SET student_id=?,identity_json=?,ocr_status='done' WHERE id=?","91010",JSON.stringify(identity),record.id);
+    await store.upsertRecognitionResult({scanRecordId:record.id,objectiveJson:JSON.stringify(recognition("91010").questions),subjectiveJson:"[]"});
+    await storeCorrectionPage(card,"twain_scan_record",record.id,recognition("91010"));
+    // 升级前的页面形态：版式/判分列还没补写，凭据按这个形状签。
+    await db.run("UPDATE scan_correction_pages SET layout_fingerprint=NULL,grading_version=NULL WHERE source_type='twain_scan_record' AND source_id=?",record.id);
+    await db.run("UPDATE scan_correction_pages SET recovery_fingerprint=? WHERE source_type='twain_scan_record' AND source_id=?",
+      await correctionSourceFingerprint(db,card,record.id),record.id);
+    return {session:legacy,record};
+  }
+  const pageRow = async (sourceId:string) => (await db.get<{layout_fingerprint:string|null;recovery_fingerprint:string}>(
+    "SELECT layout_fingerprint,recovery_fingerprint FROM scan_correction_pages WHERE source_type='twain_scan_record' AND source_id=?",sourceId))!;
+  const kept = await unstampedPage("kept"), swapped = await unstampedPage("swapped");
+  const keptRow = await pageRow(kept.record.id), swappedRow = await pageRow(swapped.record.id);
+  await writeFile(swapped.record.image_path,redBytes);
+  await upgradeSessionLayoutVersions(db,card,kept.session.id);
+  await upgradeSessionLayoutVersions(db,card,swapped.session.id);
+  const upgraded = await db.get<{layout_fingerprint:string|null;version_source:string}>(
+    "SELECT layout_fingerprint,version_source FROM twain_scan_sessions WHERE id=?",kept.session.id);
+  assert.equal(upgraded!.layout_fingerprint,layoutFingerprint(card),"逐页证据核验通过的旧会话补写当前版式指纹");
+  assert.equal(upgraded!.version_source,"layout_verified","证据核验后由 legacy 升级为版式已核验");
+  assert.deepEqual(await pageRow(kept.record.id),keptRow,"会话升级不改写页面行");
+  assert.deepEqual(await pageRow(swapped.record.id),swappedRow,"会话升级不改写被换原图的页面行");
+  assert.equal(await correctionProvenanceState(db,card,kept.record.id),"valid","未改动的旧页在会话升级后凭据仍然有效");
+  assert.equal(await correctionProvenanceState(db,card,swapped.record.id),"invalid","换过原图的旧页保持「凭据已失效」，不被重签");
+  console.log(`PASS legacy correction (${db.dialect}): v63 upgrade, signed recovery, saved-paper re-verification and authorization, stale source/receipt rejection, grade preservation, ordinary pending exclusion, resolved duplicate retention, unknown-session upload guard and session-only layout upgrade`);
 } finally { await fixture.close(); }
