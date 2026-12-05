@@ -417,6 +417,26 @@ async function scannerResultScoresChanged(tx: DbAdapter, examId: number, student
 }
 
 /**
+ * 分数未变时也要刷新逐题元数据（满分、选项、题目标识），避免改分上限与分析沿用旧值。
+ * 这里只写元数据，不触发公布撤回或改分审计。
+ */
+async function refreshScannerQuestionMetadata(tx: DbAdapter, examId: number, studentId: number,
+  result: CombinedStudentResult): Promise<void> {
+  for (const question of result.objectiveQuestions) {
+    await tx.run(
+      "UPDATE question_scores SET max_score=?, selected_options=? WHERE exam_id=? AND student_id=? AND question_number=? AND score_type='objective'",
+      question.maxScore, JSON.stringify(question.selectedOptions), examId, studentId, question.questionNumber,
+    );
+  }
+  for (const question of result.subjectiveQuestions) {
+    await tx.run(
+      "UPDATE question_scores SET max_score=?, question_id=? WHERE exam_id=? AND student_id=? AND question_number=? AND score_type='subjective'",
+      question.maxScore, question.questionId, examId, studentId, String(question.questionNumber),
+    );
+  }
+}
+
+/**
  * Regrade selected complete papers from their stored OMR. This never invokes OCR.
  * Saved receipts are updated atomically with scores, audit, publication policy,
  * rankings and assigned scores; a repeated identical request performs no score write.
@@ -491,6 +511,8 @@ export async function regradeScannerGroups(card: AnswerCard, sessionId: string, 
               );
               const recalc = await recomputeExamRankings(tx, resolved.exam!.id);
               if (!recalc.assignedScoresRecalculated) throw new Error(`赋分重算失败，重判未保存：${recalc.assignedScoreError}`);
+            } else {
+              await refreshScannerQuestionMetadata(tx, resolved.exam!.id, user.id, result);
             }
             await tx.run("UPDATE scanner_submissions SET result_json=? WHERE exam_id=? AND session_id=? AND group_id=?",
               JSON.stringify(result), resolved.exam!.id, sessionId, groupId);

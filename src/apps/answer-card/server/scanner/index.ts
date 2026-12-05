@@ -738,6 +738,15 @@ export function createScannerRouter(twainEnabled = true): Router {
           const recognitionFailed = !valid && (failure?.stage === "recognition"
             || rows.some(row => ["failed", "pending", "processing"].includes(row.record.ocr_status)));
           if (!recognitionFailed) {
+            if (previewOnly) {
+              // 远端后处理只读预览：重判若在本地落库，会给回执写分并按策略撤回已公布成绩。
+              const item = preview.results.find(result => result.groupId === groupId);
+              const problem = preview.failures.find(result => result.groupId === groupId);
+              results.push({ groupId, ok: Boolean(item), status: item ? "recognized" : "failed",
+                saved: item?.saved, totalScore: item?.totalScore, repeatedOcr: false,
+                message: item ? undefined : problem?.message ?? "仅预览：本机成绩未改写" });
+              continue;
+            }
             const regrade = await regradeScannerGroups(card, sessionId, [groupId], req.user?.id ?? null);
             const item = regrade.results[0];
             results.push({ groupId, ok: item?.ok ?? false, status: item?.status ?? "failed",

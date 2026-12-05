@@ -376,14 +376,21 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
     let failed = 0;
     const messages: string[] = [];
     for (const target of targets) {
-      const res = await channel.request(channel.retryGroupsUrl(target.sessionId), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ groupIds: target.groupIds }),
-      });
-      const data = await res.json().catch(() => ({})) as {
-        message?: string; results?: Array<{ ok: boolean; message?: string }>; warnings?: unknown;
-      };
+      let res: Response;
+      let data: { message?: string; results?: Array<{ ok: boolean; message?: string }>; warnings?: unknown };
+      try {
+        res = await channel.request(channel.retryGroupsUrl(target.sessionId), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          // 远端上传模式只刷新预览：本机 validate 会给同会话其它组写回执、甚至撤回已公布成绩。
+          body: JSON.stringify({ groupIds: target.groupIds, ...(isRemoteUploadOn() ? { previewOnly: true } : {}) }),
+        });
+        data = await res.json().catch(() => ({}));
+      } catch (error) {
+        failed += target.groupIds.length;
+        messages.push(error instanceof Error ? error.message : `批次 ${target.sessionId.slice(0, 6)} 重新识别失败`);
+        continue;
+      }
       if (!res.ok) {
         failed += target.groupIds.length;
         messages.push(data.message || `批次 ${target.sessionId.slice(0, 6)} 重新识别失败`);
@@ -398,6 +405,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
       }
       if (Array.isArray(data.warnings)) messages.push(...data.warnings.filter((item): item is string => typeof item === "string"));
     }
+    // 部分会话失败也要刷新已处理的组，不能让界面停在重识别前的旧状态。
     await reload();
     return { ok, failed, messages };
   }
@@ -470,7 +478,6 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
     setRemovedSessions(previous => new Set(previous).add(sessionId));
     onSessionRemoved?.(sessionId);
     notify.success("空扫描批次已清理");
-    if (activeSessions.every(session => session.sessionId === sessionId)) onBack();
   }
 
   /**

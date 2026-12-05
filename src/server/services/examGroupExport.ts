@@ -53,7 +53,7 @@ export function selectExamGroupExportMembers(
  * 同一科目在大考里可以有多场考试（如多次模考）；裸科目名会让表头与行键互相覆盖，
  * 后一场的分数顶掉前一场。重名时用考试名区分，考试名也重名时再补考试 ID。
  */
-function memberSubjectLabels(members: ExamGroupExportMember[]): Map<number, string> {
+export function examGroupSubjectLabels(members: ExamGroupExportMember[]): Map<number, string> {
   const baseCounts = new Map<string, number>();
   const baseOf = (member: ExamGroupExportMember) => member.subject || `科目${member.exam_id}`;
   for (const member of members) {
@@ -77,7 +77,7 @@ export function buildExamGroupExportOverview(
   scores: ExamGroupExportScore[],
   totalScoreMode: "raw" | "assigned",
 ): { headers: string[]; rows: ExamGroupExportRows } {
-  const subjectLabels = memberSubjectLabels(members);
+  const subjectLabels = examGroupSubjectLabels(members);
   const subjectLabelOf = (member: ExamGroupExportMember) =>
     subjectLabels.get(member.exam_id) ?? (member.subject || `科目${member.exam_id}`);
   const studentMap = new Map<number, {

@@ -5,7 +5,7 @@ import { examClassJoin, examClassId, examClassJoinedAt } from "../services/examC
 import { ZipArchive } from "archiver";
 import XLSX from "xlsx";
 import { competitionRank } from "../../shared/ranking";
-import { buildExamGroupExportOverview, selectExamGroupExportMembers, type ExamGroupExportScore } from "../services/examGroupExport";
+import { buildExamGroupExportOverview, examGroupSubjectLabels, selectExamGroupExportMembers, type ExamGroupExportScore } from "../services/examGroupExport";
 import { AnalysisRepository } from "../repositories/AnalysisRepository";
 import { getAnalysisThresholds } from "../services/analysisConfig";
 import { decryptField } from "../lib/field-crypto";
@@ -581,6 +581,8 @@ router.post("/export", requireReadableGroup, requireGroupViewScores, async (req:
 
     // ── 2. Per-subject sheets ──
     const exportExams = members.filter((m) => selectedExamIds.has(m.exam_id));
+    // 同科目多场考试使用与总览一致的消歧名，ZIP 内的工作表文件名不能互相覆盖。
+    const subjectLabels = examGroupSubjectLabels(members);
 
     for (const m of exportExams) {
       // Get question scores
@@ -603,12 +605,16 @@ router.post("/export", requireReadableGroup, requireGroupViewScores, async (req:
       // Get total scores for ranking
       const scoreRows = await db.all(`
         SELECT ss.student_id, ss.total_score, ss.assigned_score,
-               ss.objective_score, ss.subjective_score
-        FROM student_scores ss WHERE ss.exam_id = ?
+               ss.objective_score, ss.subjective_score,
+               u.student_number, u.name
+        FROM student_scores ss
+        JOIN users u ON u.id = ss.student_id
+        WHERE ss.exam_id = ?
         ORDER BY ss.total_score DESC
       `, m.exam_id) as Array<{
         student_id: number; total_score: number; assigned_score: number | null;
         objective_score: number; subjective_score: number;
+        student_number: string; name: string;
       }>;
 
       // Build grade rank — dense ranking
@@ -626,11 +632,13 @@ router.post("/export", requireReadableGroup, requireGroupViewScores, async (req:
         ORDER BY ss.total_score DESC, (c.id IS NOT NULL AND c.archived_at IS NULL AND g.archived_at IS NULL) DESC, ${examClassJoinedAt()} DESC, c.id DESC
       `, m.exam_id) as Array<{ student_id: number; total_score: number; class_id: number | null; class_name: string | null }>;
       const classRankMap = new Map<number, number>();
+      const studentClassName = new Map<number, string | null>();
       const cGroups = new Map<string, Array<{ student_id: number; total_score: number }>>();
       for (const cs of classSorted) {
         const key = cs.class_id == null ? "__unassigned__" : String(cs.class_id);
         if (!cGroups.has(key)) cGroups.set(key, []);
         cGroups.get(key)!.push({ student_id: cs.student_id, total_score: cs.total_score });
+        if (!studentClassName.has(cs.student_id)) studentClassName.set(cs.student_id, cs.class_name);
       }
       for (const cg of cGroups.values()) {
         competitionRank(cg, (r) => r.total_score, (r, rank) => { classRankMap.set(r.student_id, rank); });
@@ -679,9 +687,10 @@ router.post("/export", requireReadableGroup, requireGroupViewScores, async (req:
         const qsMap = stuQsMap.get(sr.student_id);
         const info = studentInfo.get(sr.student_id);
         const row: Record<string, string | number> = {
-          "班级": info?.className || "未知班级",
-          "姓名": info?.name || "",
-          "考号": info?.studentNumber || "",
+          // 只有总分、没有逐题行的学生也要保留班级/姓名/考号：退回总分查询与班级查询的字段。
+          "班级": info?.className ?? studentClassName.get(sr.student_id) ?? "未知班级",
+          "姓名": info?.name || sr.name || "",
+          "考号": info?.studentNumber || sr.student_number || "",
           "原始分": sr.total_score,
           "年排": gradeRankMap.get(sr.student_id) || 0,
           "班排": classRankMap.get(sr.student_id) || 0,
@@ -708,7 +717,8 @@ router.post("/export", requireReadableGroup, requireGroupViewScores, async (req:
         sheetRows.push(row);
       }
 
-      const subjectName = m.subject || m.exam_name;
+      const subjectName = (m.subject ? subjectLabels.get(m.exam_id) ?? m.subject : m.exam_name)
+        .replace(/[\\/:*?"<>|]/g, "_");
       const wsSubject = XLSX.utils.json_to_sheet(sheetRows, { header: headers });
       const subjectWb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(subjectWb, wsSubject, "成绩");
