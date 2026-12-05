@@ -68,7 +68,6 @@ interface Props {
   onSelectExam: (examId: number) => void;
   onSelectGroup?: (groupId: number) => void;
   refreshKey?: number;
-  cacheKey?: string;
 }
 
 type MainMode = "single" | "group" | "cross" | "audit";

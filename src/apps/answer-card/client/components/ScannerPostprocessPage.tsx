@@ -370,19 +370,58 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
     }
   }
 
+  /** 按组重新识别/重判异常卷：普通卷不重跑 OCR，识别失败的卷才重新识别。 */
+  async function handleRetryGroups(targets: Array<{ sessionId: string; groupIds: string[] }>) {
+    let ok = 0;
+    let failed = 0;
+    const messages: string[] = [];
+    for (const target of targets) {
+      const res = await channel.request(channel.retryGroupsUrl(target.sessionId), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ groupIds: target.groupIds }),
+      });
+      const data = await res.json().catch(() => ({})) as {
+        message?: string; results?: Array<{ ok: boolean; message?: string }>; warnings?: unknown;
+      };
+      if (!res.ok) {
+        failed += target.groupIds.length;
+        messages.push(data.message || `批次 ${target.sessionId.slice(0, 6)} 重新识别失败`);
+        continue;
+      }
+      for (const result of data.results ?? []) {
+        if (result.ok) ok += 1;
+        else {
+          failed += 1;
+          if (result.message) messages.push(result.message);
+        }
+      }
+      if (Array.isArray(data.warnings)) messages.push(...data.warnings.filter((item): item is string => typeof item === "string"));
+    }
+    await reload();
+    return { ok, failed, messages };
+  }
+
   async function handleDelete(targets: Array<{ sessionId: string; groupIds: string[] }>, force: boolean) {
     if (!targets.length) { notify.error("没有选中的卷子"); return; }
     const uploadCardId = card?.id ?? cardId;
+    const blockedByUpload: string[] = [];
     for (const target of targets) {
       for (const groupId of target.groupIds) {
         const message = scannerUploadManager.localGroupDeleteBlock(uploadCardId, groupId, target.sessionId);
-        if (message) { notify.error(message); return; }
+        if (!message) continue;
+        const label = groups.find(entry => entry.sessionId === target.sessionId && entry.groupId === groupId);
+        blockedByUpload.push(label?.studentId || `组 ${groupId}`);
       }
+    }
+    // 上传拦截必须抛出到结果页：直接返回会被当成删除成功并清空勾选。
+    if (blockedByUpload.length) {
+      throw Object.assign(new Error("所选卷正在上传或还有失败页待传，已停止删除"), { blockedByUpload });
     }
     for (const target of targets) {
       for (const groupId of target.groupIds) {
         const gate = scannerUploadManager.releaseGroupForLocalDelete(uploadCardId, groupId, target.sessionId);
-        if (!gate.ok) { notify.error(gate.message); return; }
+        if (!gate.ok) throw new Error(gate.message);
         if (gate.forgetLedger) {
           forgetQueuedGroup(cardId, target.sessionId, groupId);
           queuedByPage.current.delete(`${target.sessionId}/${groupId}`);
@@ -570,8 +609,10 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
           groups={groups}
           channel={channel}
           sessions={activeSessions}
+          remote={isRemoteUploadOn()}
           onDelete={handleDelete}
           onDeleteSession={handleDeleteSession}
+          onRetryGroups={handleRetryGroups}
           onSaveAll={isRemoteUploadOn()
             ? (remoteCancelledUploadCount > 0 ? saveAllRemote : undefined)
             : saveAllLocal}
@@ -603,6 +644,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
             draftOnly={isRemoteUploadOn()}
             highlightQuestion={highlight}
             visible={view === "correction"}
+            userId={userId}
             onUploadAbandoned={() => queuedByPage.current.delete(`${active.sessionId}/${active.groupId}`)}
             onSaved={() => syncAfterFix(active.sessionId, active.groupId)}
           />

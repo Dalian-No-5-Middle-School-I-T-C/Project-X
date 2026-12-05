@@ -34,6 +34,7 @@ import { markScoreMutated } from "../services/examPublishEvents";
 import {
   objectiveQuestionDefinitions,
   objectiveScoreCandidates,
+  objectiveScoringStep,
   gradeObjectiveQuestion,
   isLegalObjectiveScore,
 } from "../../shared/grading";
@@ -42,12 +43,6 @@ import type { AnswerCard, ObjectiveRecognitionQuestion } from "../../shared/type
 const router = express.Router();
 
 type ObjectiveDefinition = ReturnType<typeof objectiveQuestionDefinitions>[number];
-
-function objectiveStep(definition: ObjectiveDefinition): number {
-  if (!definition.scoringRule) return definition.score / (definition.optionCount || 1);
-  if (definition.scoringRule.type === "fixed_partial") return definition.scoringRule.partialScore;
-  return definition.score / (definition.optionCount || 1);
-}
 
 function objectiveDefinitions(card: AnswerCard): Map<number, { blockId: string; definition: ObjectiveDefinition }> {
   const definitions = new Map<number, { blockId: string; definition: ObjectiveDefinition }>();
@@ -247,7 +242,7 @@ router.get(
         questionDefMap.set(def.questionNumber, {
           mode: def.mode, optionCount: def.optionCount,
           answerKey: def.answerKey ?? [], scoringRule: def.scoringRule ?? null,
-          step: objectiveStep(def), blockType: "objective"
+          step: objectiveScoringStep(def), blockType: "objective"
         });
       }
     } else if (block.type === "subjective") {
@@ -421,8 +416,8 @@ router.put(
         res.status(400).json({ message: `题号 ${u.questionNumber} 不在当前答题卡的客观题范围内` });
         return;
       }
-      if (!isLegalObjectiveScore(u.score, max, objectiveStep(target.definition), target.definition.mode)) {
-        const candidates = objectiveScoreCandidates(max, objectiveStep(target.definition), target.definition.mode);
+      if (!isLegalObjectiveScore(u.score, max, objectiveScoringStep(target.definition), target.definition.mode)) {
+        const candidates = objectiveScoreCandidates(max, objectiveScoringStep(target.definition), target.definition.mode);
         res.status(400).json({ message: `题号 ${u.questionNumber} 的合法分值为 ${candidates.join("、")}` });
         return;
       }
@@ -529,7 +524,7 @@ router.post(
   }>();
   for (const item of scoresRaw) {
     if (!item || typeof item !== "object" ||
-        typeof item.questionNumber !== "number" || !Number.isInteger(item.questionNumber) || item.questionNumber <= 0 ||
+        typeof item.questionNumber !== "number" || !Number.isFinite(item.questionNumber) || item.questionNumber <= 0 ||
         (item.scoreType !== "objective" && item.scoreType !== "subjective") ||
         (item.operation !== "full" && item.operation !== "add")) {
       res.status(400).json({ message: "批量操作数据格式非法" });
@@ -566,9 +561,9 @@ router.post(
   for (const block of card.bodyBlocks) {
     if (block.type !== "subjective") continue;
     for (const question of block.questions) {
-      const questionNumber = typeof question.number === "number"
-        ? question.number : parseInt(String(question.number), 10);
-      if (Number.isFinite(questionNumber)) subjectiveDefinitions.set(questionNumber, question.score);
+      // 题号允许小数（如 13.1）：parseInt 会把 13.1 截成 13，批量改分因此拒绝合法题号。
+      const questionNumber = Number(question.number);
+      if (Number.isFinite(questionNumber) && questionNumber > 0) subjectiveDefinitions.set(questionNumber, question.score);
     }
   }
   for (const operation of operations) {
@@ -634,8 +629,8 @@ router.post(
           }
           if (operation.scoreType === "objective") {
             const definition = definitions.get(operation.questionNumber)!.definition;
-            if (!isLegalObjectiveScore(targetScore, maxScore, objectiveStep(definition), definition.mode)) {
-              const candidates = objectiveScoreCandidates(maxScore, objectiveStep(definition), definition.mode);
+            if (!isLegalObjectiveScore(targetScore, maxScore, objectiveScoringStep(definition), definition.mode)) {
+              const candidates = objectiveScoreCandidates(maxScore, objectiveScoringStep(definition), definition.mode);
               throw new ScoreBatchValidationError(400,
                 `学生 ${studentId} 的题号 ${operation.questionNumber} 目标分不属于合法分值：${candidates.join("、")}`);
             }

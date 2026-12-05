@@ -111,8 +111,6 @@ import {
   shiftObjectiveQuestionStart,
 } from "../../../../shared/objectiveAnswerInput";
 
-export type DesignerChangeOptions = { mergeKey?: string };
-
 function QuestionNumberInput({ value, onCommit, validate }: {
   value: number;
   onCommit: (value: number) => void;
@@ -148,7 +146,7 @@ function QuestionNumberInput({ value, onCommit, validate }: {
 export function ObjectiveEditor({ block, card, onChange }: {
   block: ObjectiveBlock;
   card: AnswerCard;
-  onChange: (mutator: (block: BodyBlock) => void, options?: DesignerChangeOptions) => void;
+  onChange: (mutator: (block: BodyBlock) => void) => void;
 }) {
   const questions = objectiveQuestionNumbers(block);
   const questionConfigs = objectiveQuestionDefinitions(block);
@@ -188,8 +186,8 @@ export function ObjectiveEditor({ block, card, onChange }: {
       ? { type: "per_selected_count", partialScores: { ...block.multipleScoring.partialScores }, wrongOrExtraScore: block.multipleScoring.wrongOrExtraScore ?? 0 }
       : { type: "per_selected_count", partialScores: {}, wrongOrExtraScore: 0 });
 
-  function updateBlockRule(mutator: (rule: ObjectiveScoringRule) => ObjectiveScoringRule, mergeKey: string) {
-    onChange((draft) => applyObjectiveMultipleScoringRule(draft as ObjectiveBlock, mutator(multipleRule)), { mergeKey });
+  function updateBlockRule(mutator: (rule: ObjectiveScoringRule) => ObjectiveScoringRule) {
+    onChange((draft) => applyObjectiveMultipleScoringRule(draft as ObjectiveBlock, mutator(multipleRule)));
   }
 
   function toggleAnswer(questionNumber: number, option: string) {
@@ -215,7 +213,7 @@ export function ObjectiveEditor({ block, card, onChange }: {
     });
   }
 
-  function updateQuestionConfig(questionNumber: number, mutator: (question: NonNullable<ObjectiveBlock["questions"]>[number]) => void, options?: DesignerChangeOptions) {
+  function updateQuestionConfig(questionNumber: number, mutator: (question: NonNullable<ObjectiveBlock["questions"]>[number]) => void) {
     onChange((draft) => {
       const objective = draft as ObjectiveBlock;
       objective.questions = normalizeObjectiveQuestions(objective);
@@ -229,7 +227,7 @@ export function ObjectiveEditor({ block, card, onChange }: {
       const first = objective.questions[0];
       objective.questionStart = first?.questionNumber ?? objective.questionStart;
       objective.questionCount = objective.questions.length;
-    }, options);
+    });
   }
 
   function defaultQuestionScoringRule() {
@@ -532,7 +530,7 @@ export function ObjectiveEditor({ block, card, onChange }: {
                   if (value === "fixed_partial") return { type: "fixed_partial", partialScore: 0, ...common };
                   if (value === "by_correct_count") return { type: "by_correct_count", partialScoresByCorrectCount: {}, ...common };
                   return { type: "per_selected_count", partialScores: rule.type === "per_selected_count" ? rule.partialScores : {}, ...common };
-                }, `objective-${block.id}-rule-type`)}
+                })}
               >
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
@@ -545,7 +543,7 @@ export function ObjectiveEditor({ block, card, onChange }: {
             <Field label="错选/多选/不选得分">
               <Input
                 type="number" step={0.5} value={multipleRule.wrongOrExtraScore ?? 0}
-                onChange={(event) => updateBlockRule((rule) => ({ ...rule, wrongOrExtraScore: Number(event.target.value) }), `objective-${block.id}-wrong-score`)}
+                onChange={(event) => updateBlockRule((rule) => ({ ...rule, wrongOrExtraScore: Number(event.target.value) }))}
               />
             </Field>
           </div>
@@ -553,7 +551,7 @@ export function ObjectiveEditor({ block, card, onChange }: {
             <Field label="少选固定得分">
               <Input
                 type="number" step={0.5} value={multipleRule.partialScore}
-                onChange={(event) => updateBlockRule((rule) => ({ ...rule, type: "fixed_partial", partialScore: Number(event.target.value) }), `objective-${block.id}-fixed-partial`)}
+                onChange={(event) => updateBlockRule((rule) => ({ ...rule, type: "fixed_partial", partialScore: Number(event.target.value) }))}
               />
             </Field>
           )}
@@ -566,7 +564,7 @@ export function ObjectiveEditor({ block, card, onChange }: {
                     onChange={(event) => updateBlockRule((rule) => ({
                       ...rule, type: "per_selected_count",
                       partialScores: { ...(rule.type === "per_selected_count" ? rule.partialScores : {}), [count]: Number(event.target.value) }
-                    }), `objective-${block.id}-partial-${count}`)}
+                    }))}
                   />
                 </Field>
               ))}
@@ -592,7 +590,7 @@ export function ObjectiveEditor({ block, card, onChange }: {
                                 [selectedCount]: Number(event.target.value)
                               }
                             }
-                          }), `objective-${block.id}-by-correct-${correctCount}-${selectedCount}`)}
+                          }))}
                         />
                       </Field>
                     ))}
@@ -604,7 +602,7 @@ export function ObjectiveEditor({ block, card, onChange }: {
           <label className="flex items-center gap-2 text-xs text-secondary-foreground">
             <Checkbox
               checked={multipleRule.allowWrongOptions === true}
-              onCheckedChange={(checked) => updateBlockRule((rule) => ({ ...rule, allowWrongOptions: checked === true }), `objective-${block.id}-allow-wrong`)}
+              onCheckedChange={(checked) => updateBlockRule((rule) => ({ ...rule, allowWrongOptions: checked === true }))}
             />
             错选但未超过正确答案数时，只按选对项给分
           </label>
@@ -779,19 +777,19 @@ export function SubjectiveEditor({
   block: SubjectiveBlock;
   card: AnswerCard;
   layoutVersion: AnswerCard["layoutVersion"];
-  onChange: (mutator: (block: BodyBlock) => void, options?: DesignerChangeOptions) => void;
+  onChange: (mutator: (block: BodyBlock) => void) => void;
   onUpload: (blockId: string, questionId: string, file: File) => Promise<void>;
 }) {
   const isFillBlankBlock = subjectiveBlockKind(block) === "fill_blank";
   const isEssayBlock = subjectiveBlockKind(block) === "essay";
   const [removal, setRemoval] = useState<{ kind: "question" | "blank" | "image"; questionId: string; index?: number } | null>(null);
 
-  function updateQuestion(questionId: string, mutator: (question: SubjectiveQuestion) => void, options?: DesignerChangeOptions) {
+  function updateQuestion(questionId: string, mutator: (question: SubjectiveQuestion) => void) {
     onChange((draft) => {
       if (draft.type !== "subjective") return;
       const question = draft.questions.find((item) => item.id === questionId);
       if (question) mutator(question);
-    }, options);
+    });
   }
 
   function updateAnswerBlankItems(questionId: string, mutator: (items: BlankItem[]) => BlankItem[]) {
@@ -1384,10 +1382,10 @@ export function SubjectiveEditor({
           <div className="flex flex-col gap-2">
             <div className="grid grid-cols-2 gap-2">
               <Field label="首题题号">
-                <Input value={block.questions[0]?.number ?? ""} onChange={(event) => updateQuestion(block.questions[0].id, (draft) => void (draft.number = event.target.value), { mergeKey: `essay-${block.id}-number` })} />
+                <Input value={block.questions[0]?.number ?? ""} onChange={(event) => updateQuestion(block.questions[0].id, (draft) => void (draft.number = event.target.value))} />
               </Field>
               <Field label="作文满分">
-                <Input type="number" min={0} step={0.5} value={block.questions[0]?.score ?? 0} onChange={(event) => updateQuestion(block.questions[0].id, (draft) => void (draft.score = Number(event.target.value)), { mergeKey: `essay-${block.id}-score` })} />
+                <Input type="number" min={0} step={0.5} value={block.questions[0]?.score ?? 0} onChange={(event) => updateQuestion(block.questions[0].id, (draft) => void (draft.score = Number(event.target.value)))} />
               </Field>
             </div>
             <Field label="目标字数">

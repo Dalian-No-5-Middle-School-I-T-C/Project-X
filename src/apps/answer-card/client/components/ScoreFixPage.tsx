@@ -137,6 +137,21 @@ function roundClientScore(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
+/** 批量读取学生成绩时限制并发：几十名学生逐份拉取不能一次性打满浏览器连接槽。 */
+async function mapWithConcurrency<T, R>(items: readonly T[], limit: number, worker: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const runners = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      results[index] = await worker(items[index]);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
 export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props) {
   // Mode selection first
   const [fixMode, setFixMode] = useState<FixMode | null>(initialStudent ? "score" : null);
@@ -185,19 +200,21 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
     ? hasScoreDraft
     : fixMode === "answer" ? hasAnswerDraft : fixMode === "batch" && hasBatchDraft;
 
-  // Load answers when entering answer mode
+  // 进入改答案模式或切换考试时重拉：缓存旧考试的答案会让新考试沿用上一场的题号与选项。
   useEffect(() => {
-    if (fixMode === "answer" && cardAnswers.length === 0) {
-      setLoadingAnswers(true);
-      setSaveState(EMPTY_SAVE_STATE);
-      fetchJson<{ questions: CardAnswer[]; cardId: string }>(`/api/exams/${examId}/answers`)
-        .then((data) => {
-          setCardAnswers(data.questions);
-          setAnswerEdits({});
-        })
-        .catch((err) => setSaveState({ status: "error", message: err instanceof Error ? err.message : "加载答案失败" }))
-        .finally(() => setLoadingAnswers(false));
-    }
+    if (fixMode !== "answer") return;
+    let alive = true;
+    setLoadingAnswers(true);
+    setSaveState(EMPTY_SAVE_STATE);
+    fetchJson<{ questions: CardAnswer[]; cardId: string }>(`/api/exams/${examId}/answers`)
+      .then((data) => {
+        if (!alive) return;
+        setCardAnswers(data.questions);
+        setAnswerEdits({});
+      })
+      .catch((err) => { if (alive) setSaveState({ status: "error", message: err instanceof Error ? err.message : "加载答案失败" }); })
+      .finally(() => { if (alive) setLoadingAnswers(false); });
+    return () => { alive = false; };
   }, [fixMode, examId]);
 
   useEffect(() => {
@@ -509,12 +526,12 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
     setLoadingBatch(true);
     setSaveState(EMPTY_SAVE_STATE);
     try {
-      const entries = await Promise.all(batchSelectedIds.map(async (id) => {
+      const entries = await mapWithConcurrency(batchSelectedIds, 4, async (id) => {
         const data = await fetchJson<StudentScore>(`/api/exams/${examId}/student/${id}/scores`);
         const hit = batchStudents[id];
         if (hit) data.student = { id: hit.id, name: hit.name, studentNumber: hit.studentNumber };
         return [id, data] as const;
-      }));
+      });
       setBatchDetails(Object.fromEntries(entries) as Record<number, StudentScore>);
     } catch (err) {
       setSaveState({ status: "error", message: err instanceof Error ? err.message : "加载题目失败" });
@@ -533,12 +550,12 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
     setLoadingBatch(true);
     setSaveState(EMPTY_SAVE_STATE);
     try {
-      const entries = await Promise.all(batchSelectedIds.map(async (id) => {
+      const entries = await mapWithConcurrency(batchSelectedIds, 4, async (id) => {
         const data = await fetchJson<StudentScore>(`/api/exams/${examId}/student/${id}/scores`);
         const hit = batchStudents[id];
         if (hit) data.student = { id: hit.id, name: hit.name, studentNumber: hit.studentNumber };
         return [id, data] as const;
-      }));
+      });
       const details = Object.fromEntries(entries) as Record<number, StudentScore>;
       setBatchDetails(details);
       const rows: BatchPreviewRow[] = [];

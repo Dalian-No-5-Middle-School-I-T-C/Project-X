@@ -2910,13 +2910,20 @@ export async function createApp(): Promise<express.Express> {
       // 可见集合，因此「把已有考试重定向到无权组织」与「建考时任意指定」是同一个洞；
       // 改学科同样改变任教学科匹配，改 exam_mode=quiz 会经 `withQuizExamIds` 放大为全体教师可见。
       // 现要求目标组织仍落在调用者可管理范围内（管理员/学年主任不受限）。
-      const touchesScope = updates.grade_id !== undefined || updates.class_id !== undefined
+      const scopeFieldsPresent = updates.grade_id !== undefined || updates.class_id !== undefined
         || updates.subject !== undefined || updates.exam_mode !== undefined;
-      if (touchesScope) {
-        const current = await getMysqlDb().get<{ grade_id: number | null; class_id: number | null; subject: string | null }>(
-          "SELECT grade_id, class_id, subject FROM exams WHERE id = ?", exam.id
-        );
-        if (!(await canManageExamOrganization(req.user, {
+      if (scopeFieldsPresent) {
+        const current = await getMysqlDb().get<{
+          grade_id: number | null; class_id: number | null; subject: string | null; exam_mode: string | null;
+        }>("SELECT grade_id, class_id, subject, exam_mode FROM exams WHERE id = ?", exam.id);
+        // 整份表单回写的值与库里一致时不算变更：只改考试名称不会被学科/模式范围门误拦。
+        const subjectChanged = updates.subject !== undefined
+          && String(updates.subject) !== String(current?.subject ?? "");
+        const modeChanged = updates.exam_mode !== undefined
+          && String(updates.exam_mode) !== String(current?.exam_mode ?? "formal");
+        const touchesScope = updates.grade_id !== undefined || updates.class_id !== undefined
+          || subjectChanged || modeChanged;
+        if (touchesScope && !(await canManageExamOrganization(req.user, {
           gradeId: updates.grade_id !== undefined ? Number(updates.grade_id) : (current?.grade_id ?? null),
           classId: updates.class_id !== undefined ? Number(updates.class_id) : (current?.class_id ?? null),
           subject: updates.subject !== undefined ? String(updates.subject) : (current?.subject ?? null)

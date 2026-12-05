@@ -200,7 +200,8 @@ export class UserRepository {
     const prepared: Array<{ row: BatchStudentInput; username: string; hash: string; initialPassword: string }> = [];
     for (const [index, row] of rows.entries()) {
       const studentNumber = (row.student_number || "").trim();
-      const username = `P${studentNumber}`;
+      // 调用方（演示数据、导入接口）可能显式给账号名；只有留空时才回落到 P+学号。
+      const username = (row.username || "").trim() || `P${studentNumber}`;
       const rowNumber = row.rowNumber ?? index + 2;
       const normalizedRow = { ...row, username, student_number: studentNumber, rowNumber };
       if (!studentNumber || !row.name?.trim()) { result.errors.push({ row: normalizedRow, rowNumber, message: "缺少学号/姓名" }); continue; }

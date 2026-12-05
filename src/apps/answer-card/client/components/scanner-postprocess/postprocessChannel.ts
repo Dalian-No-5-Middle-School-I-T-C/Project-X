@@ -23,6 +23,7 @@ export interface PostprocessChannel {
   thumbnailUrl(recordId: string): string;
   discardUrl(sessionId: string, groupId: string): string;
   retryUrl(sessionId: string): string;
+  retryGroupsUrl(sessionId: string): string;
   deleteGroupsUrl(sessionId: string): string;
 }
 
@@ -62,6 +63,7 @@ export function localChannel(): PostprocessChannel {
     thumbnailUrl: recordId => mediaUrl(`/api/scanner/scan-image/${recordId}?thumb=1`),
     discardUrl: (sessionId, groupId) => `/api/scanner/session/${sessionId}/groups/${groupId}/discard`,
     retryUrl: sessionId => `/api/scanner/session/${sessionId}/retry`,
+    retryGroupsUrl: sessionId => `/api/scanner/session/${sessionId}/retry/batch`,
     deleteGroupsUrl: sessionId => `/api/scanner/session/${sessionId}/groups`,
   };
 }

@@ -38,10 +38,8 @@ export interface PostprocessCorrectionViewProps {
   highlightQuestion?: SubjectiveQuestionNumber | null;
   /** 本编辑器当前是否可见：隐藏期间考号面板可能改了共享草稿，重新显示时要先同步。 */
   visible?: boolean;
-  /** 本卡是否还有上一份 / 下一份；工具栏据此提供换卷入口。 */
-  hasPrevGroup?: boolean;
-  hasNextGroup?: boolean;
-  onNavigateGroup?: (direction: -1 | 1) => void;
+  /** 停留角度按账号隔离：同机多人共用时不能沿用别人的旋转角。 */
+  userId?: number | null;
   /** 放弃半成品续传成功后回调：调用方要清掉自己的「已入队」标记，否则改完不会再整卷上传 */
   onUploadAbandoned?: () => void;
   /** 保存成功后的同步回调：返回字符串会显示在状态栏（远端同步失败也必须如实显示）。 */
@@ -161,7 +159,7 @@ function SubjectiveScoreInput({ row, disabled, onCommit }: {
 
 export function PostprocessCorrectionView({
   channel, sessionId, groupId, initialSaved = false, draftOnly = false, highlightQuestion, visible = true,
-  hasPrevGroup = false, hasNextGroup = false, onNavigateGroup, onUploadAbandoned, onSaved,
+  userId, onUploadAbandoned, onSaved,
 }: PostprocessCorrectionViewProps) {
   const url = channel.correctionUrl(sessionId, groupId);
   const [document, setDocument] = useState<CorrectionDocument | null>(null);
@@ -206,7 +204,7 @@ export function PostprocessCorrectionView({
         if (!alive) return;
         setDocument(doc);
         // 同一张卡上一份卷转过的角度要沿用：横向扫描件每换一张都回 0° 会逼老师重复点。
-        setRotation(readPostprocessRotation(doc.card.id));
+        setRotation(readPostprocessRotation(doc.card.id, userId));
         const baseEdits = doc.pages.map(p => ({ sourceId: p.sourceId, revision: p.revision, selected: [...p.selected], touched: [] }));
         const draft = readCorrectionDraft(doc.card.id, sessionId, groupId);
         if (draft && draftMatchesDocument(draft, doc)) {
@@ -232,7 +230,7 @@ export function PostprocessCorrectionView({
       }
     })();
     return () => { alive = false; };
-  }, [url, channel, loadTick, sessionId, groupId]);
+  }, [url, channel, loadTick, sessionId, groupId, userId]);
 
   // 考号面板与这里共用同一份草稿。本编辑器隐藏期间（队列视图里点数字格改考号），
   // 草稿会被另一边更新，而这里的 edits 还停在旧值；重新显示时先按草稿同步，
@@ -493,7 +491,10 @@ export function PostprocessCorrectionView({
           <Button size="sm" variant="outline" disabled={zoom <= 1} onClick={() => setZoom(z => Math.max(1, z - 0.5))}>缩小</Button>
           <span className="tabular-nums">{Math.round(zoom * 100)}%</span>
           <Button size="sm" variant="outline" disabled={zoom >= 4} onClick={() => setZoom(z => Math.min(4, z + 0.5))}>放大</Button>
-          <RotationButtons rotation={rotation} onChange={setRotation} disabled={saving} />
+          <RotationButtons rotation={rotation} onChange={(next) => {
+            setRotation(next);
+            if (document) writePostprocessRotation(document.card.id, next, userId);
+          }} disabled={saving} />
           {uploadBusy ? (
             <Tip label={uploadBlock === "recovery-damaged"
               ? "本机上传记录已损坏，无法确认这卷是否已入库。请先在服务器核对原上传会话，再清除本机记录。"
@@ -597,13 +598,10 @@ export function PostprocessCorrectionView({
                           </Select>
                         )
                       ) : (
-                        <Input
-                          type="number" min={0} max={row.maxScore} step={0.5} value={row.score} className="h-control-sm w-20 text-sm tabular-nums"
-                          onChange={e => {
-                            const value = Number(e.target.value);
-                            if (Number.isFinite(value)) setSubjectiveScore(row, value);
-                          }}
-                          aria-label={`第 ${row.questionNumber} 题得分`}
+                        <SubjectiveScoreInput
+                          row={row}
+                          disabled={saving}
+                          onCommit={score => setSubjectiveScore(row, score)}
                         />
                       )}
                     </TableCell>

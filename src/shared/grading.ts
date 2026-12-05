@@ -128,6 +128,40 @@ export function isLegalObjectiveScore(
     .some((candidate) => Math.abs(candidate - score) < 1e-9);
 }
 
+function scaledGcd(left: number, right: number): number {
+  let a = left;
+  let b = right;
+  while (b !== 0) {
+    const next = a % b;
+    a = b;
+    b = next;
+  }
+  return a;
+}
+
+/**
+ * 人工改分步进：按计分规则实际能产生的分值求最大公约数。
+ * 多选规则常给出 2/4 这类分档，用「满分 ÷ 选项数」当步进会把合法分值判成非法。
+ */
+export function objectiveScoringStep(
+  definition: Pick<ObjectiveQuestionDefinition, "score" | "optionCount" | "scoringRule">
+): number {
+  const fallback = definition.score / (definition.optionCount || 1);
+  const rule = definition.scoringRule;
+  if (!rule) return fallback;
+  if (rule.type === "fixed_partial") return rule.partialScore;
+  const values = rule.type === "per_selected_count"
+    ? Object.values(rule.partialScores)
+    : Object.values(rule.partialScoresByCorrectCount).flatMap((row) => Object.values(row ?? {}));
+  let step = 0;
+  for (const value of values) {
+    const scaled = Math.round(Math.abs(Number(value)) * 1000);
+    if (!Number.isFinite(scaled) || scaled <= 0) continue;
+    step = step === 0 ? scaled : scaledGcd(step, scaled);
+  }
+  return step > 0 ? step / 1000 : fallback;
+}
+
 export function findObjectiveQuestion(
   card: AnswerCard,
   questionNumber: number

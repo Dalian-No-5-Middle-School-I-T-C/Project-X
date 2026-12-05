@@ -501,6 +501,12 @@ async function main(): Promise<void> {
   ok(patchOut.status === 403 && patchOut.body?.code === "ORG_OUT_OF_SCOPE", `把考试改到非任教班级被 403（实际 ${patchOut.status}）`);
   const patchRename = await send(`/api/exams/${examA}`, "PATCH", tokenA, { name: "A班数学考·改名" });
   ok(patchRename.status === 200, `不动范围的普通编辑仍成功（实际 ${patchRename.status}）`);
+  // 晨测全量可见：整份表单回写但学科/模式与库里一致时只改名称应成功；真正改学科仍被范围门拦下。
+  const quizRename = await send(`/api/exams/${examQuiz}`, "PATCH", tokenB, { name: "A班晨测·改名", subject: "数学", mode: "quiz" });
+  ok(quizRename.status === 200, `学科与模式原样回写时只改名称不再被范围门误拦（实际 ${quizRename.status}）`);
+  const quizSubjectChange = await send(`/api/exams/${examQuiz}`, "PATCH", tokenB, { subject: "语文" });
+  ok(quizSubjectChange.status === 403 && quizSubjectChange.body?.code === "ORG_OUT_OF_SCOPE",
+    `学科真的变化时仍被 403（实际 ${quizSubjectChange.status}）`);
 
   console.log("\n== R09 整卷成绩/答案写不再继承「可见即可写」 ==");
   const quizPut = await send(`/api/exams/${examQuiz}/student/${sids["9001"]}/scores`, "PUT", tokenB, { scores: [{ questionNumber: 21, scoreType: "subjective", score: 1 }] });

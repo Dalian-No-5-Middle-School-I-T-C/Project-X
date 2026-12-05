@@ -32,7 +32,7 @@ import {
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { gradeCombinedRecognition, gradeObjectiveQuestion, gradeObjectiveRecognition, gradeSessionStudentResults, gradeSubjectiveRecognition, normalizeObjectiveQuestions, objectiveBlockTotalScore, objectiveQuestionDefinitions } from "../src/shared/grading";
+import { gradeCombinedRecognition, gradeObjectiveQuestion, gradeObjectiveRecognition, gradeSessionStudentResults, gradeSubjectiveRecognition, isLegalObjectiveScore, normalizeObjectiveQuestions, objectiveBlockTotalScore, objectiveQuestionDefinitions, objectiveScoreCandidates, objectiveScoringStep } from "../src/shared/grading";
 import { applyScorePerQuestion } from "../src/apps/answer-card/client/cardModel";
 import { findQuestionNumberConflicts, nextFreeQuestionNumber, parseObjectiveAnswerBlock } from "../src/shared/objectiveAnswerInput";
 import { buildExamGroupExportOverview } from "../src/server/services/examGroupExport";
@@ -672,6 +672,22 @@ section("16. 大考导出总览 —— 同科目多场考试各自成列");
   check("同科目两场考试的原始分分别保留", row["数学（期中）原始分"] === 80 && row["数学（期末）原始分"] === 90);
   check("无重名的科目仍用裸科目名作列键", headers.includes("语文原始分") && row["语文原始分"] === 70);
   check("总分为参与考试分数之和", row["原始总分"] === 240);
+}
+
+section("17. 客观题人工改分步进 —— 按计分规则的实际分值取公约数");
+{
+  const perSelectedStep = objectiveScoringStep({
+    score: 6, optionCount: 4, scoringRule: { type: "per_selected_count", partialScores: { 1: 2, 2: 4 } },
+  });
+  check("分组给分规则取 2/4 的公约数 2，而不是 6÷4", perSelectedStep === 2);
+  check("规则给出的 2 分与 4 分都是合法分值", isLegalObjectiveScore(2, 6, perSelectedStep) && isLegalObjectiveScore(4, 6, perSelectedStep));
+  check("候选仍包含 0 与满分 6", JSON.stringify(objectiveScoreCandidates(6, perSelectedStep)) === JSON.stringify([0, 2, 4, 6]));
+  check("按选对项数给分同样按规则分值计算", objectiveScoringStep({
+    score: 6, optionCount: 4, scoringRule: { type: "by_correct_count", partialScoresByCorrectCount: { 3: { 1: 2, 2: 4 } } },
+  }) === 2);
+  check("固定部分分规则保持原分值", objectiveScoringStep({
+    score: 5, optionCount: 4, scoringRule: { type: "fixed_partial", partialScore: 3 },
+  }) === 3);
 }
 
 async function runValidate(

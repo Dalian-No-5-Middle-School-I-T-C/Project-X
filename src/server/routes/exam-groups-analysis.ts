@@ -615,20 +615,20 @@ router.post("/export", requireReadableGroup, requireGroupViewScores, async (req:
       const gradeRankMap = new Map<number, number>();
       competitionRank(scoreRows, (r) => r.total_score, (r, rank) => { gradeRankMap.set(r.student_id, rank); });
 
-      // Class rank — dense ranking within each class
+      // Class rank — dense ranking within each class (按班级 ID 分组：同名班级不是同一个班)
       const classSorted = await db.all(`
-        SELECT ss.student_id, ss.total_score, c.name as class_name
+        SELECT ss.student_id, ss.total_score, c.id as class_id, c.name as class_name
         FROM student_scores ss
         ${examClassJoin("ss.student_id", "ss.exam_id")}
         LEFT JOIN classes c ON c.id = ${examClassId()}
         LEFT JOIN grades g ON g.id = c.grade_id
         WHERE ss.exam_id = ?
         ORDER BY ss.total_score DESC, (c.id IS NOT NULL AND c.archived_at IS NULL AND g.archived_at IS NULL) DESC, ${examClassJoinedAt()} DESC, c.id DESC
-      `, m.exam_id) as Array<{ student_id: number; total_score: number; class_name: string | null }>;
+      `, m.exam_id) as Array<{ student_id: number; total_score: number; class_id: number | null; class_name: string | null }>;
       const classRankMap = new Map<number, number>();
       const cGroups = new Map<string, Array<{ student_id: number; total_score: number }>>();
       for (const cs of classSorted) {
-        const key = cs.class_name || "__unassigned__";
+        const key = cs.class_id == null ? "__unassigned__" : String(cs.class_id);
         if (!cGroups.has(key)) cGroups.set(key, []);
         cGroups.get(key)!.push({ student_id: cs.student_id, total_score: cs.total_score });
       }
@@ -636,13 +636,17 @@ router.post("/export", requireReadableGroup, requireGroupViewScores, async (req:
         competitionRank(cg, (r) => r.total_score, (r, rank) => { classRankMap.set(r.student_id, rank); });
       }
 
-      // Per-student map of question scores
+      // Per-student map of question scores and identity (班级/姓名/考号)
       const stuQsMap = new Map<number, Map<number, { score: number; maxScore: number; type: string }>>();
+      const studentInfo = new Map<number, { studentNumber: string; name: string; className: string | null }>();
       for (const qs of qsRows) {
         if (!stuQsMap.has(qs.student_id)) stuQsMap.set(qs.student_id, new Map());
         stuQsMap.get(qs.student_id)!.set(qs.question_number, {
           score: qs.score, maxScore: qs.max_score, type: qs.score_type
         });
+        if (!studentInfo.has(qs.student_id)) {
+          studentInfo.set(qs.student_id, { studentNumber: qs.student_number, name: qs.name, className: qs.class_name });
+        }
       }
 
       // Determine question list
@@ -657,10 +661,9 @@ router.post("/export", requireReadableGroup, requireGroupViewScores, async (req:
       const subQuestions = qList.filter((q) => q.score_type === "subjective");
 
       // Build headers
-      const headers = ["班级", "姓名", "原始分", "年排", "班排"];
-      if (scoreRows.some((s) => s.assigned_score != null && s.assigned_score !== s.total_score)) {
-        headers.push("赋分");
-      }
+      const includeAssigned = scoreRows.some((s) => s.assigned_score != null && s.assigned_score !== s.total_score);
+      const headers = ["班级", "姓名", "考号", "原始分", "年排", "班排"];
+      if (includeAssigned) headers.push("赋分");
       headers.push("客观分", "主观分");
 
       if (includeObjectiveSub && objQuestions.length > 0) {
@@ -674,16 +677,19 @@ router.post("/export", requireReadableGroup, requireGroupViewScores, async (req:
       const sheetRows: Record<string, string | number>[] = [];
       for (const sr of scoreRows) {
         const qsMap = stuQsMap.get(sr.student_id);
+        const info = studentInfo.get(sr.student_id);
         const row: Record<string, string | number> = {
-          "班级": qsRows.find((q) => q.student_id === sr.student_id)?.class_name || "未知班级",
-          "姓名": qsRows.find((q) => q.student_id === sr.student_id)?.name || "",
+          "班级": info?.className || "未知班级",
+          "姓名": info?.name || "",
+          "考号": info?.studentNumber || "",
           "原始分": sr.total_score,
           "年排": gradeRankMap.get(sr.student_id) || 0,
           "班排": classRankMap.get(sr.student_id) || 0,
           "客观分": sr.objective_score,
           "主观分": sr.subjective_score
         };
-        if (sr.assigned_score != null && sr.assigned_score !== sr.total_score) {
+        // 赋分列存在时写出每一名学生的非空赋分；与原始分相同不等于「没有赋分」。
+        if (includeAssigned && sr.assigned_score != null) {
           row["赋分"] = sr.assigned_score;
         }
 

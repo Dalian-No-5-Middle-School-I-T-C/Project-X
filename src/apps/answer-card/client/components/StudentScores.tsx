@@ -390,7 +390,7 @@ function AiAnalysisForExam({ examId, providerId, model, result, onResult }: {
         size="sm"
         type="button"
         onClick={() => void generate()}
-        disabled={generating || !model}
+        disabled={generating}
         loading={generating}
         icon={<BrainCircuit className="size-4" />}
         className="self-start"

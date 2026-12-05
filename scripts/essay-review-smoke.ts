@@ -283,10 +283,9 @@ try {
   const secondFull = await submitFull("second");
   assert.equal(secondFull.status, 200, await secondFull.clone().text());
   const readShortScores = () => db.all("SELECT question_number,score,max_score FROM question_scores WHERE exam_id=? AND student_id=? AND question_number IN (2,3) ORDER BY question_number", exam, student);
-  async function verifyShortTotals(result: { finalScore: number; totalScore: number | { totalScore: number } }, cropId: string, expected: number) {
-    const resultTotal = typeof result.totalScore === "number" ? result.totalScore : result.totalScore.totalScore;
+  async function verifyShortTotals(result: { finalScore: number; totalScore: number }, cropId: string, expected: number) {
     assert.equal(result.finalScore, expected);
-    assert.equal(resultTotal, 32 + expected);
+    assert.equal(result.totalScore, 32 + expected);
     assert.equal((await db.get("SELECT final_score FROM answer_block_crops WHERE id=?", cropId)).final_score, expected);
     assert.equal((await db.get("SELECT total_score FROM student_scores WHERE exam_id=? AND student_id=?", exam, student)).total_score, 32 + expected);
   }

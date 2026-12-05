@@ -92,6 +92,11 @@ export async function loadReviewQuestionContracts(
   }
 
   // 演示数据或旧卡可能没有对应 bodyBlock，仍保留 question_scores 的可评分契约。
-  for (const blockId of dbMaxByBlock.keys()) addBlock(blockId, new Map(), new Set());
+  // 卡内已有的题块不能再被数据库满分覆盖：答题卡才是首选事实源，否则零分小空等
+  // 仅存在于卡面的契约会在第二份卷开始被抹掉。
+  for (const blockId of dbMaxByBlock.keys()) {
+    if (result.has(blockId)) continue;
+    addBlock(blockId, new Map(), new Set());
+  }
   return result;
 }
