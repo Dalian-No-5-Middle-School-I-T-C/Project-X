@@ -169,7 +169,7 @@ function defaultBlankBlock(nextNumber: number): SubjectiveBlock {
   };
 }
 
-function defaultEssayBlock(nextNumber: number, score = 0): SubjectiveBlock {
+function defaultEssayBlock(nextNumber: number, score = 60): SubjectiveBlock {
   return {
     id: createBlockId("subj"),
     type: "subjective",

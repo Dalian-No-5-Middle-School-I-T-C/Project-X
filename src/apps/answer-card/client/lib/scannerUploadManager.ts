@@ -1077,6 +1077,8 @@ if (j.cancelled) throw cancelledError(j);
       localSessionId: input.localSessionId,
       examId: input.examId ?? null,
       cardVersion: input.cardVersion,
+      layoutFingerprint: input.layoutFingerprint,
+      gradingVersion: input.gradingVersion,
       dpi: input.dpi ?? 300,
       paperSize: input.paperSize ?? "A4",
       identityMode: input.identityMode ?? "strict",

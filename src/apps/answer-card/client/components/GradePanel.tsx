@@ -407,6 +407,7 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
             </div>
           ) : (
             <ScorePad
+              key={`${blockId}:${current?.id ?? "empty"}`}
               maxScore={maxScore}
               hasHalfPoint={current?.hasHalfPoint === 1}
               currentScore={currentScore}

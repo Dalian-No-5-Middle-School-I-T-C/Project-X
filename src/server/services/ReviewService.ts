@@ -1,5 +1,5 @@
 import { essayReviewIssue, loadEssayReviews, reviewUnitPredicate } from "./essayReview";
-import { databaseTimestamp } from "../db/timestamp";
+import { databaseTimestamp, sqlTimeAt, SQL_TIME_ARG } from "../db/timestamp";
 import { getMysqlDb, buildUpsertSQL } from "../db";
 import type { DbAdapter } from "../db";
 import { CardRepository } from "../repositories/CardRepository";
@@ -174,8 +174,11 @@ export async function listReviewBlockCropItems(
 /**
  * 本人最近已批的记录（最后一票属于本人、卷仍在已批状态）。
  *
- * 用于限时改票与回看：只按 reviewed_at 倒序取一页候选，再在内存里核对
+ * 用于限时改票与回看：只按 reviewed_at 倒序逐页取候选，再在内存里核对
  * score_breakdown 的最后一条，避免把「已由他人终评」的卷子误当成可改。
+ * 候选必须在改票窗口内：更早的卷子即使最后一票是本人也不能改。按窗口过滤后
+ * 继续翻页，直到凑满本人记录或窗口内的行取完，避免忙碌题块中他人先批满
+ * 一页候选就把本人仍可修订的卷子挤出响应。
  */
 export async function listRecentReviewedCrops(
   examId: number,
@@ -184,39 +187,48 @@ export async function listRecentReviewedCrops(
   limit: number = 20,
   db: DbAdapter = getMysqlDb()
 ): Promise<RecentReviewedCrop[]> {
-  const candidateLimit = Math.max(limit * 5, 60);
-  const rows = await db.all(
-    `SELECT id, score_breakdown, reviewed_at
-     FROM answer_block_crops
-     WHERE exam_id = ? AND block_id = ? AND status = 'reviewed' AND review_round > 0
-     ORDER BY reviewed_at DESC
-     LIMIT ?`,
-    examId,
-    blockId,
-    candidateLimit
-  ) as Array<{ id: string; score_breakdown: string | Array<ReviewScoreBreakdownEntry> | null; reviewed_at: string | null }>;
-
+  const pageSize = Math.max(limit * 5, 60);
+  const notBefore = databaseTimestamp(new Date(Date.now() - REVIEW_AMENDMENT_WINDOW_MS));
   const eligible: Array<{
     cropId: string;
     vote: ReviewScoreBreakdownEntry;
     deadline: number;
   }> = [];
-  for (const row of rows) {
-    let breakdown: ReviewScoreBreakdownEntry[] = [];
-    try {
-      const parsed: unknown = typeof row.score_breakdown === "string"
-        ? JSON.parse(row.score_breakdown)
-        : row.score_breakdown;
-      if (Array.isArray(parsed)) breakdown = parsed as ReviewScoreBreakdownEntry[];
-    } catch {
-      continue;
+  let offset = 0;
+  while (eligible.length < limit) {
+    const rows = await db.all(
+      `SELECT id, score_breakdown, reviewed_at
+       FROM answer_block_crops
+       WHERE exam_id = ? AND block_id = ? AND status = 'reviewed' AND review_round > 0
+         AND ${sqlTimeAt("reviewed_at")} >= ${SQL_TIME_ARG}
+       ORDER BY reviewed_at DESC
+       LIMIT ? OFFSET ?`,
+      examId,
+      blockId,
+      notBefore,
+      pageSize,
+      offset
+    ) as Array<{ id: string; score_breakdown: string | Array<ReviewScoreBreakdownEntry> | null; reviewed_at: string | null }>;
+    if (rows.length === 0) break;
+    for (const row of rows) {
+      let breakdown: ReviewScoreBreakdownEntry[] = [];
+      try {
+        const parsed: unknown = typeof row.score_breakdown === "string"
+          ? JSON.parse(row.score_breakdown)
+          : row.score_breakdown;
+        if (Array.isArray(parsed)) breakdown = parsed as ReviewScoreBreakdownEntry[];
+      } catch {
+        continue;
+      }
+      const last = breakdown.at(-1);
+      if (!last || Number(last.reviewerId) !== teacherId) continue;
+      const reviewedAt = Date.parse(last.reviewedAt);
+      if (!Number.isFinite(reviewedAt)) continue;
+      eligible.push({ cropId: row.id, vote: last, deadline: reviewedAt + REVIEW_AMENDMENT_WINDOW_MS });
+      if (eligible.length >= limit) break;
     }
-    const last = breakdown.at(-1);
-    if (!last || Number(last.reviewerId) !== teacherId) continue;
-    const reviewedAt = Date.parse(last.reviewedAt);
-    if (!Number.isFinite(reviewedAt)) continue;
-    eligible.push({ cropId: row.id, vote: last, deadline: reviewedAt + REVIEW_AMENDMENT_WINDOW_MS });
-    if (eligible.length >= limit) break;
+    if (rows.length < pageSize) break;
+    offset += pageSize;
   }
   if (eligible.length === 0) return [];
 

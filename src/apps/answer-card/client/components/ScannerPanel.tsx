@@ -22,7 +22,7 @@ import type { ScanBatchResponse, ScanBatchFailure, ScanBatchResult, ScanConflict
 import type { ScannerSourcesResult, ScanProgressEvent } from "../../server/scanner/scanner-types";
 import { ScanPreviewModal } from "./ScanPreviewModal";
 import type { AnswerCard } from "../../../../shared/types";
-import { cardFingerprint } from "../../../../shared/cardVersion";
+import { cardFingerprint, gradingVersion, layoutFingerprint } from "../../../../shared/cardVersion";
 import { isStandbyIdleMiss, STANDBY_REARM_MIN_MS } from "../../../../shared/scannerStandby";
 import {
   Badge,
@@ -178,7 +178,8 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
   const [uploadJobs, setUploadJobs] = useState<Record<string, string>>({});
   const uploadJobsRef = useRef<Record<string, string>>({});
   const sessionUploadRef = useRef<{ sessionId: string; cardId: string;
-    identityMode: "strict" | "legacy"; cardVersion: string; dpi: number; paperSize: string } | null>(null);
+    identityMode: "strict" | "legacy"; cardVersion: string; layoutFingerprint: string;
+    gradingVersion: string; dpi: number; paperSize: string } | null>(null);
   const scanAttemptRef = useRef(0);
   const uploadState = useSyncExternalStore(scannerUploadManager.subscribe, scannerUploadManager.getState);
   const [activeStudent, setActiveStudent] = useState<StudentResult | null>(null);
@@ -674,6 +675,7 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
         localSessionId: sid,
         examId,
         dpi: metadata.dpi, paperSize: metadata.paperSize, cardVersion: metadata.cardVersion,
+        layoutFingerprint: metadata.layoutFingerprint, gradingVersion: metadata.gradingVersion,
         pages: result.pages.map(page => ({
           recordId: page.recordId,
           pageNum: page.pageNum, side: page.side, groupId: result.groupId,
@@ -941,6 +943,9 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
       if (!cardResponse.ok) throw new Error("读取答题卡版本失败，请重试");
       const card = await cardResponse.json() as AnswerCard;
       const version = cardFingerprint(card);
+      // 上传会话按版式与判分两个指纹分别核验：补齐后，答案/分值改动不再迫使重新扫描。
+      const sessionLayout = layoutFingerprint(card);
+      const sessionGrading = gradingVersion(card);
       if (attempt !== scanAttemptRef.current) return;
       const identityMode = legacyIdentity ? "legacy" : "strict";
       const res = await authFetch("/api/scanner/scan", {
@@ -977,7 +982,7 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
         return;
       }
       sessionUploadRef.current = { sessionId: data.sessionId, cardId, identityMode,
-        cardVersion: version, dpi, paperSize };
+        cardVersion: version, layoutFingerprint: sessionLayout, gradingVersion: sessionGrading, dpi, paperSize };
       sessionIdRef.current = data.sessionId;
       setSessionId(data.sessionId);
       onScanSessionStartedRef.current?.(data.sessionId);

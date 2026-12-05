@@ -342,6 +342,21 @@ type StoredQuestionScore = {
   manually_modified: number | null;
 };
 
+function sameStoredScore(left: unknown, right: unknown): boolean {
+  if (left == null || right == null) return left == null && right == null;
+  const a = Number(left);
+  const b = Number(right);
+  return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 1e-9;
+}
+
+/** 保留的人工分同样受当前满分约束：改小满分后旧分不能以 5/3 的形式继续参与总分。 */
+function clampPreservedScore(score: unknown, maxScore: number): number {
+  const value = Number(score);
+  const max = Number.isFinite(maxScore) ? Math.max(0, maxScore) : 0;
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(value, max));
+}
+
 /** Keep teacher/online-review marks authoritative while applying current answer keys and rules. */
 async function preserveReviewedScannerScores(tx: DbAdapter, examId: number, studentId: number,
   result: CombinedStudentResult): Promise<CombinedStudentResult> {
@@ -357,13 +372,13 @@ async function preserveReviewedScannerScores(tx: DbAdapter, examId: number, stud
       const parsed = prior.selected_options ? JSON.parse(prior.selected_options) : null;
       if (Array.isArray(parsed) && parsed.every(value => typeof value === "string")) selectedOptions = parsed;
     } catch { /* retain the recognized options if an old manual row is malformed */ }
-    return { ...question, score: Number(prior.score ?? 0), selectedOptions };
+    return { ...question, score: clampPreservedScore(prior.score ?? 0, question.maxScore), selectedOptions };
   });
   const subjectiveQuestions = result.subjectiveQuestions.map(question => {
     const prior = stored.find(row => row.score_type === "subjective" && String(row.question_number) === String(question.questionNumber));
     // Subjective scores may come from red-pen recognition, online review or arbitration;
     // an answer-key regrade must not replace any of them with a fresh zero.
-    return prior && prior.score !== null ? { ...question, score: Number(prior.score) } : question;
+    return prior && prior.score !== null ? { ...question, score: clampPreservedScore(prior.score, question.maxScore) } : question;
   });
   const objectiveScore = roundScore(objectiveQuestions.reduce((sum, question) => sum + question.score, 0));
   const subjectiveScore = roundScore(subjectiveQuestions.reduce((sum, question) => sum + question.score, 0));
@@ -371,6 +386,34 @@ async function preserveReviewedScannerScores(tx: DbAdapter, examId: number, stud
     ...result, objectiveQuestions, subjectiveQuestions,
     objectiveScore, subjectiveScore, totalScore: roundScore(objectiveScore + subjectiveScore),
   };
+}
+
+/**
+ * 重判是否真的改变成绩：只比逐题得分、分项分与总分。
+ * result_json 与识别结果里还有 correctOptions 等判分元数据，答案键调整而学生得分不变时
+ * 它们也会变化，不能据此触发撤回公布与改分审计。
+ */
+async function scannerResultScoresChanged(tx: DbAdapter, examId: number, studentId: number,
+  priorScore: Record<string, unknown>, result: CombinedStudentResult): Promise<boolean> {
+  if (!sameStoredScore(priorScore.objective_score, result.objectiveScore)
+    || !sameStoredScore(priorScore.subjective_score, result.subjectiveScore)
+    || !sameStoredScore(priorScore.total_score, result.totalScore)) return true;
+  const stored = await tx.all<{ question_number: number | string; score_type: string; score: number | null }>(
+    "SELECT question_number,score_type,score FROM question_scores WHERE exam_id=? AND student_id=?",
+    examId, studentId,
+  );
+  const byKey = new Map(stored.map(row => [`${row.score_type}:${String(row.question_number)}`, row.score]));
+  for (const question of result.objectiveQuestions) {
+    const key = `objective:${String(question.questionNumber)}`;
+    if (!byKey.has(key) || !sameStoredScore(byKey.get(key), question.score)) return true;
+    byKey.delete(key);
+  }
+  for (const question of result.subjectiveQuestions) {
+    const key = `subjective:${String(question.questionNumber)}`;
+    if (!byKey.has(key) || !sameStoredScore(byKey.get(key), question.score)) return true;
+    byKey.delete(key);
+  }
+  return false;
 }
 
 /**
@@ -432,7 +475,7 @@ export async function regradeScannerGroups(card: AnswerCard, sessionId: string, 
               "SELECT * FROM student_scores WHERE exam_id=? AND student_id=?", resolved.exam!.id, user.id) : null;
             if (!user || !priorScore) throw new Error("扫描成绩回执缺少正式成绩，无法重判");
             result = await preserveReviewedScannerScores(tx, resolved.exam!.id, user.id, computed);
-            changed = receipt.result_json !== JSON.stringify(result);
+            changed = await scannerResultScoresChanged(tx, resolved.exam!.id, user.id, priorScore, result);
             if (changed) {
               await persistScannerResultToMainDb(card.id, result, true, {
                 db: tx, examId: resolved.exam!.id, actorId,

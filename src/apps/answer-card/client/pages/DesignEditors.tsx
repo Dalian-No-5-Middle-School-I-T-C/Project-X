@@ -771,11 +771,13 @@ function AnnotationField({ value, onChange }: { value: string; onChange: (next: 
 
 export function SubjectiveEditor({
   block,
+  card,
   layoutVersion,
   onChange,
   onUpload
 }: {
   block: SubjectiveBlock;
+  card: AnswerCard;
   layoutVersion: AnswerCard["layoutVersion"];
   onChange: (mutator: (block: BodyBlock) => void, options?: DesignerChangeOptions) => void;
   onUpload: (blockId: string, questionId: string, file: File) => Promise<void>;
@@ -1357,7 +1359,8 @@ export function SubjectiveEditor({
           <Button variant="outline" size="sm" onClick={() =>
             onChange((draft) => {
               if (draft.type !== "subjective") return;
-              const next = Math.max(0, ...draft.questions.map((item) => numericQuestionValue(item.number))) + 1;
+              const taken = draft.questions.map((item) => numericQuestionValue(item.number));
+              const next = nextFreeQuestionNumber(card, draft.id, Math.max(0, ...taken) + 1, taken);
               const source = draft.questions[draft.questions.length - 1];
               draft.questions.push(defaultSubjectiveQuestion(next, source));
             })
@@ -1369,7 +1372,8 @@ export function SubjectiveEditor({
           <Button variant="outline" size="sm" onClick={() =>
             onChange((draft) => {
               if (draft.type !== "subjective") return;
-              const next = Math.max(0, ...draft.questions.map((item) => numericQuestionValue(item.number))) + 1;
+              const taken = draft.questions.map((item) => numericQuestionValue(item.number));
+              const next = nextFreeQuestionNumber(card, draft.id, Math.max(0, ...taken) + 1, taken);
               draft.questions.push(defaultBlankQuestion(next));
             })
           }>
@@ -1472,7 +1476,7 @@ export function SubjectiveEditor({
         open={removal !== null}
         onOpenChange={(open) => { if (!open) setRemoval(null); }}
         title={removal?.kind === "question" ? "删除主观题小题" : removal?.kind === "blank" ? "删除空位" : "删除插图"}
-        description="删除后会进入未保存草稿，可使用撤销恢复。确认删除吗？"
+        description="删除会立即从当前答题卡移除，保存后无法恢复。确认删除吗？"
         confirmLabel="删除"
         tone="danger"
         onConfirm={() => {

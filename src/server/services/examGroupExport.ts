@@ -49,11 +49,37 @@ export function selectExamGroupExportMembers(
  * in subject columns, while totals use zero so partial participation remains
  * comparable with the group ranking endpoint.
  */
+/**
+ * 同一科目在大考里可以有多场考试（如多次模考）；裸科目名会让表头与行键互相覆盖，
+ * 后一场的分数顶掉前一场。重名时用考试名区分，考试名也重名时再补考试 ID。
+ */
+function memberSubjectLabels(members: ExamGroupExportMember[]): Map<number, string> {
+  const baseCounts = new Map<string, number>();
+  const baseOf = (member: ExamGroupExportMember) => member.subject || `科目${member.exam_id}`;
+  for (const member of members) {
+    const base = baseOf(member);
+    baseCounts.set(base, (baseCounts.get(base) ?? 0) + 1);
+  }
+  const labels = new Map<number, string>();
+  const used = new Set<string>();
+  for (const member of members) {
+    const base = baseOf(member);
+    let label = (baseCounts.get(base) ?? 0) > 1 ? `${base}（${member.exam_name}）` : base;
+    if (used.has(label)) label = `${base}（${member.exam_name}#${member.exam_id}）`;
+    used.add(label);
+    labels.set(member.exam_id, label);
+  }
+  return labels;
+}
+
 export function buildExamGroupExportOverview(
   members: ExamGroupExportMember[],
   scores: ExamGroupExportScore[],
   totalScoreMode: "raw" | "assigned",
 ): { headers: string[]; rows: ExamGroupExportRows } {
+  const subjectLabels = memberSubjectLabels(members);
+  const subjectLabelOf = (member: ExamGroupExportMember) =>
+    subjectLabels.get(member.exam_id) ?? (member.subject || `科目${member.exam_id}`);
   const studentMap = new Map<number, {
     number: string;
     name: string;
@@ -78,7 +104,7 @@ export function buildExamGroupExportOverview(
 
   const headers = ["班级", "姓名", "考号", "原始总分", "赋分总分", "总分年排", "总分班排"];
   for (const member of members) {
-    const subject = member.subject || `科目${member.exam_id}`;
+    const subject = subjectLabelOf(member);
     headers.push(`${subject}原始分`);
     if (member.assigned_formula) headers.push(`${subject}赋分`);
     headers.push(`${subject}年排`, `${subject}班排`);
@@ -99,7 +125,7 @@ export function buildExamGroupExportOverview(
       "总分班排": "",
     };
     for (const member of members) {
-      const subject = member.subject || `科目${member.exam_id}`;
+      const subject = subjectLabelOf(member);
       const score = student.exams.get(member.exam_id);
       if (!score) {
         row[`${subject}原始分`] = "";
@@ -139,7 +165,7 @@ export function buildExamGroupExportOverview(
   }
 
   for (const member of members) {
-    const subject = member.subject || `科目${member.exam_id}`;
+    const subject = subjectLabelOf(member);
     const rawKey = `${subject}原始分`;
     const gradeKey = `${subject}年排`;
     const classKey = `${subject}班排`;

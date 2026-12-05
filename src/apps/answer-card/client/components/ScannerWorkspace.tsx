@@ -28,7 +28,7 @@ import { SkinSwitcher } from "./SkinSwitcher";
 import type { AnswerCard, CombinedGradingBatchResult, CombinedGradingRow } from "../../../../shared/types";
 import { buildLayout } from "../../../../shared/layout";
 import { mapImportedScanPages } from "../../../../shared/scanPages";
-import { cardFingerprint } from "../../../../shared/cardVersion";
+import { cardFingerprint, gradingVersion, layoutFingerprint } from "../../../../shared/cardVersion";
 import {
   Badge,
   Button,
@@ -192,7 +192,9 @@ export function ScannerWorkspace({ cardId, cardTitle, onBack, skin, onSkinChange
         for (const [groupId, group] of groups) {
           const id = scannerUploadManager.startUpload({
             trackResults: true, kind: "import", identityMode: legacyIdentity ? "legacy" : "strict",
-            cardId, cardVersion: cardFingerprint(card), name: `导入_${cardTitle}_第${Number(groupId) + 1}份`,
+            cardId, cardVersion: cardFingerprint(card),
+            layoutFingerprint: layoutFingerprint(card), gradingVersion: gradingVersion(card),
+            name: `导入_${cardTitle}_第${Number(groupId) + 1}份`,
             paperSize: uploadCard.paper.size,
             pages: group.map(({ file, page, uploadPayloadUrl }) => ({ ...page, uploadPayloadUrl, getBlob: async () => file })),
           });

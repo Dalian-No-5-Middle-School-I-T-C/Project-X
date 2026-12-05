@@ -35,6 +35,7 @@ import path from "node:path";
 import { gradeCombinedRecognition, gradeObjectiveQuestion, gradeObjectiveRecognition, gradeSessionStudentResults, gradeSubjectiveRecognition, normalizeObjectiveQuestions, objectiveBlockTotalScore, objectiveQuestionDefinitions } from "../src/shared/grading";
 import { applyScorePerQuestion } from "../src/apps/answer-card/client/cardModel";
 import { findQuestionNumberConflicts, nextFreeQuestionNumber, parseObjectiveAnswerBlock } from "../src/shared/objectiveAnswerInput";
+import { buildExamGroupExportOverview } from "../src/server/services/examGroupExport";
 import { createDefaultCard } from "../src/shared/defaultCard";
 import { applySubjectTemplate } from "../src/shared/cardTemplates";
 import {
@@ -651,6 +652,26 @@ section("15. objectiveAnswerInput —— 单行空白分题与整卡题号冲突
   check("本块题号有空洞时新增题号补洞而不是跳过", nextFreeQuestionNumber(holeCard, "obj", 3, [1, 2, 4]) === 3);
   check("补洞时若与其他题块撞号继续顺延", nextFreeQuestionNumber(holeCard, "obj", 4, [1, 2, 4]) === 6);
   check("普通连续题号直接取末尾 +1", nextFreeQuestionNumber(conflictCard, "obj", 3) === 3);
+}
+
+section("16. 大考导出总览 —— 同科目多场考试各自成列");
+{
+  const members = [
+    { exam_id: 1, exam_name: "期中", subject: "数学", sort_order: 1, assigned_formula: null },
+    { exam_id: 2, exam_name: "期末", subject: "数学", sort_order: 2, assigned_formula: null },
+    { exam_id: 3, exam_name: "期中", subject: "语文", sort_order: 3, assigned_formula: null },
+  ];
+  const scores = [
+    { student_id: 1, exam_id: 1, total_score: 80, assigned_score: null, student_number: "001", name: "甲", class_id: 1, class_name: "一班" },
+    { student_id: 1, exam_id: 2, total_score: 90, assigned_score: null, student_number: "001", name: "甲", class_id: 1, class_name: "一班" },
+    { student_id: 1, exam_id: 3, total_score: 70, assigned_score: null, student_number: "001", name: "甲", class_id: 1, class_name: "一班" },
+  ];
+  const { headers, rows } = buildExamGroupExportOverview(members, scores, "raw");
+  const row = rows[0];
+  check("同科目多场考试导出表头不重名", new Set(headers).size === headers.length);
+  check("同科目两场考试的原始分分别保留", row["数学（期中）原始分"] === 80 && row["数学（期末）原始分"] === 90);
+  check("无重名的科目仍用裸科目名作列键", headers.includes("语文原始分") && row["语文原始分"] === 70);
+  check("总分为参与考试分数之和", row["原始总分"] === 240);
 }
 
 async function runValidate(

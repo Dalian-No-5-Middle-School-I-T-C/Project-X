@@ -196,6 +196,7 @@ function ScannerAppInner({ onUploadRegion }: { onUploadRegion: (node: HTMLDivEle
         cardTitle={selectedCardTitle}
         sessions={postSessions}
         userId={user?.id ?? null}
+        onSessionRemoved={(sessionId) => setPostSessions(prev => prev.filter(item => item.sessionId !== sessionId))}
         onBack={() => { clearActivePostprocess(user?.id); clearPostprocessView(selectedCardId, user?.id); setPage("workspace"); }}
         onContinueScan={() => {
           clearPostprocessView(selectedCardId, user?.id);

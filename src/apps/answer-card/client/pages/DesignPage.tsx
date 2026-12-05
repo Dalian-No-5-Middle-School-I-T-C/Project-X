@@ -474,6 +474,7 @@ export function DesignPage() {
                       ) : (
                         <SubjectiveEditor
                           block={selectedBlock as SubjectiveBlock}
+                          card={card}
                           layoutVersion={card.layoutVersion ?? 1}
                           onChange={(mutator) => updateBlock(selectedBlock.id, mutator)}
                           onUpload={uploadImage}

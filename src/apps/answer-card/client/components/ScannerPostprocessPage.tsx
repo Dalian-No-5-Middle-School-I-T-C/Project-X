@@ -30,11 +30,13 @@ export interface ScannerPostprocessPageProps {
   onBack: () => void;
   /** 同一答题卡继续扫下一批：回到工作台并自动开扫，新批次累加到本页。 */
   onContinueScan?: () => void;
+  /** 空批次已从后端删除：父级同步移出会话列表，恢复标记也随之下线。 */
+  onSessionRemoved?: (sessionId: string) => void;
   /** 停留位置按账号隔离：同机多人共用时不互相改写恢复位置。 */
   userId?: number | null;
 }
 
-export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, onContinueScan, userId, onUploadRegion }: ScannerPostprocessPageProps) {
+export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, onContinueScan, onSessionRemoved, userId, onUploadRegion }: ScannerPostprocessPageProps) {
   const [view, setView] = useState<View>("results");
   const [localCard, setLocalCard] = useState<AnswerCard | null>(null);
   const [remoteCard, setRemoteCard] = useState<AnswerCard | null>(null);
@@ -427,7 +429,9 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
     const data = await response.json().catch(() => ({} as { message?: string }));
     if (!response.ok) throw new Error(data.message || "清理空会话失败");
     setRemovedSessions(previous => new Set(previous).add(sessionId));
+    onSessionRemoved?.(sessionId);
     notify.success("空扫描批次已清理");
+    if (activeSessions.every(session => session.sessionId === sessionId)) onBack();
   }
 
   /**

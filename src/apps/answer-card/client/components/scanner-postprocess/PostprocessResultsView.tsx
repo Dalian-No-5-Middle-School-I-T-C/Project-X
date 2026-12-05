@@ -179,7 +179,9 @@ export function PostprocessResultsView({
     setConfirmOpen(true);
   }
 
-  function askDeleteSection(sectionSessionId: string, sectionGroups: PostprocessGroup[]) {
+  function askDeleteSection(sectionSessionId: string) {
+    // 「删除整批」按批次全量删除：搜索或状态筛选只影响列表可见性，不能把隐藏的卷子剩下来。
+    const sectionGroups = groups.filter(group => group.sessionId === sectionSessionId);
     setDeleteError(null);
     setBlockedNotice(null);
     setPendingTargets([{ sessionId: sectionSessionId, groupIds: sectionGroups.map(group => group.groupId) }]);
@@ -256,8 +258,7 @@ export function PostprocessResultsView({
 
   const confirmCount = (pendingTargets ?? []).reduce((count, target) => count + target.groupIds.length, 0);
   const confirmBatch = (pendingTargets ?? []).length === 1
-    && sections.some(section => section.sessionId === pendingTargets?.[0]?.sessionId
-      && section.groups.length === pendingTargets?.[0]?.groupIds.length);
+    && groups.filter(group => group.sessionId === pendingTargets![0].sessionId).length === pendingTargets![0].groupIds.length;
 
   const renderGrid = (sectionGroups: PostprocessGroup[]) => (
     <div className="grid grid-cols-[repeat(auto-fill,minmax(128px,1fr))] gap-3">
@@ -441,7 +442,7 @@ export function PostprocessResultsView({
                   <span className="text-xs tabular-nums text-muted-foreground">{section.groups.length} 组</span>
                   <span className="text-xs text-muted-foreground">批次 {section.sessionId.slice(0, 8)}</span>
                   <Button variant="ghost" size="sm" className="ml-auto text-destructive-fg" icon={<Trash2 size={13} />}
-                    onClick={() => askDeleteSection(section.sessionId, section.groups)}>
+                    onClick={() => askDeleteSection(section.sessionId)}>
                     删除整批
                   </Button>
                 </div>
