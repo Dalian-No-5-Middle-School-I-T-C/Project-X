@@ -190,6 +190,11 @@ async function writeSetting(key: string, value: string): Promise<void> {
   await db.run(sql, key, value, databaseTimestamp());
 }
 
+/** 写入自动检查开关。走更新检查专用入口，不让全局设置页整份回写覆盖。 */
+export async function setUpdateCheckEnabled(enabled: boolean): Promise<void> {
+  await writeSetting(UPDATE_CHECK_ENABLED_KEY, enabled ? "1" : "0");
+}
+
 /** 当前开关与已存结论；库还没有这条记录时返回「还没检查过」而不是空对象。 */
 export async function getUpdateCheckView(): Promise<UpdateCheckView> {
   const [enabledRaw, storedRaw] = await Promise.all([
@@ -249,8 +254,10 @@ export async function runUpdateCheck(input: { force?: boolean } = {}): Promise<{
   if (inFlight) {
     return { status: await inFlight, throttled: false, retryAfterSeconds: 0 };
   }
+  // 时钟被 NTP 或手动校正往回拨时 elapsed 会变成负数；负值不能当成「刚查过」，
+  // 否则等待时间会覆盖整段回拨量，管理员可能几天都点不了「立即检查」。
   const elapsed = Date.now() - lastAttemptAt;
-  if (!input.force && lastAttemptAt > 0 && elapsed < MANUAL_CHECK_MIN_INTERVAL_MS) {
+  if (!input.force && lastAttemptAt > 0 && elapsed >= 0 && elapsed < MANUAL_CHECK_MIN_INTERVAL_MS) {
     const view = await getUpdateCheckView();
     return {
       status: view.status,

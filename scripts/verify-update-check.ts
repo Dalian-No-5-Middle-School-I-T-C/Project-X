@@ -44,6 +44,8 @@ process.env.ANSWER_CARD_DATA_DIR = path.join(tmpDir, "data");
 for (const key of Object.keys(process.env)) {
   if (key.startsWith("PROJECTX_MARIADB_") || key.startsWith("PROJECTX_MYSQL_")) delete process.env[key];
 }
+// 默认按「中心服务端」形态验证：扫描端放行由下面的专用用例单独打开。
+delete process.env.PROJECTX_ENABLE_SCANNER;
 // 构建信息指针保持未设置：本用例的「本机版本」应来自 package.json，而不是上一次构建的残留。
 delete process.env.PROJECTX_BUILD_INFO_PATH;
 
@@ -79,6 +81,12 @@ section("版本号解析与先后比较");
   ok(compareVersions("2.10.0", "2.9.9") === 1, "按数字比大小，不按字符串（2.9.9 不该大于 2.10.0）");
   ok(compareVersions("v3.0.0", "3.0.0") === 0, "带不带前缀 v 是同一个版本");
   ok(compareVersions("2.8.0", "2.8.0-rc.1") === 1, "正式版高于同号预发布");
+  // 预发布标识按 SemVer 分段比较：数字段按数值，2 必须低于 10（按字符串会比反）。
+  ok(compareVersions("2.8.0-rc.2", "2.8.0-rc.10") === -1, "预发布数字标识按数值比较（rc.2 < rc.10）");
+  ok(compareVersions("2.8.0-rc.2", "2.8.0-rc.2.1") === -1, "前缀相同时标识段数少的更低（rc.2 < rc.2.1）");
+  ok(compareVersions("2.8.0-1", "2.8.0-alpha") === -1, "纯数字预发布标识低于非数字标识");
+  ok(compareVersions("2.8.0-alpha", "2.8.0-beta") === -1, "非数字预发布标识按 ASCII 顺序比较");
+  ok(compareVersions("2.8.0-rc.2", "2.8.0-rc.2") === 0, "相同预发布标识判为同版本");
   ok(compareVersions("2.7.1", "0.0.0") === null, "任一侧不可解析时返回 null，调用方必须走「无法确定」");
   ok(compareVersions(null, "2.7.1") === null, "本机版本缺失时不给出先后");
 }
@@ -282,8 +290,11 @@ try {
 
   const userRepo = new UserRepository();
   await userRepo.createUser({ username: "uc_teacher", password: "uc-teacher-pw", name: "更新检查教师", role_id: ROLE_IDS.TEACHER });
+  await userRepo.createUser({ username: "uc_student", password: "uc-student-pw", name: "更新检查学生", role_id: ROLE_IDS.STUDENT });
   const teacherLogin = await authService.login("uc_teacher", "uc-teacher-pw");
   assert.ok(teacherLogin.success && teacherLogin.token, "教师应能登录");
+  const studentLogin = await authService.login("uc_student", "uc-student-pw");
+  assert.ok(studentLogin.success && studentLogin.token, "学生应能登录");
 
   const installed = await import("../src/server/lib/installedVersion");
   const service = await import("../src/server/services/updateCheck");
@@ -294,6 +305,7 @@ try {
   const base = `http://127.0.0.1:${appPort}`;
   const adminHeaders = { Authorization: `Bearer ${adminLogin.token}` };
   const teacherHeaders = { Authorization: `Bearer ${teacherLogin.token}` };
+  const studentHeaders = { Authorization: `Bearer ${studentLogin.token}` };
 
   const installedVersion = installed.readInstalledVersion();
   ok(installedVersion.version !== null && installedVersion.source === "package.json", `本机版本取自 package.json（${installedVersion.version}）`);
@@ -302,7 +314,9 @@ try {
   const anon = await fetch(`${base}/api/app/update/status`);
   ok(anon.status === 401, `未登录读取更新状态被拒（${anon.status}）`);
   const teacherStatus = await fetch(`${base}/api/app/update/status`, { headers: teacherHeaders });
-  ok(teacherStatus.status === 403, `教师读不到部署版本信息（${teacherStatus.status}）——与 /api/admin/console/build 同一口径`);
+  ok(teacherStatus.status === 403, `中心服务端教师读不到部署版本信息（${teacherStatus.status}）——与 /api/admin/console/build 同一口径`);
+  const studentStatus = await fetch(`${base}/api/app/update/status`, { headers: studentHeaders });
+  ok(studentStatus.status === 403, `学生读不到部署版本信息（${studentStatus.status}）`);
 
   // 扫描端的真实形态：免登录单机模式下没有登录身份，这条必须放行，否则卡片在扫描端是空的。
   const { setAuthEnforced } = await import("../src/apps/answer-card/server/middleware");
@@ -316,7 +330,9 @@ try {
   setAuthEnforced(true);
 
   const teacherCheck = await fetch(`${base}/api/app/update/check`, { method: "POST", headers: teacherHeaders });
-  ok(teacherCheck.status === 403, `教师触发检查被权限挡下（${teacherCheck.status}）`);
+  ok(teacherCheck.status === 403, `中心服务端教师触发检查被权限挡下（${teacherCheck.status}）`);
+  const studentCheck = await fetch(`${base}/api/app/update/check`, { method: "POST", headers: studentHeaders });
+  ok(studentCheck.status === 403, `学生触发检查被权限挡下（${studentCheck.status}）`);
   const anonCheck = await fetch(`${base}/api/app/update/check`, { method: "POST" });
   ok(anonCheck.status === 401, `未登录触发检查被拒（${anonCheck.status}）`);
 
@@ -345,6 +361,80 @@ try {
     body: JSON.stringify({ settings: { update_check_enabled: "1" } }),
   });
   ok(enable.status === 200, "管理员可打开自动检查");
+
+  // 扫描端真实形态（评审 P1）：Electron 内嵌服务以 PROJECTX_ENABLE_SCANNER=1 运行，
+  // 普通操作账号是教师而不是管理员。这三条入口必须对已登录教师可用，否则「扫描设置」
+  // 里的卡片只能显示 403，开关和「立即检查」永远点不动。
+  {
+    process.env.PROJECTX_ENABLE_SCANNER = "1";
+    try {
+      const scannerStatus = await fetch(`${base}/api/app/update/status`, { headers: teacherHeaders });
+      const scannerStatusBody = await scannerStatus.json() as { ok: boolean; enabled: boolean };
+      ok(scannerStatus.status === 200 && scannerStatusBody.ok === true, `扫描端教师可读取更新状态（${scannerStatus.status}）`);
+
+      service.resetUpdateCheckRuntime();
+      releaseMode = { status: 200, body: releasePayload("v99.0.0"), delayMs: 0 };
+      const scannerCheck = await fetch(`${base}/api/app/update/check`, { method: "POST", headers: teacherHeaders });
+      const scannerCheckBody = await scannerCheck.json() as { ok: boolean; checkedNow: boolean; status: { state: string; latestVersion: string | null } };
+      ok(scannerCheck.status === 200 && scannerCheckBody.checkedNow === true, `扫描端教师可手动触发检查（${scannerCheck.status}）`);
+      ok(scannerCheckBody.status.state === "available" && scannerCheckBody.status.latestVersion === "99.0.0", "扫描端教师拿到的结论与发布源一致");
+
+      const scannerToggle = await fetch(`${base}/api/app/update/enabled`, {
+        method: "PUT",
+        headers: { ...teacherHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ enabled: true }),
+      });
+      const scannerToggleBody = await scannerToggle.json() as { ok: boolean; enabled: boolean };
+      ok(scannerToggle.status === 200 && scannerToggleBody.enabled === true, `扫描端教师可打开自动检查（${scannerToggle.status}）`);
+      const enabledRow = await getMysqlDb().get<{ value: string }>("SELECT value FROM system_settings WHERE `key` = ?", "update_check_enabled");
+      ok(enabledRow?.value === "1", "扫描端教师写入的开关落库");
+
+      const invalidToggle = await fetch(`${base}/api/app/update/enabled`, {
+        method: "PUT",
+        headers: { ...teacherHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ enabled: "1" }),
+      });
+      ok(invalidToggle.status === 400, `开关取值必须是布尔值（${invalidToggle.status}）`);
+
+      // 学生即便从扫描端登录也不能读部署信息或改开关。
+      const scannerStudent = await fetch(`${base}/api/app/update/status`, { headers: studentHeaders });
+      ok(scannerStudent.status === 403, `扫描端学生仍读不到更新状态（${scannerStudent.status}）`);
+      const scannerStudentToggle = await fetch(`${base}/api/app/update/enabled`, {
+        method: "PUT",
+        headers: { ...studentHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ enabled: false }),
+      });
+      ok(scannerStudentToggle.status === 403, `扫描端学生不能改自动检查开关（${scannerStudentToggle.status}）`);
+    } finally {
+      delete process.env.PROJECTX_ENABLE_SCANNER;
+    }
+    // 回到中心服务端形态：同一教师不能借专用开关接口改系统配置。
+    const centralToggle = await fetch(`${base}/api/app/update/enabled`, {
+      method: "PUT",
+      headers: { ...teacherHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ enabled: false }),
+    });
+    ok(centralToggle.status === 403, `中心服务端教师仍不能改自动检查开关（${centralToggle.status}）`);
+    const stillEnabled = await getMysqlDb().get<{ value: string }>("SELECT value FROM system_settings WHERE `key` = ?", "update_check_enabled");
+    ok(stillEnabled?.value === "1", "被拒的开关写入没有落库");
+
+    // 管理控制台的卡片也走这条专用接口，管理员在中心服务端必须能改。
+    const adminDisable = await fetch(`${base}/api/app/update/enabled`, {
+      method: "PUT",
+      headers: { ...adminHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ enabled: false }),
+    });
+    const adminDisableBody = await adminDisable.json() as { enabled: boolean };
+    ok(adminDisable.status === 200 && adminDisableBody.enabled === false, `管理员可通过专用接口关闭自动检查（${adminDisable.status}）`);
+    const disabledRow = await getMysqlDb().get<{ value: string }>("SELECT value FROM system_settings WHERE `key` = ?", "update_check_enabled");
+    ok(disabledRow?.value === "0", "管理员关闭开关已落库");
+    const adminEnable = await fetch(`${base}/api/app/update/enabled`, {
+      method: "PUT",
+      headers: { ...adminHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ enabled: true }),
+    });
+    ok(adminEnable.status === 200, "管理员重新打开自动检查");
+  }
 
   // 检查一次：比本机新 → 发现新版本，并落库
   const nextVersion = bumpPatch(installedVersion.version!);
@@ -386,6 +476,24 @@ try {
   ok(spam.status === 429 && spamBody.throttled === true, `短时间重复触发被限流（${spam.status}）`);
   ok(Number(spamBody.retryAfterSeconds) > 0, "限流响应给出还需等待的秒数");
   ok(releaseHits === hitsAfterFirst, "被限流的那次没有联网");
+
+  // 时钟被 NTP/手动校正往回拨：lastAttemptAt 落在未来时 elapsed 为负，不能继续按
+  // 「刚查过」把管理员锁在限流里；负值应当视为节流已过期。
+  {
+    service.resetUpdateCheckRuntime();
+    releaseMode = { status: 200, body: releasePayload(`v${nextVersion}`), delayMs: 0 };
+    const beforeRollback = await fetch(`${base}/api/app/update/check`, { method: "POST", headers: adminHeaders });
+    ok(beforeRollback.status === 200, "时钟回拨用例：先完成一次正常检查");
+    const realNow = Date.now;
+    try {
+      Date.now = () => realNow() - 10 * 60 * 1000;
+      const afterRollback = await fetch(`${base}/api/app/update/check`, { method: "POST", headers: adminHeaders });
+      const afterRollbackBody = await afterRollback.json() as { checkedNow?: boolean };
+      ok(afterRollback.status === 200 && afterRollbackBody.checkedNow === true, `时钟回拨后不被误限流（${afterRollback.status}）`);
+    } finally {
+      Date.now = realNow;
+    }
+  }
 
   // 已是最新 / 主干超前
   service.resetUpdateCheckRuntime();

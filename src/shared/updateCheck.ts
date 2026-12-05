@@ -56,8 +56,38 @@ export function isVersionComparable(raw: unknown): raw is string {
 }
 
 /**
+ * SemVer 预发布标识比较：按点拆分逐段判断。
+ * - 纯数字段按数值比较（`rc.2` 低于 `rc.10`，按字符串比会反）；
+ * - 数字段低于非数字段（`1.0.0-1` < `1.0.0-alpha`）；
+ * - 非数字段按 ASCII 字符串比较；
+ * - 前缀完全相同时，段数少的更低（`rc.2` < `rc.2.1`）。
+ */
+function comparePrerelease(left: string, right: string): number {
+  const leftParts = left.split(".");
+  const rightParts = right.split(".");
+  const length = Math.min(leftParts.length, rightParts.length);
+  for (let index = 0; index < length; index += 1) {
+    const a = leftParts[index];
+    const b = rightParts[index];
+    if (a === b) continue;
+    const aNumeric = /^\d+$/.test(a);
+    const bNumeric = /^\d+$/.test(b);
+    if (aNumeric && bNumeric) {
+      const an = Number(a);
+      const bn = Number(b);
+      if (an !== bn) return an > bn ? 1 : -1;
+      continue;
+    }
+    if (aNumeric !== bNumeric) return aNumeric ? -1 : 1;
+    return a < b ? -1 : 1;
+  }
+  if (leftParts.length === rightParts.length) return 0;
+  return leftParts.length > rightParts.length ? 1 : -1;
+}
+
+/**
  * 返回 `a - b` 的符号；任一侧无法解析时返回 null（调用方必须走「无法确定」分支）。
- * 预发布版本低于同号正式版，与 semver 一致；同号且都有预发布标记时按原文比较。
+ * 预发布版本低于同号正式版，与 semver 一致；同号且都有预发布标记时按 SemVer 规则比较。
  */
 export function compareVersions(a: unknown, b: unknown): number | null {
   const left = parseVersion(a);
@@ -69,7 +99,7 @@ export function compareVersions(a: unknown, b: unknown): number | null {
   if (left.prerelease === right.prerelease) return 0;
   if (left.prerelease === null) return 1;
   if (right.prerelease === null) return -1;
-  return left.prerelease < right.prerelease ? -1 : 1;
+  return comparePrerelease(left.prerelease, right.prerelease);
 }
 
 /** 随包文件名的收录上限：结论要落库，不封顶就会顶爆读取端的记录上限而整条被判为不可用。 */

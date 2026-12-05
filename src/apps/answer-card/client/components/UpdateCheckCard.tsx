@@ -108,9 +108,11 @@ export function UpdateCheckCard({ showAutoCheckSwitch = false }: { showAutoCheck
     setSavingSwitch(true);
     setActionMessage(null);
     try {
-      await fetchJson("/api/system-settings", {
+      // 更新检查自有的开关走专用接口：全局设置页保存时会整份回写草稿，
+      // 页面上不渲染的键若留在草稿里，会把别处刚改的值按旧快照盖回去。
+      await fetchJson("/api/app/update/enabled", {
         method: "PUT",
-        body: JSON.stringify({ settings: { update_check_enabled: next ? "1" : "0" } }),
+        body: JSON.stringify({ enabled: next }),
       });
       await load();
     } catch (error) {
@@ -165,9 +167,16 @@ export function UpdateCheckCard({ showAutoCheckSwitch = false }: { showAutoCheck
         </dl>
 
         {state === "available" && (
-          <p className="text-sm text-warning-foreground" role="status">
-            有可用新版本 {dash(status?.latestVersion)}。请到发布页下载安装包，核对随包的 SHA256 清单后再升级。
-          </p>
+          <div className="flex flex-col gap-1" role="status">
+            <p className="text-sm text-warning-foreground">
+              有可用新版本 {dash(status?.latestVersion)}。请到发布页下载安装包，核对随包的 SHA256 清单后再升级。
+            </p>
+            {status?.assetNames && status.assetNames.length > 0 && (
+              <p className="text-xs text-muted-foreground break-words">
+                本次发布包含：{status.assetNames.join("、")}
+              </p>
+            )}
+          </div>
         )}
         {state === "unavailable" && (
           <p className="text-sm text-muted-foreground" role="status">

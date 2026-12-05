@@ -6,7 +6,7 @@
  *  - 四种状态各自的标题徽标、缺依据的格子显示「—」而不是 0 或 undefined。
  *  - 「发现新版本」时才给发布页链接，且链接带 rel=noopener（扫描端靠它把外链交给系统浏览器）。
  *  - 点「立即检查」真的发 POST、返回的新结论会刷新界面；被限流时保留上一次结论并显示提示。
- *  - 开关状态取自库里的值，拨动它 PUT 的是 update_check_enabled。
+ *  - 开关状态取自库里的值，拨动它 PUT 的是更新检查专用开关接口。
  *
  * 运行：npm run verify:update-check-ui
  */
@@ -147,6 +147,7 @@ let host = mounted[mounted.length - 1].host;
       latestTag: "v2.8.0",
       latestUrl: "https://github.com/Dalian-No-5-Middle-School-I-T-C/Project-X/releases/tag/v2.8.0",
       publishedAt: "2026-11-20T08:00:00.000Z",
+      assetNames: ["答题卡扫描端-2.8.0-ia32.msi", "SHA256SUMS.txt"],
       reason: null,
     }),
   });
@@ -155,6 +156,8 @@ let host = mounted[mounted.length - 1].host;
   ok(text.includes("发现新版本"), "徽标切到「发现新版本」");
   ok(text.includes("2.8.0"), "最新版本号渲染");
   ok(text.includes("有可用新版本 2.8.0"), "提示里带出版本号");
+  ok(text.includes("答题卡扫描端-2.8.0-ia32.msi") && text.includes("SHA256SUMS.txt"),
+    "随包文件名在「发现新版本」时展示，运维不用离开应用去发布页确认内容");
   const link = host.querySelector("a");
   ok(link?.getAttribute("href")?.endsWith("/releases/tag/v2.8.0") === true, "发布页链接指向返回的地址");
   ok(String(link?.getAttribute("rel")).includes("noopener"), "外链带 rel=noopener");
@@ -288,9 +291,9 @@ console.log("\n── 自动检查开关");
   ok(switchEl?.getAttribute("aria-checked") === "true", "库里的开关状态反映到界面");
   click(switchEl);
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
-  const save = calls.find((c) => c.method === "PUT" && c.url === "/api/system-settings");
-  ok(Boolean(save), "拨动开关走的是既有全局设置接口");
-  ok(save?.body.includes('"update_check_enabled":"0"') === true, `写入的是关闭态：${save?.body}`);
+  const save = calls.find((c) => c.method === "PUT" && c.url === "/api/app/update/enabled");
+  ok(Boolean(save), "拨动开关走更新检查专用接口，不再借全局设置整份回写");
+  ok(save?.body.includes('"enabled":false') === true, `写入的是关闭态：${save?.body}`);
 
   // 不传 showAutoCheckSwitch 时不该出现开关：控制台以外没有配置入口的地方才这么用
   for (const m of mounted) m.unmount();
