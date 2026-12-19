@@ -136,5 +136,20 @@ try {
     "SELECT student_number, student_id FROM scanner_submissions WHERE session_id = ? AND group_id = '0'", sessionA);
   assert.equal(receipt?.student_number, "91002");
   assert.equal(Number(receipt?.student_id), Number(studentA.id), "原卷回执仍归属甲");
+  // 改答案让重算结果与缓存不同，迫使保存路径真正写分：回执归属仍是甲，不能写给乙。
+  const changedCard = { ...card, bodyBlocks: card.bodyBlocks.map((block) => block.type === "objective"
+    ? {
+        ...block,
+        answerKey: { ...(block.answerKey ?? {}), "1": ["B"] },
+        questions: block.questions?.map((question) => question.questionNumber === 1
+          ? { ...question, answerKey: ["B"] } : question),
+      } : block) };
+  await new CardRepository().updateCard(changedCard);
+  const rebind = await request(`/sessions/${sessionA}/complete`, json({ cardVersion: info.version }));
+  assert.equal(rebind.status, 409, "学号被复用后，重新保存甲的会话不能把回执改绑给乙");
+  const afterRebind = await db.all<{ student_id: number; total_score: number }>(
+    "SELECT student_id, total_score FROM student_scores WHERE student_id IN (?, ?) ORDER BY student_id", studentA.id, studentB.id);
+  assert.deepEqual(afterRebind.map(row => [Number(row.student_id), Number(row.total_score)]),
+    [[Number(studentA.id), 5], [Number(studentB.id), 0]], "拒绝改绑后两名学生的成绩保持不变");
   console.log(`PASS saved receipt (${db.dialect}): database collation, saved preview and idempotent completion preserve teacher scores`);
 } finally { await fixture.close(); }

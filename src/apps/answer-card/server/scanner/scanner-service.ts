@@ -242,8 +242,8 @@ export async function runOcrOnSession(
   }
   const { card, layout, layoutPath: currentLayoutPath } = prepared;
   // 识别用的就是这一版卡。补传若改报「现在库里的卡」，版本守卫会把旧版面识别当成新版放行。
-  // 只重识别单张失败卷时不能改写整批会话的版式与版本来源：改版后重试 1 张纸会把
-  // 同批其余未重识别的卷子一起标成新版。整批识别或会话尚无版本时才记录。
+  // 只重识别单张失败卷时不改写整批会话的版式与版本来源：改版后重试 1 张纸不能把同批
+  // 其余未重识别的卷子一起标成新版；未重识别的旧页仍由入库前的逐页核验拦截。
   if (!retry?.recordIds) {
     await enqueueScannerSubmission(() => recordSessionRecognitionVersions(sessionId, {
       cardVersion: cardFingerprint(card), layoutFingerprint: layoutFingerprint(card), gradingVersion: gradingVersion(card),

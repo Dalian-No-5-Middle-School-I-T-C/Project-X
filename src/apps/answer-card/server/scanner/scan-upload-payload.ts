@@ -7,7 +7,7 @@ import { getMysqlDb } from "../../../../server/db";
 import { isInsideDir } from "../../../../server/services/AnswerBlockCropService";
 import type { ScanPageScope } from "../../../../server/middleware/scanner-scope";
 import { findCardForLayout } from "../card-layout";
-import { cardFingerprint, gradingVersion, layoutFingerprint, stableVersionStringify } from "../../../../shared/cardVersion";
+import { canonicalRecognitionLayout, cardFingerprint, gradingVersion, layoutFingerprint, stableVersionStringify } from "../../../../shared/cardVersion";
 import { buildLayout } from "../../../../shared/layout";
 import { blockCropsDir } from "../storage";
 import type {
@@ -290,7 +290,7 @@ async function readScanUploadPayload(recordId: string): Promise<ScanUploadPayloa
     // 或本页版式 JSON 与当前卡一致且会话带可核对凭据。缺一不可，避免按旧卡版式复用缓存。
     const legacyCardVersionMatches = Boolean(correction.cardVersion) && correction.cardVersion === cardFingerprint(card);
     const layoutEvidenceMatches = Boolean(expectedLayout)
-      && stableVersionStringify(correction.layout) === stableVersionStringify(expectedLayout)
+      && stableVersionStringify(canonicalRecognitionLayout(correction.layout)) === stableVersionStringify(canonicalRecognitionLayout(expectedLayout))
       && Boolean(session?.layout_fingerprint === geometry || session?.card_version === cardFingerprint(card));
     const layoutMatches = correction.layoutFingerprint
       ? correction.layoutFingerprint === geometry

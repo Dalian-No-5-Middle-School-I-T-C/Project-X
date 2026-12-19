@@ -81,33 +81,49 @@ export function cardFingerprint(card: AnswerCard): string {
 }
 
 /**
+ * 识别几何规范化：去掉主观题渲染节点上的 `score` 满分元数据。
+ * 没有分数格的普通主观题只改满分不属于几何变化，指纹与页面版式比对都应忽略它；
+ * 分数格本身由 `score_cell` 元素与 scoreCells 坐标表达，增删分数格仍会改变结果。
+ */
+export function canonicalRecognitionLayout(layout: unknown): unknown {
+  if (!layout || typeof layout !== "object") return layout;
+  const document = layout as { pages?: unknown };
+  if (!Array.isArray(document.pages)) return layout;
+  return {
+    ...(layout as Record<string, unknown>),
+    pages: document.pages.map((page) => {
+      if (!page || typeof page !== "object") return page;
+      const pageRecord = page as Record<string, unknown>;
+      if (!Array.isArray(pageRecord.blocks)) return page;
+      return {
+        ...pageRecord,
+        blocks: pageRecord.blocks.map((block) => {
+          if (!block || typeof block !== "object") return block;
+          const blockRecord = block as Record<string, unknown>;
+          if (blockRecord.type !== "subjective" || !Array.isArray(blockRecord.questions)) return block;
+          return {
+            ...blockRecord,
+            questions: blockRecord.questions.map((question) => {
+              if (!question || typeof question !== "object") return question;
+              const { score: _score, ...geometry } = question as Record<string, unknown>;
+              return geometry;
+            }),
+          };
+        }),
+      };
+    }),
+  };
+}
+
+/**
  * 几何事实源只有 buildLayout：包含页数、题号、选项格、主观题作答区和分数格。
  * 单独带 sided/layoutVersion，避免相同页面意外跨单双面或布局代际复用。
- *
- * 主观题渲染节点上的 `score` 是满分元数据，不属于几何：没有分数格的普通题只改满分
- * 会让原指纹变化，上传/重判被当成换卡拒绝。分数格本身的 `score_cell` 元素仍然参与
- * 指纹，增删分数格照旧拦截；满分的判分语义由 gradingVersion 单独覆盖。
  */
 export function canonicalLayoutForVersion(card: AnswerCard): Record<string, unknown> {
-  const layout = buildLayout(card);
   return {
     sided: card.sided,
     layoutVersion: card.layoutVersion,
-    layout: {
-      ...layout,
-      pages: layout.pages.map((page) => ({
-        ...page,
-        blocks: page.blocks.map((block) => block.type === "subjective"
-          ? {
-              ...block,
-              questions: block.questions.map((question) => {
-                const { score: _score, ...geometry } = question;
-                return geometry;
-              }),
-            }
-          : block),
-      })),
-    },
+    layout: canonicalRecognitionLayout(buildLayout(card)),
   };
 }
 

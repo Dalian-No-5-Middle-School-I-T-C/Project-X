@@ -411,8 +411,11 @@ async function main(): Promise<void> {
       "学生成绩接口返回每题允许的存量原分下限");
 
     // 导出「需要复核」列来自扫描回执保存的识别结论，而不是永远为空。
-    db.prepare("INSERT INTO scanner_submissions (exam_id,session_id,group_id,student_number,state,pages_json,result_json) VALUES (?,?,?,?,?,?,?)")
-      .run(negativeExam, "review-export", "0", "SE-A", "saved", "[]", JSON.stringify({ needsReviewCount: 2 }));
+    db.prepare("INSERT INTO scanner_submissions (exam_id,session_id,group_id,student_number,student_id,state,pages_json,result_json) VALUES (?,?,?,?,?,?,?,?)")
+      .run(negativeExam, "review-export", "0", "SE-A", null, "saved", "[]", JSON.stringify({ needsReviewCount: 2 }));
+    // 学号被乙复用时，绑定到乙学生 ID 的回执按 ID 匹配，不能把甲的旧回执标记算到乙头上。
+    db.prepare("INSERT INTO scanner_submissions (exam_id,session_id,group_id,student_number,student_id,state,pages_json,result_json) VALUES (?,?,?,?,?,?,?,?)")
+      .run(negativeExam, "review-export-reused", "0", "SE-A", studentB.id, "saved", "[]", JSON.stringify({ needsReviewCount: 0 }));
     const { AnalysisRepository } = await import("../src/server/repositories/AnalysisRepository");
     const scoreTable = await new AnalysisRepository().getScoreTableData(negativeExam);
     const reviewFlagged = scoreTable.rows.find((row: any) => row.studentNumber === "SE-A");

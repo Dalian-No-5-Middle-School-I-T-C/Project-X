@@ -830,6 +830,10 @@ export async function processScannerSessionInQueue(db: DbAdapter, card: AnswerCa
         }
         const user = await tx.get<{ id: number }>("SELECT id FROM users WHERE student_number = ? AND role_id = 3", result.studentId);
         if (!user) throw new Error(`学号 ${result.studentId} 不在学生名单中，成绩未入库`);
+        // 回执已绑定原学生时不能把原卷改写给复用了该学号的另一名学生。
+        if (receipt.student_id != null && Number(receipt.student_id) !== Number(user.id)) {
+          throw new Error("原卷成绩回执归属与当前学号不一致，请人工核对后再保存");
+        }
         if (receipt?.score_snapshot && receipt.previously_saved && receipt.state !== "saved") {
           await restoreScoreSnapshot(tx, receipt);
         } else {

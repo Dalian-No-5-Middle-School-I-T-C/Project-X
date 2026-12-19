@@ -6,7 +6,7 @@ import path from "node:path";
 import { buildInsertIgnore, buildUpsertSQL, getMysqlDb, type DbAdapter } from "../db";
 import { databaseTimestamp } from "../db/timestamp";
 import { buildLayout } from "../../shared/layout";
-import { cardFingerprint, gradingVersion, layoutFingerprint, stableVersionStringify } from "../../shared/cardVersion";
+import { canonicalRecognitionLayout, cardFingerprint, gradingVersion, layoutFingerprint, stableVersionStringify } from "../../shared/cardVersion";
 import { correctionCells, correctionState, recognizedCells, type CorrectionDocument, type CorrectionEdit, type CorrectionPage } from "../../shared/scanCorrection";
 import { gradeObjectiveQuestion, gradeSubjectiveRecognition } from "../../shared/grading";
 import type { AnswerCard, CombinedRecognitionResult } from "../../shared/types";
@@ -95,7 +95,7 @@ async function loadSessionCorrection(card: AnswerCard, sessionId: string, groupI
     if (page) {
       const expected = buildLayout(card).pages.find(p => p.pageNumber === mapped.layoutPage);
       if (!expected || (page.layoutFingerprint ? page.layoutFingerprint !== layoutFingerprint(card)
-        : stableVersionStringify(page.layout) !== stableVersionStringify(expected))) throw new Error("答题卡版式已变化，请重新识别，无需重新扫描");
+        : stableVersionStringify(canonicalRecognitionLayout(page.layout)) !== stableVersionStringify(canonicalRecognitionLayout(expected)))) throw new Error("答题卡版式已变化，请重新识别，无需重新扫描");
     }
     const provenance = allowRecovery ? await correctionProvenanceState(getMysqlDb(),card,record.id) : null;
     // A recovery fingerprint binds current-version drafts as well as legacy papers.
@@ -243,7 +243,7 @@ async function writePages(tx: DbAdapter, document: CorrectionDocument, edits: Co
     const row = await tx.get<{layout_fingerprint:string|null;layout_json:string;revision:number}>("SELECT layout_fingerprint,layout_json,revision FROM scan_correction_pages WHERE source_type=? AND source_id=?",page.sourceType,page.sourceId);
     const storedLayout = row && (typeof row.layout_json === "string" ? JSON.parse(row.layout_json) : row.layout_json);
     if (!row || Number(row.revision) !== revision
-      || (row.layout_fingerprint ? row.layout_fingerprint !== document.layoutFingerprint : stableVersionStringify(storedLayout) !== stableVersionStringify(page.layout))) throw new Error("答题卡版式或识别结果已变化，请重新识别或重新打开");
+      || (row.layout_fingerprint ? row.layout_fingerprint !== document.layoutFingerprint : stableVersionStringify(canonicalRecognitionLayout(storedLayout)) !== stableVersionStringify(canonicalRecognitionLayout(page.layout)))) throw new Error("答题卡版式或识别结果已变化，请重新识别或重新打开");
     const state = correctionState(document.card,page,edit.selected,edit.touched);
     if (state.errors.length) throw new Error(state.errors.join("；"));
     const updated = await tx.run(`UPDATE scan_correction_pages SET card_version=?,layout_fingerprint=?,grading_version=?,recognition_json=?,revision=revision+1,modified_by=?,modified_at=?

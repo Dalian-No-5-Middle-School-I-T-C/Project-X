@@ -3,7 +3,7 @@ import { createReadStream } from "node:fs";
 import path from "node:path";
 import type { DbAdapter } from "../db";
 import type { AnswerCard, CombinedRecognitionResult } from "../../shared/types";
-import { cardFingerprint, gradingVersion, layoutFingerprint, stableVersionStringify } from "../../shared/cardVersion";
+import { canonicalRecognitionLayout, cardFingerprint, gradingVersion, layoutFingerprint, stableVersionStringify } from "../../shared/cardVersion";
 import { buildLayout } from "../../shared/layout";
 import { mapScanPageToLayout } from "../../shared/scanPages";
 import { assertScanImageDimensions } from "../lib/scanImageBudget";
@@ -87,7 +87,7 @@ export async function verifySessionLayoutEvidence(
       throw new Error("原卷缺少可验证的识别凭据，请重新识别，无需重新扫描");
     }
     const expected = currentLayout.pages.find((page) => page.pageNumber === mapped.layoutPage);
-    if (!expected || !sameJson(parseJson(row.layout_json), expected)) {
+    if (!expected || !sameJson(canonicalRecognitionLayout(parseJson(row.layout_json)), canonicalRecognitionLayout(expected))) {
       throw new Error("原卷版式与当前答题卡不一致，请重新识别，无需重新扫描");
     }
     const recognition = parseJson(row.recognition_json) as CombinedRecognitionResult;
@@ -173,7 +173,7 @@ export async function correctionSourceFingerprint(db: DbAdapter, card: AnswerCar
   const expected = buildLayout(card).pages.find((page) => page.pageNumber === Number(parseJson(row.recognition_json).pageNumber));
   const layoutMatches = row.layout_fingerprint
     ? row.layout_fingerprint === layoutFingerprint(card)
-    : expected && sameJson(parseJson(row.layout_json), expected);
+    : expected && sameJson(canonicalRecognitionLayout(parseJson(row.layout_json)), canonicalRecognitionLayout(expected));
   if (!layoutMatches) throw new Error("旧卷恢复凭据与当前答题卡版式不符，请重新识别并保存");
   const root = process.env.ANSWER_CARD_DATA_DIR || path.join(process.cwd(), "data", "answer-card");
   if (!row.image_path || !isInsideDir(root, path.resolve(row.image_path))) throw new Error("原卷图片不存在");
@@ -238,7 +238,9 @@ export async function assertCorrectionGroupVersion(db: DbAdapter, card: AnswerCa
       const recognition = parseJson(page.recognition_json);
       const expected = buildLayout(card).pages.find((layout) => layout.pageNumber === recognition?.pageNumber);
       const stored = parseJson(page.layout_json);
-      if (!expected || (page.layout_fingerprint ? page.layout_fingerprint !== layoutFingerprint(card) : !sameJson(stored, expected))) {
+      if (!expected || (page.layout_fingerprint
+        ? page.layout_fingerprint !== layoutFingerprint(card)
+        : !sameJson(canonicalRecognitionLayout(stored), canonicalRecognitionLayout(expected)))) {
         throw new Error("原卷版式与当前答题卡不一致，请重新识别，无需重新扫描");
       }
     } else if (!sessionLayoutTrusted && !required) {

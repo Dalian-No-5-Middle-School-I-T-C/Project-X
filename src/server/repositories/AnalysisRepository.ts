@@ -1509,18 +1509,23 @@ export class AnalysisRepository {
     // 「需要复核」的数据源是扫描回执里保存的识别结论；学号文本列在 MariaDB 上可能与
     // users 的排序规则不同，不能直接 JOIN 比较，按回执逐条解析后再按学号匹配。
     const receiptRows = await this.db.all(
-      `SELECT student_number, result_json FROM scanner_submissions
+      `SELECT student_id, student_number, result_json FROM scanner_submissions
        WHERE exam_id = ? AND state = 'saved' AND result_json IS NOT NULL`,
       examId
-    ) as Array<{ student_number: string; result_json: string }>;
+    ) as Array<{ student_id: number | null; student_number: string; result_json: string }>;
+    const needsReviewById = new Map<number, boolean>();
     const needsReviewByNumber = new Map<string, boolean>();
     for (const receipt of receiptRows) {
+      let flagged: boolean;
       try {
         const parsed = JSON.parse(receipt.result_json) as { needsReviewCount?: number };
-        needsReviewByNumber.set(String(receipt.student_number), Number(parsed.needsReviewCount ?? 0) > 0);
+        flagged = Number(parsed.needsReviewCount ?? 0) > 0;
       } catch {
         // 旧版回执可能不是合法 JSON；没有可信结论时不标记复核。
+        continue;
       }
+      if (receipt.student_id != null) needsReviewById.set(Number(receipt.student_id), flagged);
+      else needsReviewByNumber.set(String(receipt.student_number), flagged);
     }
     const rows = filtered.map((s: any) => {
       const prevRank = prevRankMap.get(s.student_id) ?? null;
@@ -1529,7 +1534,11 @@ export class AnalysisRepository {
       if (displayMode === "deviation") dv = populationStd > 0 ? Math.round((50 + 10 * (s.total_score - populationMean) / populationStd) * 10) / 10 : 50;
       else if (displayMode === "zscore") dv = populationStd > 0 ? Math.round(((s.total_score - populationMean) / populationStd) * 100) / 100 : 0;
       else if (displayMode === "percentile") dv = rankPercentile(s.gradeRank, allStudents.length);
-      return { studentId: s.student_id, studentNumber: s.student_number, studentName: s.name, className: s.class_name ?? "未知班级", classId: s.class_id, gradeName: s.grade_name ?? null, totalScore: s.total_score, assignedScore: s.assigned_score, gradeRank: s.gradeRank, classRank: s.classRank ?? 0, rankChange, prevRank, prevExamName: prevExam?.name ?? null, displayValue: dv, objectiveScore: s.objective_score, subjectiveScore: s.subjective_score, needsReview: needsReviewByNumber.get(String(s.student_number)) ?? false };
+      // 学号可被复用：已绑定学生 ID 的回执优先按 ID 匹配，只有旧回执才退回学号。
+      const needsReview = needsReviewById.has(Number(s.student_id))
+        ? needsReviewById.get(Number(s.student_id))!
+        : (needsReviewByNumber.get(String(s.student_number)) ?? false);
+      return { studentId: s.student_id, studentNumber: s.student_number, studentName: s.name, className: s.class_name ?? "未知班级", classId: s.class_id, gradeName: s.grade_name ?? null, totalScore: s.total_score, assignedScore: s.assigned_score, gradeRank: s.gradeRank, classRank: s.classRank ?? 0, rankChange, prevRank, prevExamName: prevExam?.name ?? null, displayValue: dv, objectiveScore: s.objective_score, subjectiveScore: s.subjective_score, needsReview };
     });
     if (classId !== undefined && classId !== 0) rows.sort((a, b) => a.classRank - b.classRank);
     else rows.sort((a, b) => a.gradeRank - b.gradeRank);
