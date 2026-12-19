@@ -43,6 +43,15 @@ function dash(value: string | null | undefined): string {
   return value && value.trim() !== "" ? value : "—";
 }
 
+/** 429 限流响应体里带着最新的检查结论；fetchJson 会把响应体字段并到 error 上。 */
+function statusFromError(error: unknown): UpdateStatus | null {
+  if (!error || typeof error !== "object" || !("status" in error)) return null;
+  const candidate = (error as { status?: unknown }).status;
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return null;
+  const state = (candidate as { state?: unknown }).state;
+  return typeof state === "string" ? (candidate as UpdateStatus) : null;
+}
+
 function fmtDateTime(iso: string | null | undefined): string {
   if (!iso) return "—";
   const date = new Date(iso);
@@ -89,38 +98,58 @@ export function UpdateCheckCard({ showAutoCheckSwitch = false }: { showAutoCheck
     void load();
   }, [load]);
 
+  // 页面恢复可见时刷新本机状态：后台定时检查可能刚更新了结论，
+  // 这里只读本机 status，不会再次访问发布源。
+  useEffect(() => {
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === "visible") void load();
+    };
+    document.addEventListener("visibilitychange", refreshWhenVisible);
+    return () => document.removeEventListener("visibilitychange", refreshWhenVisible);
+  }, [load]);
+
   const handleCheck = useCallback(async () => {
     setChecking(true);
     setActionMessage(null);
+    setLoadError(null);
     try {
       const data = await fetchJson<UpdateCheckView>("/api/app/update/check", { method: "POST" });
       setView(data);
       setLoadError(null);
     } catch (error) {
-      // 429 只说明「刚查过」，上一次结论本来就在界面上，不需要拿失败响应去改写它。
-      setActionMessage(error instanceof Error ? error.message : "检查新版本失败");
+      const message = error instanceof Error ? error.message : "检查新版本失败";
+      // 429 带着后台刚写入的最新结论：有视图就合并进界面；初次读取失败没有视图时重新读本机状态。
+      const latestStatus = statusFromError(error);
+      if (latestStatus) {
+        setView((previous) => previous ? { ...previous, status: latestStatus } : previous);
+        if (!view) await load();
+      }
+      setActionMessage(message);
     } finally {
       setChecking(false);
     }
-  }, []);
+  }, [load, view]);
 
   const handleToggle = useCallback(async (next: boolean) => {
     setSavingSwitch(true);
     setActionMessage(null);
+    setLoadError(null);
     try {
       // 更新检查自有的开关走专用接口：全局设置页保存时会整份回写草稿，
       // 页面上不渲染的键若留在草稿里，会把别处刚改的值按旧快照盖回去。
-      await fetchJson("/api/app/update/enabled", {
+      // PUT 直接返回最新的完整视图，不需要再补一次 GET。
+      const data = await fetchJson<UpdateCheckView>("/api/app/update/enabled", {
         method: "PUT",
         body: JSON.stringify({ enabled: next }),
       });
-      await load();
+      setView(data);
+      setLoadError(null);
     } catch (error) {
       setActionMessage(error instanceof Error ? error.message : "保存设置失败");
     } finally {
       setSavingSwitch(false);
     }
-  }, [load]);
+  }, []);
 
   const status = view?.status ?? null;
   const state: UpdateState = status?.state ?? "unchecked";
@@ -185,7 +214,7 @@ export function UpdateCheckCard({ showAutoCheckSwitch = false }: { showAutoCheck
         )}
         {(loadError || actionMessage) && (
           <p className="text-sm text-destructive-fg" role="alert">
-            {loadError ?? actionMessage}
+            {actionMessage ?? loadError}
           </p>
         )}
 

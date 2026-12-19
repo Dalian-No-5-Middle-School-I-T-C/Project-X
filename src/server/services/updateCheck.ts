@@ -84,40 +84,75 @@ function isTimeoutError(error: unknown): boolean {
   return error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
 }
 
+/** 跳转上限：正常只有 GitHub 补斜杠之类的同源规范化，超过即视为异常来源。 */
+const MAX_REDIRECT_HOPS = 5;
+
+function discardResponseBody(response: Response): void {
+  // 提前返回时把未读的响应体取消掉，避免占着连接直到垃圾回收。
+  void response.body?.cancel().catch(() => {});
+}
+
 /**
  * 真发一次请求。返回 null 表示「没有可用的最新发布」，并给出原因；
  * 网络失败与返回内容不认识都归到这里，界面据此显示「—」而不是猜。
+ *
+ * 跳转手动逐跳处理：每一跳发出前都解析地址并校验协议、凭据与 origin，
+ * 跨域目标在收到请求之前就被拒绝，不会先替它发出一次 GET；
+ * 所有跳共用同一个超时预算，不能靠多跳把等待时间拉长。
  */
 async function fetchLatestReleaseOnce(url: string): Promise<{ release: ReturnType<typeof normalizeLatestRelease>; reason: string | null }> {
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      headers: {
-        Accept: "application/vnd.github+json",
-        // GitHub REST 要求带 User-Agent，缺它直接被拒。
-        "User-Agent": "Project-X-update-check",
-      },
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      // 跟随跳转，但只认与配置来源同一个 origin 的回答（见下面的 finalOrigin 核对）：
-      // GitHub 自身的规范化跳转（如补斜杠）要能用，而把请求转到内网另一台机器、
-      // 再把那台的 JSON 当成「本仓库的最新版本」显示到管理界面，是不能接受的结果。
-      redirect: "follow",
-    });
-  } catch (error) {
-    return { release: null, reason: isTimeoutError(error) ? UPDATE_REASON_TIMEOUT : UPDATE_REASON_NETWORK };
-  }
-  // 跳转后落在别的 origin 上：那份回答不作数。配置来源由管理员用环境变量指定，
-  // 它把自己重定向到内网另一台服务时，我们不能把对方的 JSON 当成本仓库的发布。
   const askedOrigin = new URL(url).origin;
-  const landedOrigin = typeof response.url === "string" ? safeOrigin(response.url) : null;
-  if (landedOrigin && landedOrigin !== askedOrigin) {
-    return { release: null, reason: UPDATE_REASON_REJECTED };
+  const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+  let current = url;
+  let response: Response | null = null;
+  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
+    let target: URL;
+    try {
+      target = new URL(current);
+    } catch {
+      return { release: null, reason: UPDATE_REASON_REJECTED };
+    }
+    if ((target.protocol !== "http:" && target.protocol !== "https:")
+      || target.username || target.password
+      || target.origin !== askedOrigin) {
+      return { release: null, reason: UPDATE_REASON_REJECTED };
+    }
+    let hopResponse: Response;
+    try {
+      hopResponse = await fetch(target.toString(), {
+        headers: {
+          Accept: "application/vnd.github+json",
+          // GitHub REST 要求带 User-Agent，缺它直接被拒。
+          "User-Agent": "Project-X-update-check",
+        },
+        signal,
+        redirect: "manual",
+      });
+    } catch (error) {
+      return { release: null, reason: isTimeoutError(error) ? UPDATE_REASON_TIMEOUT : UPDATE_REASON_NETWORK };
+    }
+    if (hopResponse.status >= 300 && hopResponse.status < 400) {
+      const location = hopResponse.headers.get("location");
+      discardResponseBody(hopResponse);
+      if (!location) return { release: null, reason: UPDATE_REASON_REJECTED };
+      try {
+        current = new URL(location, target).toString();
+      } catch {
+        return { release: null, reason: UPDATE_REASON_REJECTED };
+      }
+      continue;
+    }
+    response = hopResponse;
+    break;
   }
+  if (!response) return { release: null, reason: UPDATE_REASON_REJECTED };
   if (!response.ok) {
+    discardResponseBody(response);
     return { release: null, reason: UPDATE_REASON_REJECTED };
   }
   const declared = Number(response.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > MAX_RESPONSE_BYTES) {
+    discardResponseBody(response);
     return { release: null, reason: UPDATE_REASON_TOO_LARGE };
   }
   // 按解码后的实际字节判上限，而且边读边判：content-length 在压缩或分块传输下要么是被压缩的
@@ -127,7 +162,7 @@ async function fetchLatestReleaseOnce(url: string): Promise<{ release: ReturnTyp
     body = await readCappedBody(response, MAX_RESPONSE_BYTES);
   } catch (error) {
     if (error instanceof BodyTooLargeError) return { release: null, reason: UPDATE_REASON_TOO_LARGE };
-    return { release: null, reason: UPDATE_REASON_NETWORK };
+    return { release: null, reason: isTimeoutError(error) ? UPDATE_REASON_TIMEOUT : UPDATE_REASON_NETWORK };
   }
   let parsed: unknown;
   try {
@@ -165,15 +200,6 @@ async function readCappedBody(response: Response, cap: number): Promise<string> 
     offset += chunk.byteLength;
   }
   return new TextDecoder("utf-8").decode(merged);
-}
-
-/** 解析不出 origin 时返回 null（此时不做同源核对，交给后续 ok/体积判据兜住）。 */
-function safeOrigin(value: string): string | null {
-  try {
-    return new URL(value).origin;
-  } catch {
-    return null;
-  }
 }
 
 async function readSetting(key: string): Promise<string | null> {

@@ -15,6 +15,7 @@ import { JSDOM } from "jsdom";
 import { act, createElement } from "react";
 
 const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: "https://update.test" });
+Object.defineProperty(dom.window.document, "visibilityState", { configurable: true, get: () => "visible" });
 const globals = new Map<string, PropertyDescriptor | undefined>();
 function install(name: string, value: unknown) {
   globals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
@@ -34,6 +35,8 @@ type Recorded = { url: string; method: string; body: string };
 const calls: Recorded[] = [];
 /** 状态响应、检查响应、保存响应各自单独设，缺省时按失败返回，逼每个用例显式给出自己要演的那份数据。 */
 let statusPayload: Record<string, unknown> = {};
+let statusFailure: { status: number; body: Record<string, unknown> } | null = null;
+let enabledResponse: Record<string, unknown> = { ok: true, enabled: false };
 let checkResponse: { ok: boolean; status: number; body: Record<string, unknown> } = { ok: true, status: 200, body: {} };
 
 install("fetch", async (url: string, options?: { method?: string; body?: BodyInit | null }) => {
@@ -41,16 +44,21 @@ install("fetch", async (url: string, options?: { method?: string; body?: BodyIni
   const method = options?.method ?? "GET";
   calls.push({ url: path, method, body: typeof options?.body === "string" ? options.body : "" });
   const json = path === "/api/app/update/status"
-    ? statusPayload
+    ? (statusFailure ? statusFailure.body : statusPayload)
     : path === "/api/app/update/check"
       ? checkResponse.body
-      : { ok: true, message: "已更新" };
-  const okFlag = path === "/api/app/update/check" ? checkResponse.ok : true;
-  const status = path === "/api/app/update/check" ? checkResponse.status : 200;
+      : enabledResponse;
+  const statusFailureForPath = path === "/api/app/update/status" && statusFailure ? statusFailure : null;
+  const okFlag = statusFailureForPath
+    ? false
+    : path === "/api/app/update/check" ? checkResponse.ok : true;
+  const status = statusFailureForPath
+    ? statusFailureForPath.status
+    : path === "/api/app/update/check" ? checkResponse.status : 200;
   return {
     ok: okFlag,
     status,
-    statusText: okFlag ? "OK" : "Too Many Requests",
+    statusText: okFlag ? "OK" : "Error",
     headers: { get: () => null },
     json: async () => json,
     text: async () => JSON.stringify(json),
@@ -271,6 +279,64 @@ console.log("\n── 立即检查的交互");
   ok(calls.length === hitsBefore + 1, "本次点击只发了一次请求");
   act(() => root.unmount());
   hostEl.remove();
+
+  // 后台刚查到新版、界面还停在「尚未检查」时点立即检查：429 带回的最新结论要刷新到卡片上。
+  const staleHost = dom.window.document.createElement("div");
+  dom.window.document.body.appendChild(staleHost);
+  const staleRoot = createRoot(staleHost);
+  statusPayload = before;
+  await act(async () => { staleRoot.render(createElement(UpdateCheckCard, {})); });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+  ok((staleHost.textContent ?? "").includes("尚未检查"), "后台已有结论但卡片初读时仍未检查");
+  calls.length = 0;
+  checkResponse = { ok: false, status: 429, body: {
+    ok: false, throttled: true, retryAfterSeconds: 42, message: "刚刚已经检查过，请稍后再试",
+    status: statusOf({
+      state: "available", checkedAt: CHECKED_AT, latestVersion: "2.8.0", latestTag: "v2.8.0",
+      latestUrl: "https://github.com/Dalian-No-5-Middle-School-I-T-C/Project-X/releases/tag/v2.8.0",
+      publishedAt: "2026-11-20T08:00:00.000Z", reason: null,
+    }),
+  } };
+  click(findButton(staleHost, "立即检查"));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+  ok((staleHost.textContent ?? "").includes("发现新版本") && (staleHost.textContent ?? "").includes("2.8.0"),
+    "429 响应带着的最新结论刷新到卡片，不再停留在「尚未检查」");
+  ok((staleHost.textContent ?? "").includes("刚刚已经检查过"), "同时显示限流提示");
+  ok(calls.length === 1 && calls[0].method === "POST", "利用 429 返回体刷新，不再额外发 GET");
+  // 页面恢复可见时只读本机状态：后台刚写入新结论后切回页面即可看到。
+  statusPayload = after;
+  calls.length = 0;
+  await act(async () => {
+    dom.window.document.dispatchEvent(new dom.window.Event("visibilitychange"));
+  });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+  ok(calls.some((c) => c.method === "GET" && c.url === "/api/app/update/status"), "页面恢复可见时重新读取本机状态");
+  ok(!calls.some((c) => c.url === "/api/app/update/check"), "恢复可见的刷新不会再次访问发布源");
+  act(() => staleRoot.unmount());
+  staleHost.remove();
+}
+
+// ── 6b. 初次读取失败后的后续报错不被旧提示挡住 ──────────
+console.log("\n── 报错提示优先级");
+{
+  for (const m of mounted) m.unmount();
+  mounted.length = 0;
+  calls.length = 0;
+  statusFailure = { status: 503, body: { ok: false, error: "状态读取失败" } };
+  const hostEl = dom.window.document.createElement("div");
+  dom.window.document.body.appendChild(hostEl);
+  const root = createRoot(hostEl);
+  await act(async () => { root.render(createElement(UpdateCheckCard, {})); });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+  ok((hostEl.textContent ?? "").includes("状态读取失败"), "初次读取失败显示加载错误");
+  statusFailure = null;
+  statusPayload = view();
+  checkResponse = { ok: false, status: 502, body: { message: "检查失败的新原因" } };
+  click(findButton(hostEl, "立即检查"));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+  ok((hostEl.textContent ?? "").includes("检查失败的新原因"), "后续操作的新报错优先展示，不被旧 loadError 挡住");
+  act(() => root.unmount());
+  hostEl.remove();
 }
 
 // ── 7. 开关 ──────────────────────────────────────────────
@@ -281,6 +347,7 @@ console.log("\n── 自动检查开关");
   calls.length = 0;
   const payload = view({ enabled: true });
   statusPayload = payload;
+  enabledResponse = view({ enabled: false });
   const hostEl = dom.window.document.createElement("div");
   dom.window.document.body.appendChild(hostEl);
   const root = createRoot(hostEl);
@@ -289,16 +356,21 @@ console.log("\n── 自动检查开关");
   const switchEl = hostEl.querySelector('[role="switch"]');
   ok(switchEl !== null, "开关渲染出来");
   ok(switchEl?.getAttribute("aria-checked") === "true", "库里的开关状态反映到界面");
+  calls.length = 0;
   click(switchEl);
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
   const save = calls.find((c) => c.method === "PUT" && c.url === "/api/app/update/enabled");
   ok(Boolean(save), "拨动开关走更新检查专用接口，不再借全局设置整份回写");
   ok(save?.body.includes('"enabled":false') === true, `写入的是关闭态：${save?.body}`);
+  ok(!calls.some((c) => c.method === "GET" && c.url === "/api/app/update/status"),
+    "开关保存后直接使用 PUT 返回体，不额外补一次 GET");
+  ok(hostEl.querySelector('[role="switch"]')?.getAttribute("aria-checked") === "false",
+    "开关界面立即反映 PUT 返回的最新状态");
 
   // 不传 showAutoCheckSwitch 时不该出现开关：控制台以外没有配置入口的地方才这么用
   for (const m of mounted) m.unmount();
   mounted.length = 0;
-  const plain = await render(view({ enabled: true }));
+  const plain = await render({}, view({ enabled: true }));
   ok(!plain.includes("自动检查新版本"), "默认不显示开关，由调用方显式开启");
 }
 

@@ -105,6 +105,9 @@ section("发布响应归一化与链接收敛");
   ok(full?.assetNames.length === 2, "随包文件只收非空名字");
   ok(full?.publishedAt === "2026-11-20T08:00:00.000Z", "发布时间归一到 ISO");
   ok(normalizeLatestRelease({ tag_name: "v2.8.0", published_at: "不是时间" })?.publishedAt === null, "发布时间读不出来时留 null，界面显示「—」");
+  ok(normalizeLatestRelease({ tag_name: "v2.8.0-rc.1", prerelease: true }) === null, "明确标记为预发布的记录不当作正式版升级");
+  ok(normalizeLatestRelease({ tag_name: "v2.8.0", draft: true }) === null, "明确标记为草稿的记录不当作正式版升级");
+  ok(normalizeLatestRelease({ tag_name: "v2.8.0-rc.1" }) === null, "带预发布后缀的 tag 同样不作为正式版");
   ok(normalizeLatestRelease(null) === null, "空响应判为没有可用发布");
   ok(normalizeLatestRelease({ name: "无标签" }) === null, "没有 tag_name 的响应不可用");
   ok(normalizeLatestRelease({ tag_name: "nightly-20261120" }) === null, "tag 里读不出可比对版本时整条判为不可用");
@@ -129,6 +132,13 @@ section("结论判定与落库往返");
   ok(available.reason === null, "有结论时不带原因文案");
   ok(resolvedUpdateStatus({ checkedAt, currentVersion: "2.8.0", release }).state === "current", "本机等于最新发布判为已是最新，不催升级");
   ok(resolvedUpdateStatus({ checkedAt, currentVersion: "2.9.0", release }).state === "current", "本机更新（主干超前）时也判为已是最新");
+  const localPreRelease = resolvedUpdateStatus({ checkedAt, currentVersion: "2.8.0-rc.1", release });
+  ok(localPreRelease.state === "available" && localPreRelease.latestVersion === "2.8.0",
+    "本机预发布版本仍能与正式版比较，判为发现新版本");
+  const releasePreRelease = resolvedUpdateStatus({ checkedAt, currentVersion: "2.7.1",
+    release: { ...release, tag: "v2.8.0-rc.1", version: "2.8.0-rc.1" } });
+  ok(releasePreRelease.state === "unavailable" && releasePreRelease.latestVersion === null,
+    "绕过归一化的预发布发布记录不会算出「发现新版本」");
   const unknown = resolvedUpdateStatus({ checkedAt, currentVersion: null, release });
   ok(unknown.state === "unavailable" && unknown.latestVersion === null, "本机版本判不出来时不给「有新版本」，也不留下半截最新版本");
   const sentinel = resolvedUpdateStatus({ checkedAt, currentVersion: "0.0.0", release });
@@ -623,6 +633,23 @@ try {
     ok(timedBody.status.state === "unavailable" && String(timedBody.status.reason).includes("超时"), `挂起超时后落到「检查发布页超时」（用时 ${elapsed}ms）`);
     ok(elapsed < 30_000, "超时在有限时间内收口，不无限等待");
     await closeServer(slow.server);
+
+    // 响应头先到、响应体卡住：流式读体阶段命中超时同样归为「检查发布页超时」，不是「网络不通」。
+    const stalled = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.write('{"tag_name":');
+    });
+    await new Promise<void>((resolve) => stalled.listen(0, "127.0.0.1", resolve));
+    const stalledPort = (stalled.address() as { port: number }).port;
+    process.env.PROJECTX_LATEST_RELEASE_URL = `http://127.0.0.1:${stalledPort}/releases/latest`;
+    service.resetUpdateCheckRuntime();
+    const stalledStarted = Date.now();
+    const stalledCheck = await fetch(`${base}/api/app/update/check`, { method: "POST", headers: adminHeaders });
+    const stalledBody = await stalledCheck.json() as { status: { state: string; reason: string | null } };
+    ok(stalledBody.status.state === "unavailable" && String(stalledBody.status.reason).includes("超时"),
+      `响应体读到一半超时也归类为「检查发布页超时」（用时 ${Date.now() - stalledStarted}ms）`);
+    stalled.closeAllConnections?.();
+    await closeServer(stalled);
     process.env.PROJECTX_LATEST_RELEASE_URL = releaseUrl;
   }
 
@@ -684,8 +711,27 @@ try {
     const viaSameBody = await viaSame.json() as { status: { state: string; latestVersion: string | null } };
     ok(viaSameBody.status.state === "available" && viaSameBody.status.latestVersion === nextVersion, "同一个来源内部的跳转仍然采信");
     await closeServer(sameOrigin);
+    ok(decoyHits === 0, "跨域目标在请求发出前就被拒绝，收到 0 次请求");
+
+    // 跨域后再跳回原站：第一跳跨域即拒绝，同样不能先请求中转目标。
+    process.env.PROJECTX_LATEST_RELEASE_URL = releaseUrl;
+    let roundTripHits = 0;
+    const roundTripDecoy = createServer((_req, res) => {
+      roundTripHits += 1;
+      res.writeHead(302, { location: releaseUrl });
+      res.end();
+    });
+    await new Promise<void>((resolve) => roundTripDecoy.listen(0, "127.0.0.1", resolve));
+    const roundTripPort = (roundTripDecoy.address() as { port: number }).port;
+    releaseMode = { status: 302, body: "", delayMs: 0, location: `http://127.0.0.1:${roundTripPort}/bounce` };
+    service.resetUpdateCheckRuntime();
+    const bounced = await fetch(`${base}/api/app/update/check`, { method: "POST", headers: adminHeaders });
+    const bouncedBody = await bounced.json() as { status: { state: string; reason: string | null } };
+    ok(bouncedBody.status.state === "unavailable" && String(bouncedBody.status.reason).includes("未被接受"),
+      "跨域后再跳回原站同样按未被接受处理");
+    ok(roundTripHits === 0, "跨域中转目标收到 0 次请求");
+    await closeServer(roundTripDecoy);
     await closeServer(decoy);
-    ok(decoyHits === 1, "被转到的那台机器只收到一次请求，且它的答案没有被采用");
     process.env.PROJECTX_LATEST_RELEASE_URL = releaseUrl;
     releaseMode = { status: 200, body: "{}", delayMs: 0 };
 

@@ -160,10 +160,13 @@ function releaseLink(value: unknown): string {
 export function normalizeLatestRelease(raw: unknown): LatestRelease | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const data = raw as Record<string, unknown>;
+  // 只接受正式发布：GitHub 的 latest 接口会过滤草稿与预发布，自定义镜像未必，
+  // 明确标记为草稿/预发布或 tag 自带预发布后缀的记录一律忽略。
+  if (data.draft === true || data.prerelease === true) return null;
   const tag = text(data.tag_name);
   if (!tag) return null;
   const parts = parseVersion(tag);
-  if (!parts) return null;
+  if (!parts || parts.prerelease !== null) return null;
   const assets = Array.isArray(data.assets) ? data.assets : [];
   // 随包文件名要落库，所以这里就限死数量与长度：不封顶的话一份异常长的资产清单会让落库结论
   // 超过读取上限，整条记录被判为「没有结论」，新鲜度闸门随之失效，定时器就会反复联网。
@@ -260,6 +263,16 @@ export function resolvedUpdateStatus(input: {
 }): UpdateStatus {
   const { checkedAt, release } = input;
   const current = input.currentVersion;
+  // 本机可以是预发布版本（如 2.8.0-rc.1）与正式版比较；发布侧必须是正式版，
+  // 避免绕过归一化拿草稿/预发布记录直接算出「发现新版本」。
+  const releaseParts = parseVersion(release.version);
+  if (!releaseParts || releaseParts.prerelease !== null) {
+    return unavailableUpdateStatus({
+      checkedAt,
+      currentVersion: current,
+      reason: "最新发布记录不是正式版本，无法作为升级依据",
+    });
+  }
   const order = compareVersions(current, release.version);
   if (order === null) {
     return unavailableUpdateStatus({
