@@ -77,6 +77,7 @@ function decodeMultipartFilename(name: string): string {
 }
 import { ensureDefaultAdmin, getDatabase, getMysqlDb, buildUpsertSQL, initializeDatabase, initMariadbSchema, healthCheck, resolveProjectDbPath, detectDialect, encryptLegacyInitialPasswords, migrateLegacyPlaintextApiKeys, type DbAdapter } from "../../../server/db";
 import { scheduleCleanup } from "../../../server/db/cleanup";
+import { scheduleUpdateCheck } from "../../../server/services/updateCheck";
 import { CardRepository } from "../../../server/repositories/CardRepository";
 import { ExamRepository } from "../../../server/repositories/ExamRepository";
 import { AnalysisRepository } from "../../../server/repositories/AnalysisRepository";
@@ -111,6 +112,7 @@ import reviewAnnotationsRoutes from "../../../server/routes/review-annotations";
 import blockGradingConfigRoutes from "../../../server/routes/block-grading-config";
 import reviewPoolRoutes from "../../../server/routes/review-pool";
 import systemSettingsRoutes from "../../../server/routes/system-settings";
+import updateCheckRoutes from "../../../server/routes/update-check";
 import feedbackRoutes from "../../../server/routes/feedback";
 import { startLlmClientSidecar, shutdownLlmClient } from "./llm-launcher";
 import dashboardRoutes from "../../../server/routes/dashboard";
@@ -788,6 +790,8 @@ export async function createApp(): Promise<express.Express> {
   })();
   const cleanupTimer = scheduleCleanup(24, cleanupRetainDays);
   cleanupTimer.unref();
+  // 新版本检查：开关默认关闭，关掉时定时器每次只读一行库；打开后由 12 小时的新鲜度闸门控制联网节奏。
+  scheduleUpdateCheck().unref();
   // 每周考试审计：每日刷新当前周与上周的晨测组（懒加载 ensure 为主，定时兜底成员漂移）
   scheduleWeeklyAuditRefresh();
   // 仅启动时清理一次上次进程残留的 AI 任务（不可放在每次创建任务的路径里，否则会把正在执行的任务误标为失败）
@@ -1367,6 +1371,8 @@ export async function createApp(): Promise<express.Express> {
   app.use("/api/block-grading-config", analysisGate, blockGradingConfigRoutes);
   app.use("/api/review-pool", analysisGate, reviewPoolRoutes);
   app.use("/api/system-settings", systemSettingsRoutes);
+  // 新版本检查：扫描端免登录也要读得到自己的结论，所以不放 /api/admin/console（见路由文件说明）。
+  app.use("/api/app/update", updateCheckRoutes);
   app.use("/api/feedback", feedbackRoutes);
   app.use("/api/dashboard", dashboardRoutes);
   app.use("/api/weekly-audit", weeklyAuditRoutes);

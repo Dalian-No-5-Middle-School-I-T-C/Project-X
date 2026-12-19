@@ -24,6 +24,7 @@ import { ScanPreviewModal } from "./ScanPreviewModal";
 import type { AnswerCard } from "../../../../shared/types";
 import { cardFingerprint } from "../../../../shared/cardVersion";
 import { isStandbyIdleMiss, STANDBY_REARM_MIN_MS } from "../../../../shared/scannerStandby";
+import { UpdateCheckCard } from "./UpdateCheckCard";
 import {
   Badge,
   Button,
@@ -1336,6 +1337,13 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
             </p>
           </CardContent>
         </Card>
+      )}
+
+      {/* Issue #321：扫描端跑的是本机内嵌服务端，这里读到的是这台机器自己的版本结论。
+          扫描端没有全局设置页，开关随这张卡放在一起；与「扫描设置」同一个显示条件，
+          扫描进行中不额外占一列。 */}
+      {(state === "ready" || state === "idle" || state === "error") && (
+        <UpdateCheckCard showAutoCheckSwitch />
       )}
 
       {/* State: scanning / recognizing */}
