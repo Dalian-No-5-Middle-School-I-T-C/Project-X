@@ -18,7 +18,7 @@ import { skinPatchDecision } from "./lib/skinPatchGuard";
 import { useSkinPreferenceWriter } from "./lib/skinSync";
 import {
   clearActivePostprocess, clearPostprocessView, readActivePostprocess, readPostprocessSessions,
-  resolvePersistCardId, writeActivePostprocess, writePostprocessSessions,
+  resolvePersistCardId, writeActivePostprocess, writePostprocessSessions, type PostprocessSessionRef,
 } from "./lib/postprocessResume";
 
 // ── ScannerApp：三屏容器 ──
@@ -45,7 +45,7 @@ function ScannerAppInner({ onUploadRegion }: { onUploadRegion: (node: HTMLDivEle
   /** 每个扫描会话的发起账号：晚到交接即使当前已换人，也只能写回原账号的槽位。 */
   const scanSessionOwnersRef = useRef(new Map<string, number>());
   // v2.7.2：本卡已扫完的批次会话；返回工作台续扫后新批次累加进来，异常队列共用同一份
-  const [postSessions, setPostSessions] = useState<Array<{ sessionId: string; pageCount: number }>>([]);
+  const [postSessions, setPostSessions] = useState<PostprocessSessionRef[]>([]);
   /** 离开工作台时 selectedCardId 会先被清空，而扫描面板的卸载清理要等到提交阶段才归档；
    *  落盘得认「刚才那张卡」。账号一起记：换账号后不能把上一个账号的卡写进新账号的槽位。 */
   const lastSelectionRef = useRef<{ userId: number; cardId: string } | null>(null);
@@ -150,14 +150,6 @@ function ScannerAppInner({ onUploadRegion }: { onUploadRegion: (node: HTMLDivEle
     else clearActivePostprocess(user.id);
   }, [selectedCardId, selectedCardTitle, postSessions, page, user?.id, liveScanSessionId]);
 
-  // 后处理批次被全部清空后回工作台：page 停在 postprocess 会落到选卡页，且保留已选卡。
-  useEffect(() => {
-    if (page !== "postprocess" || !selectedCardId || postSessions.length > 0) return;
-    clearActivePostprocess(user?.id);
-    clearPostprocessView(selectedCardId, user?.id);
-    setPage("workspace");
-  }, [page, selectedCardId, postSessions.length, user?.id]);
-
   // 登出/会话过期时清掉工作台选择，避免下一个登录账号继承上一人的扫描会话。
   // 同账号重登也要忘掉上次选卡：否则空的内存列表会按「刚才那张卡」写回去，把已保存批次盖掉。
   useEffect(() => {
@@ -196,7 +188,8 @@ function ScannerAppInner({ onUploadRegion }: { onUploadRegion: (node: HTMLDivEle
     return <LoginPageScanner skin={skin} onSkinChange={setSkin} />;
   }
 
-  if (page === "postprocess" && selectedCardId && postSessions.length) {
+  if (page === "postprocess" && selectedCardId) {
+
     return (
       <ScannerPostprocessPage
         onUploadRegion={onUploadRegion}
@@ -205,6 +198,11 @@ function ScannerAppInner({ onUploadRegion }: { onUploadRegion: (node: HTMLDivEle
         sessions={postSessions}
         userId={user?.id ?? null}
         onSessionRemoved={(sessionId) => setPostSessions(prev => prev.filter(item => item.sessionId !== sessionId))}
+        onSessionsEmptied={sessionIds => {
+          if (currentUserIdRef.current !== user.id || currentCardIdRef.current !== selectedCardId) return;
+          setPostSessions(current => current.filter(item => !sessionIds.has(item.sessionId)));
+          setLiveScanSessionId(current => current && sessionIds.has(current) ? null : current);
+        }}
         onBack={() => { clearActivePostprocess(user?.id); clearPostprocessView(selectedCardId, user?.id); setPage("workspace"); }}
         onContinueScan={() => {
           clearPostprocessView(selectedCardId, user?.id);
@@ -313,7 +311,7 @@ function ScannerAppInner({ onUploadRegion }: { onUploadRegion: (node: HTMLDivEle
               const restored = readPostprocessSessions(cardId, user?.id);
               const active = readActivePostprocess(user?.id);
               setPostSessions(restored);
-              setPage(active?.cardId === cardId && active.userId === user?.id ? "postprocess" : "workspace");
+              setPage(restored.length && active?.cardId === cardId && active.userId === user?.id ? "postprocess" : "workspace");
               return;
             }
             // 远端新建的卡不在本机库：直扫/阅卷只读本机服务，先进本机库（幂等 upsert）
@@ -326,7 +324,7 @@ function ScannerAppInner({ onUploadRegion }: { onUploadRegion: (node: HTMLDivEle
             const restored = readPostprocessSessions(cardId, user?.id);
             const active = readActivePostprocess(user?.id);
             setPostSessions(restored);
-            setPage(active?.cardId === cardId && active.userId === user?.id ? "postprocess" : "workspace");
+            setPage(restored.length && active?.cardId === cardId && active.userId === user?.id ? "postprocess" : "workspace");
           } catch (e: unknown) {
             const err = e as { status?: number; message?: string };
             if (err?.status === 404) {
@@ -352,7 +350,7 @@ function ScannerAppInner({ onUploadRegion }: { onUploadRegion: (node: HTMLDivEle
   );
 }
 
-/** v2.5.1: 对外入口 = 原双屏容器 + 全局上传进度卡（右上角下弹） */
+/** 扫描端页面共用全局上传进度卡。 */
 export function ScannerApp() {
   const [uploadRegion, setUploadRegion] = useState<HTMLDivElement | null>(null);
   return (

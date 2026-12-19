@@ -9,6 +9,7 @@ import type { PostprocessChannel } from "./postprocessChannel";
 
 type Filter = "all" | "normal" | "issue";
 type Layout = "grid" | "list";
+type DeleteBlock = { blocked?: string[]; uploadBlocked?: number };
 
 export interface DeleteTarget { sessionId: string; groupIds: string[] }
 
@@ -55,6 +56,8 @@ function statusOf(group: PostprocessGroup, remote: boolean): { tone: "success" |
   }
 }
 
+const groupKey = (group: PostprocessGroup) => `${group.sessionId}/${group.groupId}`;
+
 export function PostprocessResultsView({
   groups, channel, sessions, remote = false, onDelete, onDeleteSession, onRetryGroups, onOpen,
   onSaveAll, saveAllBusy = false, saveAllLabel = "保存成绩入库", saveAllTip, saveAllCount,
@@ -66,7 +69,7 @@ export function PostprocessResultsView({
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [pendingTargets, setPendingTargets] = useState<DeleteTarget[] | null>(null);
-  const [blockedNotice, setBlockedNotice] = useState<string[] | null>(null);
+  const [blockedNotice, setBlockedNotice] = useState<DeleteBlock | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [clearingEmpty, setClearingEmpty] = useState(false);
@@ -74,6 +77,14 @@ export function PostprocessResultsView({
   const [retryNotice, setRetryNotice] = useState<string | null>(null);
   /** Shift 连选的起点：只在当前可见列表里找区间。 */
   const anchorRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setSelected(prev => {
+      if (prev.size === 0) return prev;
+      const remaining = new Set(groups.filter(group => prev.has(groupKey(group))).map(groupKey));
+      return remaining.size === prev.size ? prev : remaining;
+    });
+  }, [groups]);
 
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -110,7 +121,9 @@ export function PostprocessResultsView({
   const selectedGroups = groups.filter(group => selected.has(groupKey(group)));
   const selectedIssueGroups = selectedGroups.filter(group => group.issues.length > 0);
   const stopSelecting = () => { setSelecting(false); setSelected(new Set()); anchorRef.current = null; };
-  const allVisibleSelected = visible.length > 0 && visible.every(group => selected.has(groupKey(group)));
+  const visibleSelectedCount = visible.filter(group => selected.has(groupKey(group))).length;
+  const allVisibleSelected = visible.length > 0 && visibleSelectedCount === visible.length;
+  const filtered = filter !== "all" || query.trim() !== "";
 
   function toggle(group: PostprocessGroup) {
     const key = groupKey(group);
@@ -150,6 +163,17 @@ export function PostprocessResultsView({
     });
   }
 
+  function toggleVisible() {
+    setSelected(prev => {
+      const next = new Set(prev);
+      for (const group of visible) {
+        if (allVisibleSelected) next.delete(groupKey(group));
+        else next.add(groupKey(group));
+      }
+      return next;
+    });
+  }
+
   function invertVisible() {
     setSelected(prev => {
       const next = new Set(prev);
@@ -165,7 +189,9 @@ export function PostprocessResultsView({
     const bySession = new Map<string, string[]>();
     for (const group of groups) {
       if (!selected.has(groupKey(group))) continue;
-      bySession.set(group.sessionId, [...(bySession.get(group.sessionId) ?? []), group.groupId]);
+      const ids = bySession.get(group.sessionId);
+      if (ids) ids.push(group.groupId);
+      else bySession.set(group.sessionId, [group.groupId]);
     }
     return [...bySession].map(([sessionId, groupIds]) => ({ sessionId, groupIds }));
   }
@@ -189,6 +215,7 @@ export function PostprocessResultsView({
   }
 
   async function runDelete(force: boolean) {
+    if (deleting) return;
     const targets = pendingTargets ?? [];
     setDeleting(true);
     setDeleteError(null);
@@ -199,20 +226,18 @@ export function PostprocessResultsView({
       setBlockedNotice(null);
       setPendingTargets(null);
     } catch (error) {
-      const err = error as { blocked?: string[]; blockedByUpload?: string[] };
-      if (err?.blockedByUpload?.length) {
-        // 正在上传的卷不是服务端能 force 放行的对象：失败当场说明，勾选原样保留。
-        setConfirmOpen(false);
-        setBlockedNotice(null);
-        setDeleteError(`以下卷正在上传或还有失败页待传，已停止删除并保留勾选：${err.blockedByUpload.join("、")}`);
+      const block = error as DeleteBlock | null;
+      if (!force && (block?.blocked?.length || block?.uploadBlocked)) {
+        // 删除被拦截：保留确认框，展示代价说明后允许老师再次确认强制删除。
+        setBlockedNotice(block);
         return;
       }
-      if (err?.blocked?.length) { setBlockedNotice(err.blocked); return; }
       // 删除失败必须留在当前视图显示；直接抛给 void onConfirm 会触发扫描端全局
       // unhandledrejection 遮罩，整页不可用。确认框的开关是 confirmOpen || blockedNotice，
       // 不清掉上一次的 blockedNotice 就会让框继续挡在错误前面。
       setConfirmOpen(false);
       setBlockedNotice(null);
+      setPendingTargets(null);
       setDeleteError(error instanceof Error ? error.message : "删除失败");
     } finally {
       setDeleting(false);
@@ -305,7 +330,7 @@ export function PostprocessResultsView({
     </div>
   );
 
-  const renderList = (sectionGroups: PostprocessGroup[], sectionIndex: number) => (
+  const renderList = (sectionGroups: PostprocessGroup[]) => (
     <TableWrap>
       <Table>
         <TableHeader>
@@ -313,18 +338,9 @@ export function PostprocessResultsView({
             {selecting && (
               <TableHead className="w-10">
                 <Checkbox
-                  checked={sectionGroups.every(group => selected.has(groupKey(group)))}
-                  aria-label={`选择第 ${sectionIndex + 1} 批全部卷`}
-                  onCheckedChange={() => {
-                    setSelected(prev => {
-                      const next = new Set(prev);
-                      const all = sectionGroups.every(group => next.has(groupKey(group)));
-                      for (const group of sectionGroups) {
-                        if (all) next.delete(groupKey(group)); else next.add(groupKey(group));
-                      }
-                      return next;
-                    });
-                  }}
+                  checked={allVisibleSelected || (visibleSelectedCount > 0 ? "indeterminate" : false)}
+                  aria-label="全选当前结果"
+                  onCheckedChange={toggleVisible}
                 />
               </TableHead>
             )}
@@ -397,6 +413,11 @@ export function PostprocessResultsView({
           >
             选择
           </Button>
+          {selecting && (
+            <Button variant="outline" size="sm" disabled={visible.length === 0} onClick={toggleVisible}>
+              {allVisibleSelected ? "取消全选" : `${filtered ? "全选当前结果" : "全选"}（${visible.length}）`}
+            </Button>
+          )}
           <SegmentedControl
             aria-label="视图"
             size="sm"
@@ -446,7 +467,7 @@ export function PostprocessResultsView({
                     删除整批
                   </Button>
                 </div>
-                {layout === "grid" ? renderGrid(section.groups) : renderList(section.groups, sectionIndex)}
+                {layout === "grid" ? renderGrid(section.groups) : renderList(section.groups)}
               </section>
             ))}
           </div>
@@ -479,11 +500,17 @@ export function PostprocessResultsView({
 
       <ConfirmDialog
         open={confirmOpen || !!blockedNotice}
-        onOpenChange={open => { if (!open) { setConfirmOpen(false); setBlockedNotice(null); setPendingTargets(null); } }}
+        onOpenChange={open => { if (!open && !deleting) { setConfirmOpen(false); setBlockedNotice(null); setPendingTargets(null); } }}
         title={confirmBatch ? `删除第 ${sections.findIndex(section => section.sessionId === pendingTargets?.[0]?.sessionId) + 1} 批 ${confirmCount} 张扫描卡？` : `删除 ${confirmCount} 张扫描卡？`}
-        description={blockedNotice
-          ? `其中 ${blockedNotice.length} 张已有成绩记录或待处理，请先核对成绩状态。删除只会移除本机扫描记录和识别结果；服务器上已保存的成绩会保留，未保存的待处理记录将无法再从本机补传。`
-          : "本机扫描记录与识别结果将被移除，且无法恢复。已上传到服务器的成绩不受影响。"}
+        description={[
+          blockedNotice?.uploadBlocked
+            ? `其中 ${blockedNotice.uploadBlocked} 张卷尚未上传完成或上传记录异常。继续删除将取消这些卷的未完成上传任务，移除本机扫描记录、原图和识别结果。服务器已保存的成绩不受影响。`
+            : "",
+          blockedNotice?.blocked?.length
+            ? `其中 ${blockedNotice.blocked.length} 张已有成绩记录或待处理，请先核对成绩状态。删除会移除本机扫描记录、原图和识别结果。服务器上已保存的成绩会保留，未保存的待处理记录将无法再从本机补传。`
+            : "",
+          blockedNotice ? "" : "本机扫描记录与识别结果将被移除，且无法恢复。已上传到服务器的成绩不受影响。",
+        ].filter(Boolean).join(" ")}
         confirmLabel={blockedNotice ? "知晓代价，仍删除" : "删除"}
         loading={deleting}
         onConfirm={() => void runDelete(!!blockedNotice)}
