@@ -262,6 +262,11 @@
     overflow: visible !important;
     background: #fff !important;
   }
+  /* Radix Dialog 给 body 加的滚动锁选择器优先级高于上面的 body 规则，
+     不显式覆盖会把多页报告单裁成一屏。 */
+  body[data-scroll-locked] {
+    overflow: visible !important;
+  }
   body * {
     visibility: hidden !important;
   }

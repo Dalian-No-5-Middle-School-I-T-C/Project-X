@@ -37,6 +37,7 @@ import { applyScorePerQuestion } from "../src/apps/answer-card/client/cardModel"
 import { findQuestionNumberConflicts, nextFreeQuestionNumber, parseObjectiveAnswerBlock } from "../src/shared/objectiveAnswerInput";
 import { buildExamGroupExportOverview } from "../src/server/services/examGroupExport";
 import { createDefaultCard } from "../src/shared/defaultCard";
+import { gradingVersion, layoutFingerprint } from "../src/shared/cardVersion";
 import { applySubjectTemplate } from "../src/shared/cardTemplates";
 import {
   CreateCardSchema,
@@ -699,6 +700,34 @@ section("17. 客观题人工改分步进 —— 按计分规则的实际分值�
     score: 6, optionCount: 4, scoringRule: { type: "per_selected_count", partialScores: { 2: 4 }, wrongOrExtraScore: -2 },
   });
   check("负向扣分按绝对值参与步进（4 与 |-2| 的公约数为 2）", negativeWrongStep === 2);
+}
+
+section("18. 版面指纹 —— 普通主观题只改满分不换指纹，分数格增删仍拦截");
+{
+  const plainCard = (score: number) => {
+    const card = createDefaultCard("layout-version-plain");
+    card.bodyBlocks = [{
+      id: "plain-block", type: "subjective", blockKind: "answer", title: "解答",
+      questions: [{ id: "plain-q", number: 1, score, style: "plain_subjective", kind: "plain_box", minHeightMm: 30 }],
+    }];
+    return card;
+  };
+  const plain10 = plainCard(10), plain12 = plainCard(12);
+  check("普通主观题只改满分，版面指纹保持不变", layoutFingerprint(plain10) === layoutFingerprint(plain12));
+  check("普通主观题改满分仍会改变判分版本", gradingVersion(plain10) !== gradingVersion(plain12));
+  const gridCard = (score: number, enabled: boolean) => {
+    const card = createDefaultCard("layout-version-grid");
+    card.bodyBlocks = [{
+      id: "grid-block", type: "subjective", blockKind: "answer", title: "解答",
+      questions: [{ id: "grid-q", number: 1, score, style: "manual_score_grid", kind: "plain_box",
+        scoreGrid: { enabled }, minHeightMm: 30 }],
+    }];
+    return card;
+  };
+  check("真实分数格改变（满分 10 → 12）会触发版式变化",
+    layoutFingerprint(gridCard(10, true)) !== layoutFingerprint(gridCard(12, true)));
+  check("增删分数格会触发版式变化",
+    layoutFingerprint(gridCard(10, true)) !== layoutFingerprint(gridCard(10, false)));
 }
 
 async function runValidate(

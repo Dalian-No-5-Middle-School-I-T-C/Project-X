@@ -245,12 +245,18 @@ class SqliteAdapter implements DbAdapter {
     }
   }
 
+  /** 命名锁调用共享的进程内串行链：SQLite 只有一条连接，并发事务会在 BEGIN 上嵌套。 */
+  private namedLockChain: Promise<unknown> = Promise.resolve();
+
   /**
-   * SQLite 没有 `GET_LOCK`：本适配器只有一条 better-sqlite3 连接，进程内互斥由调用方
-   * 的串行链保证，跨进程互斥由文件锁保证，因此持锁事务就是普通事务（锁名被忽略）。
+   * SQLite 没有 `GET_LOCK`：本适配器只有一条 better-sqlite3 连接，进程内互斥由这条
+   * 串行链保证，跨进程互斥由文件锁保证（锁名被忽略）。不排队时并发增改账号会在
+   * BEGIN 上撞「cannot start a transaction within a transaction」。
    */
   async transactionWithNamedLock<T>(_lockName: string, _waitMs: number, fn: (tx: DbAdapter) => Promise<T>): Promise<T> {
-    return this.transaction(fn);
+    const run = this.namedLockChain.then(() => this.transaction(fn));
+    this.namedLockChain = run.then(() => undefined, () => undefined);
+    return run;
   }
 }
 
@@ -1294,6 +1300,12 @@ export async function runMariadbMigrations(conn: mariadb.Connection | mariadb.Po
     "ALTER TABLE twain_scan_sessions ADD COLUMN grading_version VARCHAR(24)",
     "ALTER TABLE scan_correction_pages ADD COLUMN layout_fingerprint VARCHAR(24)",
     "ALTER TABLE scan_correction_pages ADD COLUMN grading_version VARCHAR(24)",
+  ] });
+
+  // v73: bind a stable student ID when the receipt is first saved. Student numbers
+  // can be reassigned to another account; regrade must not follow the reused number.
+  mariadbMigrations.push({ version: 73, name: "scanner-submission-student-id", sqls: [
+    "ALTER TABLE scanner_submissions ADD COLUMN student_id INT NULL",
   ] });
 
   for (const m of mariadbMigrations) {

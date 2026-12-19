@@ -557,8 +557,8 @@ export function ObjectiveEditor({ block, card, onChange }: {
           )}
           {multipleRule.type === "per_selected_count" && (
             <div className="grid grid-cols-3 gap-2">
-              {Array.from({ length: Math.min(3, Math.max(0, block.optionCount - 1)) }, (_, index) => index + 1).map((count) => (
-                <Field key={count} label={`少选 ${count} 项`}>
+              {Array.from({ length: Math.max(0, block.optionCount - 1) }, (_, index) => index + 1).map((count) => (
+                <Field key={count} label={`选对 ${count} 项`}>
                   <Input
                     type="number" step={0.5} value={multipleRule.type === "per_selected_count" ? multipleRule.partialScores[count] ?? 0 : 0}
                     onChange={(event) => updateBlockRule((rule) => ({

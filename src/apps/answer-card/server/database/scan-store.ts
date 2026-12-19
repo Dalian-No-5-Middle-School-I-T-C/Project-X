@@ -150,10 +150,12 @@ export async function recordSessionRecognitionVersions(
   versions: { cardVersion: string; layoutFingerprint: string; gradingVersion: string },
 ): Promise<void> {
   await db().run(
+    // version_source 必须先于 card_version 求值：MariaDB 按从左到右使用已更新的值，
+    // 写在 card_version 之后会把每个新会话都错标成 layout_verified（SQLite 用旧值）。
     `UPDATE twain_scan_sessions
-     SET card_version = COALESCE(NULLIF(card_version, ''), ?),
+     SET version_source = CASE WHEN card_version IS NULL OR card_version = '' THEN 'upload' ELSE 'layout_verified' END,
+         card_version = COALESCE(NULLIF(card_version, ''), ?),
          layout_fingerprint = ?, grading_version = ?,
-         version_source = CASE WHEN card_version IS NULL OR card_version = '' THEN 'upload' ELSE 'layout_verified' END,
          updated_at = CURRENT_TIMESTAMP
      WHERE id = ?`,
     versions.cardVersion, versions.layoutFingerprint, versions.gradingVersion, id,

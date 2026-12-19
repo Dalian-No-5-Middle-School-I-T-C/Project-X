@@ -279,13 +279,14 @@ export async function confirmPendingScan(
           e.user.id,
         );
         await tx.run(
-          "UPDATE scanner_submissions SET state='saved',previously_saved=1,result_json=? WHERE exam_id=? AND session_id=? AND group_id=?",
+          "UPDATE scanner_submissions SET state='saved',previously_saved=1,result_json=?,student_id=? WHERE exam_id=? AND session_id=? AND group_id=?",
           JSON.stringify(e.result),
+          e.user.id,
           examId,
           sessionId,
           groupId,
         );
-        await linkSavedScannerCrops(tx, e.card.id, { ...row, state: "saved" });
+        await linkSavedScannerCrops(tx, e.card.id, { ...row, state: "saved", student_id: e.user.id });
         const recalc = await recomputeExamRankings(tx, examId);
         if (!recalc.assignedScoresRecalculated)
           throw new Error(

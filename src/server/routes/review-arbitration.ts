@@ -61,15 +61,20 @@ router.get(
       const cropId = String(req.params.cropId ?? "");
       const pageNumber = Number(req.params.pageNumber);
       if (!Number.isInteger(pageNumber) || pageNumber < 1) throw new ArbitrationError(400, "原卷页码无效");
-      const crop = await db.get<{ exam_id: number; block_id: string; status: string }>(
-        "SELECT exam_id,block_id,status FROM answer_block_crops WHERE id=?", cropId
+      const crop = await db.get<{ exam_id: number; block_id: string; status: string; final_score_by: number | null }>(
+        "SELECT exam_id,block_id,status,final_score_by FROM answer_block_crops WHERE id=?", cropId
       );
       if (!crop || await isExamSoftDeleted(Number(crop.exam_id))) throw new ArbitrationError(404, "争议卷不存在");
       const visibleExamIds = await getVisibleExamIds(req.user);
       if (visibleExamIds !== null && !visibleExamIds.includes(Number(crop.exam_id))) {
         throw new ArbitrationError(403, "权限不足：无权访问此考试");
       }
-      if (crop.status !== "disputed") throw new ArbitrationError(409, "该争议已处理，请刷新列表");
+      // 提交仲裁后界面仍提示「可继续查看原卷」；允许本人已裁决的卷继续回看，
+      // 其余已处理状态仍然拒绝。
+      if (crop.status !== "disputed"
+        && !(crop.status === "reviewed" && Number(crop.final_score_by) === req.user!.id)) {
+        throw new ArbitrationError(409, "该争议已处理，请刷新列表");
+      }
       const config = await getBlockConfig(Number(crop.exam_id), crop.block_id, "subjective", 0, db);
       if (config.arbitratorId !== req.user!.id) {
         throw new ArbitrationError(403, "仅当前争议的指定仲裁人可查看对应原卷页");

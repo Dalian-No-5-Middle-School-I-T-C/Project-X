@@ -630,6 +630,22 @@ export function TeacherManagement() {
         />
       )}
 
+      <ConfirmDialog
+        open={disableTarget !== null}
+        onOpenChange={(open) => { if (!open) setDisableTarget(null); }}
+        title="停用教师账号？"
+        description={disableTarget
+          ? `停用后 ${disableTarget.name} 将无法登录；其班级与阅卷关联保留，可随时重新启用。`
+          : undefined}
+        confirmLabel="停用账号"
+        tone="danger"
+        loading={busy}
+        onConfirm={() => {
+          const target = disableTarget;
+          if (target) void handleSetActive(target, false);
+        }}
+      />
+
       {/* ── 新建教师弹窗 ────────────────────────────────── */}
       <Dialog
         open={showCreateModal}

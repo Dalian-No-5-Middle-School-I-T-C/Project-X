@@ -145,7 +145,12 @@ export async function upgradeSessionLayoutVersions(db: DbAdapter, card: AnswerCa
   const trustedVersionSource = !["legacy", "legacy_verified"].includes(session.version_source);
   const trustedUpload = trustedVersionSource && session.card_version === cardFingerprint(card);
   if (!trustedUpload) await verifySessionLayoutEvidence(db, card, sessionId);
-  const source = trustedUpload ? (session.version_source === "upload" ? "upload" : "layout_verified") : "layout_verified";
+  // 历史批次（legacy / legacy_verified）即使补写了版面指纹也仍要求逐页原图核验：
+  // 本函数只比对数据库里的识别凭据与图片尺寸，没有核对图片内容，不能据此把旧卷
+  // 洗成「已核验」并放行后续改分与入库。其余会话沿用 upload / layout_verified。
+  const source = trustedUpload
+    ? (session.version_source === "upload" ? "upload" : "layout_verified")
+    : (["legacy", "legacy_verified"].includes(session.version_source) ? "legacy_verified" : "layout_verified");
   await db.run(
     "UPDATE twain_scan_sessions SET layout_fingerprint=?,grading_version=?,version_source=? WHERE id=?",
     geometry, grading, source, sessionId,
@@ -220,6 +225,12 @@ export async function assertCorrectionGroupVersion(db: DbAdapter, card: AnswerCa
   const fingerprints: string[] = [];
   const required = requiresCorrectionPageProvenance(session);
   if (required && !sourceIds.length) throw new Error("原卷不存在，请刷新");
+  // v72 前的上传会话没有版面指纹，但仍带服务端记录的整卡哈希。哈希与当前卡全等
+  // 说明卡面完全没变；对不上时就没有任何「这一页属于当前版式」的凭据，缺坐标行的
+  // 页面必须拒绝入库，不能凭旧识别结果直接写正式成绩。
+  const sessionLayoutTrusted = session.layout_fingerprint
+    ? session.layout_fingerprint === layoutFingerprint(card)
+    : session.card_version === cardFingerprint(card);
   for (const id of sourceIds) {
     const page = await db.get<{ layout_fingerprint: string | null; layout_json: string; recognition_json: string }>(
       "SELECT layout_fingerprint,layout_json,recognition_json FROM scan_correction_pages WHERE source_type='twain_scan_record' AND source_id=?", id);
@@ -230,6 +241,8 @@ export async function assertCorrectionGroupVersion(db: DbAdapter, card: AnswerCa
       if (!expected || (page.layout_fingerprint ? page.layout_fingerprint !== layoutFingerprint(card) : !sameJson(stored, expected))) {
         throw new Error("原卷版式与当前答题卡不一致，请重新识别，无需重新扫描");
       }
+    } else if (!sessionLayoutTrusted && !required) {
+      throw new Error("原卷缺少可核验的版式快照，请重新识别，无需重新扫描");
     }
     const fingerprint = await assertCorrectionPageProvenance(db, card, id);
     if (!fingerprint && required) throw new Error("此旧卷尚未完成原图与答题卡版本核验，请打开整卡改分，重新识别并保存");

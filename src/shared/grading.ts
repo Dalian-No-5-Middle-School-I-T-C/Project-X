@@ -143,6 +143,13 @@ function scaledGcd(left: number, right: number): number {
  * 人工改分步进：按计分规则实际能产生的分值求最大公约数。
  * 多选规则常给出 2/4 这类分档，用「满分 ÷ 选项数」当步进会把合法分值判成非法。
  */
+/** 机改存量分的合法下限：配置了负向错选扣分时允许 [-maxScore, 0]，其余从 0 起。 */
+export function objectiveMinimumScore(maxScore: number, scoringRule: ObjectiveScoringRule | undefined | null): number {
+  const maximum = Number(maxScore);
+  const bound = Number.isFinite(maximum) ? Math.abs(maximum) : 0;
+  return Number(scoringRule?.wrongOrExtraScore ?? 0) < 0 ? -bound : 0;
+}
+
 export function objectiveScoringStep(
   definition: Pick<ObjectiveQuestionDefinition, "score" | "optionCount" | "scoringRule">
 ): number {

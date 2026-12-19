@@ -262,7 +262,8 @@ try {
   assert.equal((await resolve(first.id)).status, 409);
   const resolved = await resolve(last.id);
   assert.equal(resolved.status, 200, await resolved.clone().text());
-  assert.equal((await request("arbitrator", lastOriginal)).status, 409, "争议处理完成后原卷页入口关闭");
+  assert.equal((await request("arbitrator", lastOriginal)).status, 200, "提交仲裁后本人仍可继续查看原卷");
+  assert.equal((await request("first", lastOriginal)).status, 409, "其他人不能再读取已处理争议的原卷页");
   assert.equal((await resolved.json()).finalScore, 32);
   assert.deepEqual(await db.all("SELECT question_number,score FROM question_scores WHERE exam_id=? AND student_id=?", exam, student), [{ question_number: 1, score: 32 }]);
   assert.equal((await db.get("SELECT total_score FROM student_scores WHERE exam_id=? AND student_id=?", exam, student)).total_score, 32);
@@ -480,6 +481,68 @@ try {
     assert.ok(target, "特权阅卷人可见自由领卷题块");
     assert.equal(target!.remainingForMe, 3, "全局配额已满时，特权阅卷人的可领份数仍按免费配额计算");
     assert.equal(target!.canEnter, true, "特权阅卷人仍被允许进入该题块");
+  }
+  // 逐生切片下两位老师各自批完首评后，题块仍要允许进入承接二评（剩余数不能为 0）。
+  {
+    const { getAvailableBlocksForTeacher } = await import("../src/server/services/ReviewAssignmentService");
+    const sliceExam = (await db.run("INSERT INTO exams(name,card_id,exam_mode,status) VALUES (?,?,'quiz','grading')", "逐生切片复核", card.id)).lastInsertRowid;
+    await db.run("INSERT INTO review_assignments (exam_id,block_id,teacher_id,assigned_student_ids,student_count) VALUES (?,?,?,?,1)", sliceExam, normalId, a, JSON.stringify([student]));
+    await db.run("INSERT INTO review_assignments (exam_id,block_id,teacher_id,assigned_student_ids,student_count) VALUES (?,?,?,?,1)", sliceExam, normalId, b, JSON.stringify([other]));
+    const insertSliceCrop = (id: string, owner: number, reviewer: number) =>
+      db.run(`INSERT INTO answer_block_crops(id,card_id,exam_id,student_id,student_number,source_type,source_record_id,
+        block_id,block_type,page_number,segment_index,question_numbers,rect_json,image_path,width_px,height_px,dpi,status,claimed_by,review_round,score_breakdown)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)`,
+        id, card.id, sliceExam, owner, owner === student ? "80001" : "80002", "twain_scan_record", id,
+        normalId, "subjective", 1, 1, "[2,3]", "{}", "unused.png", 10, 10, 150, "pending", 1,
+        JSON.stringify([{ round: 1, reviewerId: reviewer, score: 8, reviewedAt: "2026-01-01T00:00:00.000Z" }]));
+    await insertSliceCrop("slice-a", student, a);
+    await insertSliceCrop("slice-b", other, b);
+    for (const [teacherId, name] of [[a, "first"], [b, "second"]] as const) {
+      const blocks = await getAvailableBlocksForTeacher(sliceExam, teacherId, db);
+      const block = blocks.find(item => item.blockId === normalId);
+      assert.ok(block, `${name} 可见切片题块`);
+      assert.equal(block!.assignMode, "assigned", `${name} 仍按逐生切片展示`);
+      assert.equal(block!.remainingForMe, 1, `${name} 首评完成后仍能看到对方学生的二评待办`);
+      assert.equal(block!.canEnter, true, `${name} 可以进入题块承接二评`);
+    }
+  }
+  // 提高评阅轮数后原老师在限时窗口改票，第二位老师仍能提交第二评，不被轮次计数卡死。
+  {
+    const roundExam = (await db.run("INSERT INTO exams(name,card_id,exam_mode,status) VALUES (?,?,'quiz','grading')", "提高轮数后改票", card.id)).lastInsertRowid;
+    await db.run("INSERT INTO student_scores(exam_id,student_id,objective_score,subjective_score,total_score) VALUES (?,?,0,0,0)", roundExam, student);
+    for (const teacher of [a, b]) {
+      await db.run("INSERT INTO review_assignments (exam_id,block_id,teacher_id) VALUES (?,?,?)", roundExam, normalId, teacher);
+    }
+    await upsertBlockConfig(roundExam, normalId, { reviewMode: 1, scoringMode: "block_total", scoreDistribution: "equal", hasHalfPoint: 0, disputeThreshold: 2, rounding: "ceil" }, db);
+    await db.run(`INSERT INTO answer_block_crops(id,card_id,exam_id,student_id,student_number,source_type,source_record_id,
+      block_id,block_type,page_number,segment_index,question_numbers,rect_json,image_path,width_px,height_px,dpi,status)
+      VALUES ('round-bump',?,?,?,'80001','twain_scan_record','round-bump',?,'subjective',1,1,'[2,3]','{}','unused.png',10,10,150,'ready')`,
+      card.id, roundExam, student, normalId);
+    await claimSpecificPaper(roundExam, normalId, "round-bump", a, db);
+    const roundScores = [{ questionNumber: 2, scoreType: "subjective", score: 5.5 }, { questionNumber: 3, scoreType: "subjective", score: 3 }];
+    const vote = (teacher: string, total: number) => request(teacher, `/api/review/exams/${roundExam}/block-crops/round-bump/submit`, {
+      scores: roundScores, blockTotalScore: total,
+    });
+    const firstVote = await vote("first", 8.5);
+    assert.equal(firstVote.status, 200, await firstVote.clone().text());
+    const cropAfterFirst = await db.get("SELECT status,review_round,score_breakdown FROM answer_block_crops WHERE id='round-bump'") as any;
+    assert.equal(cropAfterFirst.status, "reviewed");
+    assert.equal(Number(cropAfterFirst.review_round), 1);
+    await upsertBlockConfig(roundExam, normalId, { reviewMode: 2, scoringMode: "block_total", scoreDistribution: "equal", hasHalfPoint: 0, disputeThreshold: 2, rounding: "ceil" }, db);
+    const lastBallot = JSON.parse(cropAfterFirst.score_breakdown).at(-1);
+    const amended = await request("first", `/api/review/exams/${roundExam}/block-crops/round-bump/amend`, {
+      scores: roundScores, blockTotalScore: 8.5, expectedVersion: `${lastBallot.round}:${lastBallot.reviewedAt}`,
+    });
+    assert.equal(amended.status, 200, await amended.clone().text());
+    const cropAfterAmend = await db.get("SELECT status,review_round FROM answer_block_crops WHERE id='round-bump'") as any;
+    assert.equal(cropAfterAmend.status, "pending", "提高轮数后改票回到待复核");
+    assert.equal(Number(cropAfterAmend.review_round), 2);
+    await claimSpecificPaper(roundExam, normalId, "round-bump", b, db);
+    const secondVote = await vote("second", 7);
+    assert.equal(secondVote.status, 200, await secondVote.clone().text());
+    const finalCrop = await db.get("SELECT status,review_round,final_score FROM answer_block_crops WHERE id='round-bump'") as any;
+    assert.equal(finalCrop.status, "reviewed", "第二位老师提交后完成第二评");
+    assert.equal(Number(finalCrop.final_score), 8, "两票按 ceil 取整写入正式分");
   }
   console.log(`${db.dialect}: ${parts.length} ordered panels, incomplete receipt and files, late first page, legacy claim, student renumbering and reuse, ambiguous replay, inherited half-point vote 20.5, invalid draft rejected with claim and votes retained, ceil double review 5.5 + 1 = 6.5, block full mark 8.5, sparse double reviews 1.5 + 1.5 + 1 = 4, unreachable totals return 422 with claims and votes retained, arbitration 32, latest import 45, amendment identical keeps publish / disputed rejected / changed unpublishes, analysis cache invalidated on question swap, privileged quota exempt, ranking binding 1/2 pct 100/0`);
 } finally {

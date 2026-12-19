@@ -282,7 +282,7 @@ try {
   const upgraded = await db.get<{layout_fingerprint:string|null;version_source:string}>(
     "SELECT layout_fingerprint,version_source FROM twain_scan_sessions WHERE id=?",kept.session.id);
   assert.equal(upgraded!.layout_fingerprint,layoutFingerprint(card),"逐页证据核验通过的旧会话补写当前版式指纹");
-  assert.equal(upgraded!.version_source,"layout_verified","证据核验后由 legacy 升级为版式已核验");
+  assert.equal(upgraded!.version_source,"legacy_verified","历史会话补写版式后仍保留逐页原图核验要求，不得洗成 layout_verified");
   assert.deepEqual(await pageRow(kept.record.id),keptRow,"会话升级不改写页面行");
   assert.deepEqual(await pageRow(swapped.record.id),swappedRow,"会话升级不改写被换原图的页面行");
   assert.equal(await correctionProvenanceState(db,card,kept.record.id),"valid","未改动的旧页在会话升级后凭据仍然有效");

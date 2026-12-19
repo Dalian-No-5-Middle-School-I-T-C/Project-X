@@ -87,6 +87,21 @@ export function GradingConfigPage({ examId }: Props) {
       );
       setBlocks(blocks.map((b) => ({ blockId: b.blockId, blockTitle: b.blockTitle || b.blockId })));
 
+      // 批量弹窗的仲裁人下拉：合并各题块的合格仲裁人（同一教师只保留一条）。
+      const candidateLists = await Promise.all(blocks.map(async (block) => {
+        try {
+          const res = await fetchJson<{ ok: boolean; data: ArbitratorCandidate[] }>(
+            `/api/review-arbitration/exams/${examId}/blocks/${encodeURIComponent(block.blockId)}/arbitrators`
+          );
+          return res.ok ? res.data : [];
+        } catch {
+          return [];
+        }
+      }));
+      const candidateMap = new Map<number, ArbitratorCandidate>();
+      for (const list of candidateLists) for (const candidate of list) candidateMap.set(candidate.id, candidate);
+      setArbitrators([...candidateMap.values()].sort((left, right) => left.name.localeCompare(right.name, "zh-CN")));
+
       // 获取配置
       const configRes = await fetchJson<{ ok: boolean; data: BlockGradingConfig[] }>(
         `/api/block-grading-config/exams/${examId}`
@@ -415,7 +430,7 @@ export function GradingConfigPage({ examId }: Props) {
                             ? "三评"
                             : "—"}
                     </span>
-                    <span>仲裁: {arbitratorLabel(config?.arbitratorId)}</span>
+                    <span>仲裁: {config?.arbitratorName ?? arbitratorLabel(config?.arbitratorId)}</span>
                   </span>
                 </label>
               );

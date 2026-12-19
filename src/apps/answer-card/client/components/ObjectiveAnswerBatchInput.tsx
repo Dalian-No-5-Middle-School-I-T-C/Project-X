@@ -16,10 +16,10 @@ export function ObjectiveAnswerBatchInput({ block, onApply, disabled = false }: 
   const preview = useMemo(() => parseObjectiveAnswerBlock(block, text), [block, text]);
 
   function apply() {
-    if (preview.errors.length === 0) {
-      onApply(preview);
-      setText("");
-    }
+    // 快捷键与按钮同一门槛：空文本会把整块标准答案清空，禁用态也不得写入。
+    if (disabled || !text.trim() || preview.errors.length > 0) return;
+    onApply(preview);
+    setText("");
   }
 
   return (

@@ -286,6 +286,30 @@ async function main() {
     });
     const afterAllowed = db.prepare("SELECT score_published FROM exams WHERE id = ?").get(firstId) as { score_published: number };
     ok(allowed.status === 200 && afterAllowed.score_published === 2, `T10k 本班考试可批量撤回 (status=${allowed.status})`);
+
+    // 晨测对全校可见：只分到单个题块的教师能看到考试，但不能借批量撤回改写整场公布。
+    const blockTeacherPassword = "IntegrityBlockTeacher-2026!";
+    const blockTeacherId = Number(db.prepare(
+      "INSERT INTO users (username, password_hash, name, role_id, teacher_role, subject, is_active, password_change_required) VALUES (?, ?, ?, 2, 'subject_teacher', '数学', 1, 0)"
+    ).run("integ-block-teacher", await hashPassword(blockTeacherPassword), "单题块测试教师").lastInsertRowid);
+    db.prepare("INSERT INTO teacher_classes (teacher_id, class_id, subject, is_head_teacher) VALUES (?, ?, '数学', 0)").run(blockTeacherId, classA);
+    db.prepare("INSERT INTO review_assignments (exam_id, block_id, teacher_id, student_count) VALUES (?, 'only-block', ?, 1)").run(firstId, blockTeacherId);
+    const blockLogin = await fetch(`${base}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ identifier: "integ-block-teacher", password: blockTeacherPassword }),
+    });
+    const blockBody = await blockLogin.json();
+    ok(blockLogin.status === 200 && Boolean(blockBody.token), "T10l 单题块教师登录成功");
+    await publish(base, headers, firstId);
+    const deniedBlock = await fetch(`${base}/api/exams/unpublish-batch`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${blockBody.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ examIds: [firstId] }),
+    });
+    const afterBlockDenied = db.prepare("SELECT score_published FROM exams WHERE id = ?").get(firstId) as { score_published: number };
+    ok(deniedBlock.status === 403 && afterBlockDenied.score_published === 1,
+      `T10m 单题块教师批量撤回整场被 403 且未撤回 (status=${deniedBlock.status})`);
   }
 
   // ── T11: 教师列表默认只给在职账号（班级/权限选择器不带参数），教师管理页显式请求全部 ──

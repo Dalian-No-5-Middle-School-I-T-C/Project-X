@@ -20,7 +20,7 @@ try {
     ...init, headers: { ...init?.headers, "X-Api-Key": info.key },
   });
   const json = (body: unknown): RequestInit => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-  async function upload(studentId: string) {
+  async function upload(studentId: string, selectedOptions: string[] = ["A"]) {
     const created = await request("/sessions", json({ cardId: info.cardId, cardVersion: info.version, pageCount: 1, name: "saved-receipt" }));
     assert.equal(created.status, 201);
     const { sessionId, uploadTokens } = await created.json();
@@ -30,7 +30,7 @@ try {
     form.append("recognition", JSON.stringify({ status: "ok", studentId: { status: "ok", value: studentId }, pageNumber: 1,
       identity: { status: "verified", code: "QR_VERIFIED", cardId: info.cardId, pageNumber: 1 },
       geometry: { imageWidth: 24, imageHeight: 24, imageToLayout: [1,0,0,0,1,0,0,0,1], layoutToImage: [1,0,0,0,1,0,0,0,1] },
-      questions: [{ questionNumber: 1, selectedOptions: ["A"], confidence: 1 }], subjectiveQuestions: [],
+      questions: [{ questionNumber: 1, selectedOptions, confidence: 1 }], subjectiveQuestions: [],
     }));
     assert.equal((await request(`/sessions/${sessionId}/pages`, { method: "POST", body: form })).status, 200);
     return sessionId as string;
@@ -110,5 +110,31 @@ try {
       assert.deepEqual(await poll, [oldStudent, 5, true]);
     } finally { release.resolve(); await writer; }
   }
+  // 学号复用后重判甲的原卷，不能按学号改写到乙名下：回执首次入库绑定了稳定学生 ID。
+  const { regradeScannerGroups } = await import("../src/server/services/scannerSubmissions");
+  const card = (await new CardRepository().findById(info.cardId))!;
+  const studentA = (await db.get<{ id: number }>("SELECT id FROM users WHERE student_number = '91002'"))!;
+  const studentB = (await db.get<{ id: number }>("SELECT id FROM users WHERE student_number = '91003'"))!;
+  const sessionA = await upload("91002", ["A"]);
+  assert.equal((await request(`/sessions/${sessionA}/complete`, json({ cardVersion: info.version }))).status, 200);
+  const sessionB = await upload("91003", ["B"]);
+  assert.equal((await request(`/sessions/${sessionB}/complete`, json({ cardVersion: info.version }))).status, 200);
+  await db.run("UPDATE users SET student_number = '92002' WHERE id = ?", studentA.id);
+  await db.run("UPDATE users SET student_number = '91002' WHERE id = ?", studentB.id);
+  const regrade = await regradeScannerGroups(card, sessionA, ["0"], null);
+  assert.equal(regrade.ok, false, "学号已被乙复用后，甲的原卷重判必须拒绝");
+  assert.match(regrade.results[0].message ?? "", /人工核对/, "拒绝时要提示人工核对归属");
+  const scores = await db.all<{ student_id: number; total_score: number }>(
+    "SELECT student_id, total_score FROM student_scores WHERE student_id IN (?, ?) ORDER BY student_id", studentA.id, studentB.id);
+  assert.deepEqual(scores.map(row => [Number(row.student_id), Number(row.total_score)]),
+    [[Number(studentA.id), 5], [Number(studentB.id), 0]], "两名学生的总分都不能被重判改写");
+  const options = await db.all<{ student_id: number; selected_options: string | null; score: number }>(
+    "SELECT student_id, selected_options, score FROM question_scores WHERE student_id IN (?, ?) ORDER BY student_id", studentA.id, studentB.id);
+  assert.deepEqual(options.map(row => [Number(row.student_id), row.selected_options, Number(row.score)]),
+    [[Number(studentA.id), '["A"]', 5], [Number(studentB.id), '["B"]', 0]], "选项与逐题分保持各自原卷");
+  const receipt = await db.get<{ student_number: string; student_id: number }>(
+    "SELECT student_number, student_id FROM scanner_submissions WHERE session_id = ? AND group_id = '0'", sessionA);
+  assert.equal(receipt?.student_number, "91002");
+  assert.equal(Number(receipt?.student_id), Number(studentA.id), "原卷回执仍归属甲");
   console.log(`PASS saved receipt (${db.dialect}): database collation, saved preview and idempotent completion preserve teacher scores`);
 } finally { await fixture.close(); }

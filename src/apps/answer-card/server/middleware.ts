@@ -843,9 +843,12 @@ export async function canGradeBlock(
   db: DbAdapter = getMysqlDb()
 ): Promise<boolean> {
   if (!user) return false;
+  const teacherId = (user as { id?: number }).id;
+  // getPermittedBlocks 对缺 id 的用户也返回 null（视为不受限）；不先拦下，
+  // 后面的 !teacherId 判断就成了死代码。
+  if (!teacherId && !isPrivilegedGrader(user)) return false;
   const permitted = await getPermittedBlocks(user, examId, db);
   if (permitted === null || permitted.includes(blockId)) return true;
-  const teacherId = (user as { id?: number }).id;
   if (!teacherId) return false;
   // 兼容回退按「该题块」判定（与 #246 前的正向授权一致）：该块没有任何分配记录，
   // 且该教师完全未配置权限矩阵 → 旧部署放行。不能拿整场考试的分配情况一刀切，

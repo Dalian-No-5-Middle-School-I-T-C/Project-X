@@ -402,6 +402,24 @@ async function main(): Promise<void> {
     check(outOfRangeFull.status === 409 && JSON.stringify(snapshotExam(negativeExam)) === JSON.stringify(beforeOutOfRange),
       "低于 -maxScore 的存量仍判为异常且整批不写入");
 
+    // 前端预览需要的存量下限由接口统一给出，与后端批量校验同口径。
+    const scoreDetail = await api(adminToken, `/api/exams/${negativeExam}/student/${studentA.id}/scores`, "GET");
+    const scoreDetailQuestions = (scoreDetail.body?.questionScores ?? []) as Array<{ question_number: number; minimumScore?: number }>;
+    check(scoreDetail.status === 200 &&
+      scoreDetailQuestions.find((q) => q.question_number === 2)?.minimumScore === -5 &&
+      scoreDetailQuestions.find((q) => q.question_number === 1)?.minimumScore === 0,
+      "学生成绩接口返回每题允许的存量原分下限");
+
+    // 导出「需要复核」列来自扫描回执保存的识别结论，而不是永远为空。
+    db.prepare("INSERT INTO scanner_submissions (exam_id,session_id,group_id,student_number,state,pages_json,result_json) VALUES (?,?,?,?,?,?,?)")
+      .run(negativeExam, "review-export", "0", "SE-A", "saved", "[]", JSON.stringify({ needsReviewCount: 2 }));
+    const { AnalysisRepository } = await import("../src/server/repositories/AnalysisRepository");
+    const scoreTable = await new AnalysisRepository().getScoreTableData(negativeExam);
+    const reviewFlagged = scoreTable.rows.find((row: any) => row.studentNumber === "SE-A");
+    const reviewClean = scoreTable.rows.find((row: any) => row.studentNumber === "SE-B");
+    check(reviewFlagged?.needsReview === true && reviewClean?.needsReview === false,
+      "成绩表数据源为每名学生返回需要复核标记");
+
     section("批量校验失败整批回滚");
     createCard("score-batch-rollback-card");
     const rollbackExam = createExam("score-batch-rollback-card", "批量改分回滚验证", 1);

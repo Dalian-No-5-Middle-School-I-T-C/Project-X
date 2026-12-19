@@ -238,11 +238,15 @@ async function originalPageRows(db: DbAdapter, cropId: string): Promise<Arbitrat
 
 function safeOriginalFile(filePath: string | null): string | null {
   if (!filePath || !/\.(jpe?g|png|webp|bmp)$/i.test(filePath)) return null;
+  const root = path.resolve(dataDir);
   const resolved = path.resolve(filePath);
-  if (!isInsideDir(path.resolve(dataDir), resolved) || !existsSync(resolved)) return null;
+  if (!isInsideDir(root, resolved) || !existsSync(resolved)) return null;
   try {
+    // 数据目录本身可能就是符号链接（如 macOS 的 /var → /private/var）。根目录与文件
+    // 都按真实路径再比一次，否则根目录下的合法原卷会被判成「根目录之外」而丢页。
+    const realRoot = realpathSync(root);
     const realPath = realpathSync(resolved);
-    return isInsideDir(path.resolve(dataDir), realPath) ? realPath : null;
+    return isInsideDir(realRoot, realPath) ? realPath : null;
   } catch {
     return null;
   }

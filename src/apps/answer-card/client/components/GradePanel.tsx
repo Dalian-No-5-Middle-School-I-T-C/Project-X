@@ -459,6 +459,38 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
 
   if (!sessionLoaded) return <div role="status" className="flex justify-center p-6"><Spinner size={20} /></div>;
 
+  // 批完最后一份卷子时队列为空，但这个入口仍要保留：手滑点错后得有地方改票。
+  const recentReviewsPanel = recentReviews.length > 0 ? (
+    <div className="mb-3 rounded-lg border border-border-subtle bg-secondary p-2.5">
+      <button
+        type="button"
+        className="flex w-full items-center justify-between gap-2 text-sm font-medium text-foreground"
+        onClick={() => setRecentOpen((open) => !open)}
+        aria-expanded={recentOpen}
+      >
+        <span>最近已批 · 可改票（{recentReviews.length}）</span>
+        <ChevronDown className={cn("size-4 shrink-0 transition-transform", recentOpen && "rotate-180")} />
+      </button>
+      {recentOpen && (
+        <div className="mt-2 flex max-h-48 flex-col gap-1.5 overflow-auto">
+          {recentReviews.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => startAmendment(item)}
+              className="flex items-center justify-between gap-2 rounded-md border border-border-subtle bg-card px-2 py-1.5 text-left text-xs hover:border-border-strong"
+            >
+              <span className="min-w-0 flex-1 truncate">
+                {item.studentName || item.studentNumber || item.id}
+              </span>
+              <span className="shrink-0 tabular-nums text-muted-foreground">{item.myLastVote.score} 分</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  ) : null;
+
   if (queue.length === 0) {
     return (
       <div className="p-6">
@@ -473,6 +505,7 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
           icon={<ClipboardList />}
           title={error || "暂无待阅切块"}
         />
+        {recentReviewsPanel && <div className="mt-4">{recentReviewsPanel}</div>}
       </div>
     );
   }
@@ -613,6 +646,7 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
               maxScore={maxScore}
               hasHalfPoint={current?.hasHalfPoint === 1}
               currentScore={currentScore}
+              entered={hasEnteredScore}
               onScoreChange={handleScoreChange}
               onSubmit={handleSubmit}
               disabled={saving}
@@ -622,36 +656,7 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
           <div className="flex-1" />
 
           {/* 最近已批 · 限时改票 */}
-          {recentReviews.length > 0 && (
-            <div className="mb-3 rounded-lg border border-border-subtle bg-secondary p-2.5">
-              <button
-                type="button"
-                className="flex w-full items-center justify-between gap-2 text-sm font-medium text-foreground"
-                onClick={() => setRecentOpen((open) => !open)}
-                aria-expanded={recentOpen}
-              >
-                <span>最近已批 · 可改票（{recentReviews.length}）</span>
-                <ChevronDown className={cn("size-4 shrink-0 transition-transform", recentOpen && "rotate-180")} />
-              </button>
-              {recentOpen && (
-                <div className="mt-2 flex max-h-48 flex-col gap-1.5 overflow-auto">
-                  {recentReviews.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => startAmendment(item)}
-                      className="flex items-center justify-between gap-2 rounded-md border border-border-subtle bg-card px-2 py-1.5 text-left text-xs hover:border-border-strong"
-                    >
-                      <span className="min-w-0 flex-1 truncate">
-                        {item.studentName || item.studentNumber || item.id}
-                      </span>
-                      <span className="shrink-0 tabular-nums text-muted-foreground">{item.myLastVote.score} 分</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
+          {recentReviewsPanel}
           {amendTarget && (
             <div className="mb-3 flex items-center gap-2 rounded-lg bg-info-soft px-3 py-2 text-sm text-info-foreground" role="status">
               <ClipboardList className="size-4 shrink-0" />

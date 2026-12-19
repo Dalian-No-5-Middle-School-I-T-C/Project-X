@@ -242,9 +242,13 @@ export async function runOcrOnSession(
   }
   const { card, layout, layoutPath: currentLayoutPath } = prepared;
   // 识别用的就是这一版卡。补传若改报「现在库里的卡」，版本守卫会把旧版面识别当成新版放行。
-  await enqueueScannerSubmission(() => recordSessionRecognitionVersions(sessionId, {
-    cardVersion: cardFingerprint(card), layoutFingerprint: layoutFingerprint(card), gradingVersion: gradingVersion(card),
-  }));
+  // 只重识别单张失败卷时不能改写整批会话的版式与版本来源：改版后重试 1 张纸会把
+  // 同批其余未重识别的卷子一起标成新版。整批识别或会话尚无版本时才记录。
+  if (!retry?.recordIds) {
+    await enqueueScannerSubmission(() => recordSessionRecognitionVersions(sessionId, {
+      cardVersion: cardFingerprint(card), layoutFingerprint: layoutFingerprint(card), gradingVersion: gradingVersion(card),
+    }));
+  }
   const session = await getSession(sessionId);
   const studentIdsByGroup = new Map<number, string>();
   // ③（issue #331）：整批一张红笔分数都没读到，说明色彩模式或笔迹出了问题，

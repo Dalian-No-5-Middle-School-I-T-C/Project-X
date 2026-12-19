@@ -397,13 +397,25 @@ export async function getAvailableBlocksForTeacher(
     // 池中可领：未被领取、仍可评分、且本人还没投过票（同卷复核由其他人承接）。
     // 作文切图不完整的单元不算可领，避免把「能看见但领不了」的份数展示成进度。
     const essays = await loadEssayReviews(db, examId, blockId);
-    const claimableCount = blockCrops.filter((crop) => {
+    const claimableCrops = blockCrops.filter((crop) => {
       if (crop.claimed_by != null) return false;
       const status = crop.status ?? "ready";
       if (status !== "ready" && status !== "pending" && status !== "disputed") return false;
       if (crop.student_id != null && votedStudentIds.has(Number(crop.student_id))) return false;
       return !essayReviewIssue(essays.get(crop.id), crop.id);
-    }).length;
+    });
+    // 逐生分配只约束首评：离开首评队列的卷子对题块内其他教师放开（与领取接口同口径），
+    // 否则切片外的二评卷被算成「还能领」，切片内的待复核卷反而被漏掉。
+    const assignmentStudentIds = assignment && assignment.assignedStudentIds.length > 0
+      ? new Set(assignment.assignedStudentIds.map(Number))
+      : null;
+    const isPostFirstRound = (crop: typeof blockCrops[number]) =>
+      Number(crop.review_round ?? 0) > 0 || crop.status === "pending" || crop.status === "disputed";
+    const scopedClaimable = assignmentStudentIds
+      ? claimableCrops.filter((crop) => crop.student_id != null
+        && (assignmentStudentIds.has(Number(crop.student_id)) || isPostFirstRound(crop)))
+      : claimableCrops;
+    const claimableCount = scopedClaimable.length;
     // 特权阅卷人（管理员/学年主任）在领取接口里不受持有量配额限制（ReviewPoolService 的
     // assertHeldQuota 显式豁免）。这里的「还能领多少」也必须按同一口径算，否则配额一满
     // 就会把 canEnter 为 true 的题块显示成「已完成」，让他们进不去处理积压与争议卷。
@@ -418,11 +430,22 @@ export async function getAvailableBlocksForTeacher(
     if (assignment) {
       const assignedIds = assignment.assignedStudentIds.length > 0
         ? assignment.assignedStudentIds
-        : blockCrops.map((crop) => Number(crop.student_id)).filter(Number.isFinite);
-      const remainingAssigned = assignedIds.filter((studentId) => !votedStudentIds.has(Number(studentId))).length;
+        : blockCrops.map((crop) => crop.student_id).filter((id): id is number => id != null);
+      const remainingAssignedIds = new Set(assignedIds
+        .map(Number)
+        .filter((studentId) => !votedStudentIds.has(studentId)));
+      const remainingAssigned = remainingAssignedIds.size;
+      // 首评切片之外的可领卷（二评/争议）同样算作本人剩余工作量，否则两位老师
+      // 各自批完首评后剩余都是 0，canEnter 变 false，谁都进不了题块承接第二轮。
+      const outsideRemaining = scopedClaimable
+        .filter((crop) => crop.student_id == null || !remainingAssignedIds.has(Number(crop.student_id)))
+        .length;
+      const outsideNow = isPrivileged
+        ? outsideRemaining
+        : Math.min(outsideRemaining, quotaLeft, globalLeft);
       totalCount = assignment.studentCount || assignedIds.length;
       assignedToMe = totalCount;
-      remainingForMe = remainingAssigned;
+      remainingForMe = remainingAssigned + outsideNow + heldCount;
       assignMode = "assigned";
     } else {
       totalCount = blockCrops.length;

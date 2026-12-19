@@ -1437,6 +1437,12 @@ MIGRATIONS.push({ version: 72, name: "scanner-layout-grading-versions", up(db) {
   })();
 } });
 
+// v73: 回执在学生首次入库时绑定稳定的学生 ID。学号可以被改给别人复用，
+// 重判若继续按学号查用户，会把甲的原卷成绩写到乙名下。
+MIGRATIONS.push({ version: 73, name: "scanner-submission-student-id", up(db) {
+  addColumnIfMissing(db, "scanner_submissions", "student_id", "INTEGER");
+} });
+
 export function runMigrations(db: Database.Database): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS schema_migrations (

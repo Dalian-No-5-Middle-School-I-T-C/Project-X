@@ -3202,6 +3202,14 @@ export async function createApp(): Promise<express.Express> {
         res.status(403).json({ message: `以下考试超出你的数据权限范围，无法撤回: ${denied.join(", ")}` });
         return;
       }
+      // 与批量公布同一口径：撤回会改写学生可见成绩，必须逐场通过整卷写授权，
+      // 不能只凭「能看到这场考试」。晨测对全校可见，只分到单个题块或 can_grade=0
+      // 的教师不能借此撤回整场公布。
+      for (const examId of examIds) {
+        let authorized = false;
+        await requireWholeExamGradingAccessForExam(req, res, () => { authorized = true; }, examId);
+        if (!authorized) return;
+      }
       for (const examId of examIds) {
         if (await isExamSoftDeleted(examId)) {
           res.status(400).json({ message: "部分考试不存在" });

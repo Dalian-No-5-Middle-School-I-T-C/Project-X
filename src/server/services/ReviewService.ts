@@ -628,7 +628,10 @@ async function persistReviewVote(params: ReviewSubmissionParams, db: DbAdapter):
       // 限制最多比正常模式多 2 轮，避免两教师在争议卷上无限互评
       const maxDisputedRounds = reviewMode + 2;
       const isDisputedRereview = freshCrop.status === "disputed" && scoreBreakdown.length < maxDisputedRounds;
-      if ((reviewerIds.size >= reviewMode || currentRound >= reviewMode) && !isDisputedRereview) {
+      // 只按去重后的实际票数判定轮次上限。review_round 是提交次数：管理员提高评阅轮数后，
+      // 原老师在限时窗口内改票会把计数推进到新一轮，却仍只有一票；若按计数拦截，
+      // 第二位教师将永远无法提交第二评。
+      if (reviewerIds.size >= reviewMode && !isDisputedRereview) {
         throw new Error("该题块已达到评分上限，请刷新后重试");
       }
     }

@@ -35,6 +35,7 @@ import {
   objectiveQuestionDefinitions,
   objectiveScoreCandidates,
   objectiveScoringStep,
+  objectiveMinimumScore,
   gradeObjectiveQuestion,
   isLegalObjectiveScore,
 } from "../../shared/grading";
@@ -259,7 +260,11 @@ router.get(
 
   const enrichedScores = questionScores.map((qs: any) => {
     const def = questionDefMap.get(qs.question_number);
-    return { ...qs, ...(def ?? {}) };
+    // 前端批量改分需要与后端相同的存量分下限（错选扣分产生的合法负分）。
+    const minimumScore = def?.blockType === "objective"
+      ? objectiveMinimumScore(qs.max_score, def.scoringRule)
+      : 0;
+    return { ...qs, ...(def ?? {}), minimumScore };
   });
 
   // v29: 优先从 question_scores.selected_options 构造 recognition（主数据源）；
@@ -621,8 +626,9 @@ router.post(
           const objectiveDefinition = operation.scoreType === "objective"
             ? definitions.get(operation.questionNumber)!.definition
             : null;
-          const allowsNegativeOutcome = Number(objectiveDefinition?.scoringRule?.wrongOrExtraScore ?? 0) < 0;
-          const minimumExistingScore = allowsNegativeOutcome ? -maxScore : 0;
+          const minimumExistingScore = objectiveDefinition
+            ? objectiveMinimumScore(maxScore, objectiveDefinition.scoringRule)
+            : 0;
           if (!Number.isFinite(maxScore) || maxScore < 0 || !Number.isFinite(oldScore)
             || oldScore < minimumExistingScore || oldScore > maxScore) {
             throw new ScoreBatchValidationError(409,

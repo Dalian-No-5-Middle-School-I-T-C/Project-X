@@ -705,10 +705,18 @@ function App() {
   }, [mode, exams.length]);
 
   // 制卡器内直接新建/导入答题卡时也要有考试列表可选，不能只在考试管理页加载。
+  // loadExams 每次渲染都是新引用，且失败时会持续更新 state；不设一次性标记就会在
+  // 暂无考试或请求失败时无限重发 GET /api/exams。
+  const cardModalExamLoadRef = useRef(false);
   useEffect(() => {
-    if (!showNewCardModal && !showImportCardModal) return;
-    if (exams.length === 0) void loadExams();
-  }, [showNewCardModal, showImportCardModal, exams.length, loadExams]);
+    if (!showNewCardModal && !showImportCardModal) {
+      cardModalExamLoadRef.current = false;
+      return;
+    }
+    if (exams.length > 0 || cardModalExamLoadRef.current) return;
+    cardModalExamLoadRef.current = true;
+    void loadExams();
+  }, [showNewCardModal, showImportCardModal, exams.length]);
 
   function clearAutoSaveTimer() {
     if (autoSaveTimerRef.current !== null) {

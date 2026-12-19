@@ -1,11 +1,11 @@
 import { CardCorrectionButton } from "./CardCorrectionEditor";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ImageOff, ListChecks, Pencil, Save, Search } from "lucide-react";
 import { fetchJson } from "../auth/api";
 import { cn } from "../lib/utils";
 import { isManuallyModified } from "../util/score";
 import { isMultiSelectMode, objectiveModeLabel } from "../../../../shared/objectiveMode";
-import { isLegalObjectiveScore, objectiveScoreCandidates } from "../../../../shared/grading";
+import { isLegalObjectiveScore, objectiveMinimumScore, objectiveScoreCandidates } from "../../../../shared/grading";
 import {
   Button,
   Checkbox,
@@ -57,6 +57,8 @@ interface StudentScore {
   totalScore: { objectiveScore: number; subjectiveScore: number; totalScore: number; assignedScore: number | null; manuallyModified: boolean } | null;
   questionScores: Array<{
     id: number; question_number: number; score_type: string; score: number; max_score: number;
+    /** 该题允许的存量原分下限（错选扣分规则下可为负）；由接口统一给出。 */
+    minimumScore?: number;
     mode: string; optionCount: number; answerKey: string[]; scoringRule: any; step: number; blockType: string;
     manually_modified: number; modified_at: string | null;
   }>;
@@ -100,6 +102,28 @@ interface BatchPreviewRow {
   maxScore: number;
   targetScore: number;
   legal: boolean;
+}
+
+/** 预览绑定当次的学生名单与操作：提交前必须与当前草稿逐项一致。 */
+interface BatchPreviewSnapshot {
+  rows: BatchPreviewRow[];
+  studentIds: number[];
+  operations: BatchOperation[];
+}
+
+function sameBatchOperations(left: BatchOperation[], right: BatchOperation[]): boolean {
+  if (left.length !== right.length) return false;
+  const key = (operation: BatchOperation) =>
+    `${operation.questionNumber}_${operation.scoreType}_${operation.operation}_${operation.amount ?? ""}`;
+  const a = left.map(key).sort();
+  const b = right.map(key).sort();
+  return a.every((value, index) => value === b[index]);
+}
+
+function sameStudentIds(left: number[], right: number[]): boolean {
+  if (left.length !== right.length) return false;
+  const expected = new Set(right);
+  return left.every((id) => expected.has(id));
 }
 
 interface PendingConfirmation {
@@ -177,8 +201,10 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
   const [batchStudents, setBatchStudents] = useState<Record<number, StudentHit>>({});
   const [batchDetails, setBatchDetails] = useState<Record<number, StudentScore>>({});
   const [batchOps, setBatchOps] = useState<Record<string, { operation: "full" | "add"; amount: string }>>({});
-  const [batchPreview, setBatchPreview] = useState<BatchPreviewRow[] | null>(null);
+  const [batchPreview, setBatchPreview] = useState<BatchPreviewSnapshot | null>(null);
   const [loadingBatch, setLoadingBatch] = useState(false);
+  /** 每次名单或操作变化都推进序号：在途的旧预览响应一律丢弃。 */
+  const batchPreviewSeqRef = useRef(0);
 
   // Preview
   const [previewPages, setPreviewPages] = useState<Array<{ recordId: number; fileName: string; pageNum: number }>>([]);
@@ -233,6 +259,7 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
   }, [hasUnsavedChanges]);
 
   useEffect(() => {
+    batchPreviewSeqRef.current += 1;
     setBatchPreview(null);
   }, [batchSelectedIds, batchOps]);
 
@@ -547,15 +574,20 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
     }
     const operations = validatedBatchOperations();
     if (!operations) return;
+    // 预览必须绑定当次名单、题号、操作与加分值；在途期间名单变化就丢弃这次响应。
+    const studentIds = [...batchSelectedIds];
+    const requestId = batchPreviewSeqRef.current + 1;
+    batchPreviewSeqRef.current = requestId;
     setLoadingBatch(true);
     setSaveState(EMPTY_SAVE_STATE);
     try {
-      const entries = await mapWithConcurrency(batchSelectedIds, 4, async (id) => {
+      const entries = await mapWithConcurrency(studentIds, 4, async (id) => {
         const data = await fetchJson<StudentScore>(`/api/exams/${examId}/student/${id}/scores`);
         const hit = batchStudents[id];
         if (hit) data.student = { id: hit.id, name: hit.name, studentNumber: hit.studentNumber };
         return [id, data] as const;
       });
+      if (requestId !== batchPreviewSeqRef.current) return;
       const details = Object.fromEntries(entries) as Record<number, StudentScore>;
       setBatchDetails(details);
       const rows: BatchPreviewRow[] = [];
@@ -573,8 +605,13 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
           const targetScore = operation.operation === "full"
             ? maxScore
             : roundClientScore(Math.min(maxScore, currentScore + operation.amount!));
+          // 错选扣分规则下机改会写入合法负分；下限与后端批量校验共用同一口径。
+          const minimumCurrent = operation.scoreType === "objective"
+            ? Number(question.minimumScore ?? objectiveMinimumScore(maxScore, question.scoringRule))
+            : 0;
           const legal = Number.isFinite(currentScore) && Number.isFinite(maxScore) &&
-            currentScore >= 0 && maxScore >= 0 && currentScore <= maxScore && targetScore >= 0 && targetScore <= maxScore &&
+            currentScore >= minimumCurrent && maxScore >= 0 && currentScore <= maxScore &&
+            targetScore >= 0 && targetScore <= maxScore &&
             (operation.scoreType !== "objective" || isLegalObjectiveScore(
               targetScore, maxScore, question.step || maxScore, question.mode === "single" ? "single" : "multiple"
             ));
@@ -592,25 +629,36 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
           });
         }
       }
-      setBatchPreview(rows);
+      if (requestId !== batchPreviewSeqRef.current) return;
+      setBatchPreview({ rows, studentIds, operations });
     } catch (err) {
-      setBatchPreview(null);
-      setSaveState({ status: "error", message: err instanceof Error ? err.message : "加载预览失败" });
+      if (requestId === batchPreviewSeqRef.current) {
+        setBatchPreview(null);
+        setSaveState({ status: "error", message: err instanceof Error ? err.message : "加载预览失败" });
+      }
     } finally {
       setLoadingBatch(false);
     }
   }
 
   async function submitBatchScores() {
+    const preview = batchPreview;
+    if (!preview) return;
     const operations = validatedBatchOperations();
-    if (!operations || !batchPreview || batchPreview.some((row) => !row.legal)) return;
+    if (!operations || !sameBatchOperations(operations, preview.operations)
+      || !sameStudentIds(batchSelectedIds, preview.studentIds)) {
+      setBatchPreview(null);
+      setSaveState({ status: "error", message: "学生名单或批量操作已变化，请重新生成目标分预览" });
+      return;
+    }
+    if (preview.rows.some((row) => !row.legal)) return;
     setSaving(true);
     setSaveState(EMPTY_SAVE_STATE);
     try {
       const result = await fetchJson<{ updatedCount: number; updatedStudents: number }>(`/api/exams/${examId}/scores/batch`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ studentIds: batchSelectedIds, scores: operations })
+        body: JSON.stringify({ studentIds: preview.studentIds, scores: preview.operations })
       });
       setBatchSelectedIds([]);
       setBatchStudents({});
@@ -1104,13 +1152,13 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
                 variant="primary"
                 size="sm"
                 icon={<Save />}
-                disabled={!batchPreview || batchPreview.some((row) => !row.legal) || saving}
+                disabled={!batchPreview || batchPreview.rows.some((row) => !row.legal) || saving}
                 onClick={() => {
                   if (!batchPreview) return;
                   setPendingConfirmation({
                     action: () => { void submitBatchScores(); },
                     title: "确认批量修改成绩？",
-                    description: `将按预览更新 ${batchSelectedIds.length} 名学生、${Object.keys(batchOps).length} 道题，并重新计算总分、排名与公布状态。`,
+                    description: `将按预览更新 ${batchPreview.studentIds.length} 名学生、${batchPreview.operations.length} 道题，并重新计算总分、排名与公布状态。`,
                     confirmLabel: "确认提交",
                     tone: "default"
                   });
@@ -1136,7 +1184,7 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {batchPreview.map((row) => (
+                      {batchPreview.rows.map((row) => (
                         <TableRow key={`${row.studentId}_${row.questionNumber}_${row.scoreType}`}>
                           <TableCell>{row.studentName}</TableCell>
                           <TableCell className="tabular-nums">{row.questionNumber}</TableCell>

@@ -535,8 +535,13 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
         } catch {
           return null;
         }
-        if (result.cardVersion && result.cardVersion !== cardVersion) {
-          throw Object.assign(new Error("答题卡版本已变化，请重新识别后上传"), { noRetry: true });
+        // 老师改完答案后会重存订正快照，单页混合哈希变成新值而会话仍是旧值；
+        // 只要识别几何仍属于同一版式就可以复用，不能因答案变化永久拒绝补传。
+        const geometryMismatch = result.layoutFingerprint && j.layoutFingerprint
+          ? result.layoutFingerprint !== j.layoutFingerprint
+          : Boolean(result.cardVersion && result.cardVersion !== cardVersion);
+        if (geometryMismatch) {
+          throw Object.assign(new Error("答题卡版式已变化，请重新识别后上传"), { noRetry: true });
         }
         return result;
       }
@@ -682,7 +687,10 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
       // 安全 R35：完成时再报一次版本——从扫描到入库可能隔很久，服务器上的卡若已改动，
       // 这一批就不能入库（服务端返回 409 CARD_VERSION_MISMATCH）。
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cardVersion: j.cardVersion }),
+      body: JSON.stringify({
+        cardVersion: j.cardVersion,
+        ...(j.layoutFingerprint ? { layoutFingerprint: j.layoutFingerprint } : {}),
+      }),
       signal: requestSignal(j),
     });
     if (!res.ok) {
@@ -746,7 +754,10 @@ if (j.cancelled) throw cancelledError(j);
         continue;
       }
       try {
-        return await fn();
+        const value = await fn();
+        // 取消发生在请求途中时，fn 可能正常返回；不再继续后续阶段。
+        if (j.cancelled) throw cancelledError(j);
+        return value;
       } catch (err) {
         if (j.cancelled) throw cancelledError(j);
         if (isConfigError(err)) throw err;
@@ -902,6 +913,7 @@ if (j.cancelled) throw cancelledError(j);
       for (;;) {
         const next = jobs.find((x) => x.status === "queued");
         if (!next) break;
+        next.abortController = new AbortController();
         try {
           await runJob(next);
         } catch (err) {
@@ -912,6 +924,8 @@ if (j.cancelled) throw cancelledError(j);
             next.message = `上传任务异常中断：${err instanceof Error ? err.message : String(err)}`;
           }
           notify();
+        } finally {
+          next.abortController = null;
         }
       }
     } finally {
@@ -1134,10 +1148,11 @@ if (j.cancelled) throw cancelledError(j);
   }
 
   /**
-   * 取消任务（队列中或已暂停）：
+   * 取消任务（队列中、在途或已暂停）：
    * - 队列中：直接从数组移除；
+   * - 在途（creating/uploading/completing）：置 cancelled 并中断在途请求，runWithRetry 退出；
    * - 已暂停：置 cancelled 并唤醒挂起的 runWithRetry 使其原地退出，同时解除串行泵占用；
-   * - 其余状态（mid-flight / done / error）不允许取消，避免打断在途上传或已完成结果。
+   * - done / error 保持不可取消，避免改写已结束结果。
    */
   function cancelJob(jobId: string): void {
     const idx = jobs.findIndex((x) => x.id === jobId);
@@ -1149,8 +1164,11 @@ if (j.cancelled) throw cancelledError(j);
       notify();
       return;
     }
-    if (j.status === "paused") {
+    if (j.status === "paused" || j.status === "creating" || j.status === "uploading" || j.status === "completing") {
       j.cancelled = true;
+      // 在途任务：abortController 由串行泵在开始时创建，用于中断当前请求。
+      j.abortController?.abort();
+      j.abortController = null;
       // 全部页面释放（含未上传页）：getBlob 闭包持有 File/Blob，ia32 内存有限，
       // 取消后不得再被任务引用（审查 P2：此前只释放已完成页）
       for (const p of j.pages) releasePage(p);
@@ -1258,11 +1276,16 @@ if (j.cancelled) throw cancelledError(j);
       const owner = source && jobs.find(j => j.remoteSessionId === sessionId && j.remoteBase === source.remoteBase
         && j.apiKey === source.apiKey && j.cardId === source.cardId);
       const version = owner?.cardVersion ?? (source && rememberedSessionVersion(source, sessionId));
+      const layout = owner?.layoutFingerprint ?? (source && rememberedSessionLayout(source, sessionId));
       if (!source) throw new Error("上传任务已关闭");
       for (const job of jobs) if (job.remoteBase === source.remoteBase && job.cardId === source.cardId) job.resultRevision = (job.resultRevision ?? 0) + 1;
       return jobFetch(owner ?? source)(`/api/scanner/upload/sessions/${encodeURIComponent(sessionId)}/complete`, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...(version ? { cardVersion: version } : {}), ...(groupId !== undefined ? { groupId } : {}) }), signal: requestSignal(owner ?? source),
+        body: JSON.stringify({
+          ...(version ? { cardVersion: version } : {}),
+          ...(layout ? { layoutFingerprint: layout } : {}),
+          ...(groupId !== undefined ? { groupId } : {}),
+        }), signal: requestSignal(owner ?? source),
       });
     },
     requestJob: (id: string, url: string, init?: RequestInit) => {

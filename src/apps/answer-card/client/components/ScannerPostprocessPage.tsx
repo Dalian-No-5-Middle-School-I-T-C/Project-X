@@ -518,6 +518,11 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onBack, on
       else if (alreadyQueued) notify.info("该卷已随本批上传，本机改动不再重复上传；服务器成绩请走 Web 成绩修改。");
       return;
     }
+    // 只修完一部分问题就保存时同样不得补传：与首传口径一致，存疑题必须全部复核。
+    if (result.needsReviewCount > 0) {
+      notify.info(`该卷仍有 ${result.needsReviewCount} 题存疑待复核，复核完成后再补传`);
+      return;
+    }
     const inPage = sessionId in fresh.batches;
     const queuedNow = queueCleanGroup(cardId, fresh.card.id, sessionId, meta, result, queuedByPage.current);
     if (queuedNow === "queued") {
