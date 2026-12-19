@@ -88,9 +88,12 @@ export function UpdateCheckCard({ showAutoCheckSwitch = false }: { showAutoCheck
       const data = await fetchJson<UpdateCheckView>("/api/app/update/status");
       setView(data);
       setLoadError(null);
+      setActionMessage(null);
     } catch (error) {
       // 读不到结论也要把卡片留着：这块界面的用处就是交代「现在知不知道有没有新版本」。
+      // 清掉旧的操作提示，让这次读取错误成为最新可见的反馈。
       setLoadError(error instanceof Error ? error.message : "更新状态读取失败");
+      setActionMessage(null);
     }
   }, []);
 

@@ -323,8 +323,9 @@ export function normalizeUpdateStatus(raw: unknown): UpdateStatus | null {
     const order = compareVersions(currentVersion, latestVersion);
     // 有结论的记录必须两侧都对得上：`state` 与两个版本号不一致时按版本重算，
     // 否则界面会出现「已是最新」旁边挂着一个更高的版本号，而这种自相矛盾的结论
-    // 恰恰是管理员最需要信任的时刻。缺任一侧就判为没有可用记录，不猜。
-    if (!latestVersion || order === null) return null;
+    // 恰恰是管理员最需要信任的时刻。缺任一侧、或库存的最新版本是预发布时判为没有可用记录，
+    // 避免旧版本或自定义镜像写入的预发布结论一直被当作正式版升级提示。
+    if (!latestVersion || order === null || parseVersion(latestVersion)?.prerelease != null) return null;
     resolvedState = order < 0 ? "available" : "current";
   }
   const hasRelease = resolvedState === "available" || resolvedState === "current";

@@ -335,6 +335,26 @@ console.log("\n── 报错提示优先级");
   click(findButton(hostEl, "立即检查"));
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
   ok((hostEl.textContent ?? "").includes("检查失败的新原因"), "后续操作的新报错优先展示，不被旧 loadError 挡住");
+
+  // 反过来：旧的操作提示也不能挡住后来发生的状态刷新错误。
+  statusFailure = null;
+  statusPayload = view();
+  checkResponse = { ok: false, status: 429, body: { ok: false, throttled: true, retryAfterSeconds: 30, message: "刚刚已经检查过，请稍后再试",
+    status: statusOf({ state: "available", checkedAt: CHECKED_AT, latestVersion: "2.8.0", latestTag: "v2.8.0",
+      latestUrl: "https://github.com/Dalian-No-5-Middle-School-I-T-C/Project-X/releases/tag/v2.8.0",
+      publishedAt: "2026-11-20T08:00:00.000Z", reason: null }) } };
+  click(findButton(hostEl, "立即检查"));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+  ok((hostEl.textContent ?? "").includes("刚刚已经检查过"), "限流提示出现");
+  statusFailure = { status: 503, body: { ok: false, error: "刷新状态失败" } };
+  await act(async () => {
+    dom.window.document.dispatchEvent(new dom.window.Event("visibilitychange"));
+  });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+  const refreshFailedText = hostEl.textContent ?? "";
+  ok(refreshFailedText.includes("刷新状态失败") && !refreshFailedText.includes("刚刚已经检查过"),
+    "恢复可见后的新读取错误优先展示，不被旧的限流提示挡住");
+  statusFailure = null;
   act(() => root.unmount());
   hostEl.remove();
 }

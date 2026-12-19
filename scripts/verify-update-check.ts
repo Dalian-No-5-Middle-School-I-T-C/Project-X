@@ -160,6 +160,8 @@ section("结论判定与落库往返");
   const sameSide = normalizeUpdateStatus({ ...roundTrip, latestVersion: "2.7.1" });
   ok(sameSide?.state === "current", "两侧版本号相等时按版本判为已是最新，照抄记录里的 available");
   ok(normalizeUpdateStatus({ ...roundTrip, latestVersion: null }) === null, "声称发现新版本却没有最新版本号时判为没有可用记录");
+  ok(normalizeUpdateStatus({ ...roundTrip, latestVersion: "2.8.0-rc.1" }) === null,
+    "落库记录里的最新版本是预发布时整条判为不可用，不显示成正式版升级");
   ok(normalizeUpdateStatus({ ...roundTrip, currentVersion: "0.0.0" }) === null, "本机版本是兜底值时整条记录不可用，不显示成结论");
 
   // 装完新包重启：落库结论里的本机版本还是旧的，界面不能继续喊「有可用新版本 2.8.0」
