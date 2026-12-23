@@ -376,6 +376,24 @@ console.log("\n── 自动检查开关");
   const switchEl = hostEl.querySelector('[role="switch"]');
   ok(switchEl !== null, "开关渲染出来");
   ok(switchEl?.getAttribute("aria-checked") === "true", "库里的开关状态反映到界面");
+  // 模拟切回页面时已读到旧开关，但响应在用户保存之后才送达。
+  const originalFetch = globalThis.fetch;
+  let releaseRefresh!: () => void;
+  const delayed = new Promise<void>((resolve) => { releaseRefresh = resolve; });
+  let refreshStarted = false;
+  globalThis.fetch = async (...args) => {
+    const response = await originalFetch(...args);
+    if (args[0] === "/api/app/update/status") {
+      refreshStarted = true;
+      await delayed;
+    }
+    return response;
+  };
+  await act(async () => {
+    dom.window.document.dispatchEvent(new dom.window.Event("visibilitychange"));
+  });
+  globalThis.fetch = originalFetch;
+  ok(refreshStarted, "切回页面时发起了状态刷新");
   calls.length = 0;
   click(switchEl);
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
@@ -386,6 +404,10 @@ console.log("\n── 自动检查开关");
     "开关保存后直接使用 PUT 返回体，不额外补一次 GET");
   ok(hostEl.querySelector('[role="switch"]')?.getAttribute("aria-checked") === "false",
     "开关界面立即反映 PUT 返回的最新状态");
+
+  await act(async () => { releaseRefresh(); });
+  ok(hostEl.querySelector('[role="switch"]')?.getAttribute("aria-checked") === "false",
+    "旧刷新晚于保存返回时，开关保持关闭");
 
   // 不传 showAutoCheckSwitch 时不该出现开关：控制台以外没有配置入口的地方才这么用
   for (const m of mounted) m.unmount();

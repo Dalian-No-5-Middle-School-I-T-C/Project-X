@@ -7,7 +7,7 @@
  *
  * 这里只查询、只提示，没有下载与安装：安装包未做代码签名，静默替换的风险不该由一个开关承担。
  */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ExternalLink, RefreshCw } from "lucide-react";
 import { fetchJson } from "../auth/api";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, ControlRow, Switch } from "./ui/v2";
@@ -83,13 +83,19 @@ export function UpdateCheckCard({ showAutoCheckSwitch = false }: { showAutoCheck
   const [actionMessage, setActionMessage] = useState<string | null>(null);
   const [savingSwitch, setSavingSwitch] = useState(false);
 
+  const busy = checking || savingSwitch;
+  // 新的读取或手动操作开始后，之前的状态响应和报错都已过期。
+  const refreshId = useRef(0);
   const load = useCallback(async () => {
+    const id = ++refreshId.current;
     try {
       const data = await fetchJson<UpdateCheckView>("/api/app/update/status");
+      if (id !== refreshId.current) return;
       setView(data);
       setLoadError(null);
       setActionMessage(null);
     } catch (error) {
+      if (id !== refreshId.current) return;
       // 读不到结论也要把卡片留着：这块界面的用处就是交代「现在知不知道有没有新版本」。
       // 清掉旧的操作提示，让这次读取错误成为最新可见的反馈。
       setLoadError(error instanceof Error ? error.message : "更新状态读取失败");
@@ -104,14 +110,16 @@ export function UpdateCheckCard({ showAutoCheckSwitch = false }: { showAutoCheck
   // 页面恢复可见时刷新本机状态：后台定时检查可能刚更新了结论，
   // 这里只读本机 status，不会再次访问发布源。
   useEffect(() => {
+    if (busy) return;
     const refreshWhenVisible = () => {
       if (document.visibilityState === "visible") void load();
     };
     document.addEventListener("visibilitychange", refreshWhenVisible);
     return () => document.removeEventListener("visibilitychange", refreshWhenVisible);
-  }, [load]);
+  }, [busy, load]);
 
   const handleCheck = useCallback(async () => {
+    refreshId.current++;
     setChecking(true);
     setActionMessage(null);
     setLoadError(null);
@@ -134,6 +142,7 @@ export function UpdateCheckCard({ showAutoCheckSwitch = false }: { showAutoCheck
   }, [load, view]);
 
   const handleToggle = useCallback(async (next: boolean) => {
+    refreshId.current++;
     setSavingSwitch(true);
     setActionMessage(null);
     setLoadError(null);
@@ -224,14 +233,14 @@ export function UpdateCheckCard({ showAutoCheckSwitch = false }: { showAutoCheck
         {showAutoCheckSwitch && (
           <ControlRow
             reverse
-            control={<Switch checked={view?.enabled === true} disabled={savingSwitch} onCheckedChange={(c) => void handleToggle(c)} />}
+            control={<Switch checked={view?.enabled === true} disabled={busy || !view} onCheckedChange={(c) => void handleToggle(c)} />}
             label="自动检查新版本"
             description="开启后每台服务器与扫描端各自定期联网查询一次；关闭只停掉定时查询。"
           />
         )}
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="secondary" size="sm" onClick={() => void handleCheck()} disabled={checking}>
+          <Button variant="secondary" size="sm" onClick={() => void handleCheck()} disabled={busy}>
             <RefreshCw className={checking ? "animate-spin" : undefined} />
             {checking ? "检查中…" : "立即检查"}
           </Button>
