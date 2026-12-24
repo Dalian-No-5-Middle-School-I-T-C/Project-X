@@ -20,23 +20,40 @@ export function KnowledgeAnalysisInline({ cardId, onDone }: {
     const range = questionRange === "all" ? "全部" : customRange.trim();
     if (!range) { setError("请输入题目范围"); setAnalyzing(false); return; }
 
+    let stage: "analyze" | "save" = "analyze";
     try {
-      const res = await fetchJson<{ knowledgePoints?: Array<{ questionNumber: number; points: string[] }>; mode?: string; message?: string }>(
+      const res = await fetchJson<{ knowledgePoints?: Array<{ questionNumber?: number; question_number?: number; points?: string[] }>; mode?: string; message?: string }>(
         `/api/cards/${cardId}/knowledge-points/analyze`,
         { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ questionRange: range, extraNotes: extraNotes.trim() }) }
       );
       if (res.message && (!res.knowledgePoints || res.knowledgePoints.length === 0)) {
         setError(res.message); setAnalyzing(false); return;
       }
-      const pts = (res.knowledgePoints || []).map(k => ({ question_number: k.questionNumber || (k as any).question_number, points: k.points }));
-      // Auto-save
+      const pts = (res.knowledgePoints || []).flatMap((k) => {
+        const rawQn = k.question_number ?? k.questionNumber;
+        const qn = typeof rawQn === "number" ? rawQn : Number(rawQn);
+        const cleaned = Array.isArray(k.points)
+          ? k.points.map((pt) => (typeof pt === "string" ? pt.trim() : "")).filter(Boolean)
+          : [];
+        return Number.isFinite(qn) && qn > 0 && cleaned.length > 0
+          ? [{ question_number: qn, points: cleaned }]
+          : [];
+      });
+      if (pts.length === 0) {
+        setError("未能从原卷解析出有效的题号与知识点，请检查原卷或调整范围后重试");
+        return;
+      }
+      stage = "save";
       await fetchJson(`/api/cards/${cardId}/knowledge-points`, {
         method: "PUT", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ points: pts.flatMap(p => p.points.map(pt => ({ question_number: p.question_number, point_text: pt }))) })
-      }).catch(() => {});
+      });
       onDone(pts);
     } catch (e: any) {
-      setError(e?.message || "AI 服务暂时不可用，请检查 llmclient 是否启动");
+      setError(
+        e?.message
+          || (stage === "save" ? "知识点保存失败，请重试" : "AI 服务暂时不可用，请检查 llmclient 是否启动")
+      );
     } finally {
       setAnalyzing(false);
     }

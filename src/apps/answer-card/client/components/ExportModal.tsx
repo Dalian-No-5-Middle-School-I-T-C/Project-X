@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Download,
@@ -21,6 +21,13 @@ import {
   DialogHeader,
   DialogTitle,
   Input,
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectTrigger,
+  SelectValue,
   Table,
   TableBody,
   TableCell,
@@ -31,12 +38,21 @@ import {
   notify,
 } from "./ui/v2";
 
+interface ExportClassOption {
+  id: number;
+  name: string;
+  grade_name?: string;
+}
+
 interface Props {
   examId: number;
   examName: string;
   classId?: string;
+  classes?: ExportClassOption[];
   onClose: () => void;
 }
+
+const ALL_CLASSES = "__all__";
 
 interface ColumnMeta {
   id: string;
@@ -101,8 +117,10 @@ function computeTotalWidth(columns: string[], sideN: number, gap: number): numbe
   return mainW;
 }
 
-export function ExportModal({ examId, examName, classId, onClose }: Props) {
+export function ExportModal({ examId, examName, classId, classes, onClose }: Props) {
   const [allColumns, setAllColumns] = useState<ColumnMeta[]>([]);
+  const [selectedClassId, setSelectedClassId] = useState<string>(classId ?? "");
+  const [examClasses, setExamClasses] = useState<ExportClassOption[]>([]);
   const [selected, setSelected] = useState<string[]>(DEFAULT_COLUMNS);
   const [sideN, setSideN] = useState(10);
   const [gapCols, setGapCols] = useState(1);
@@ -110,6 +128,7 @@ export function ExportModal({ examId, examName, classId, onClose }: Props) {
   const [templateNames, setTemplateNames] = useState<Record<number, string>>({});
   const [activeTemplate, setActiveTemplate] = useState<number | null>(null);
   const [previewRows, setPreviewRows] = useState<Record<string, unknown>[]>([]);
+  const [previewLoading, setPreviewLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const dragItem = useRef<number | null>(null);
@@ -134,14 +153,77 @@ export function ExportModal({ examId, examName, classId, onClose }: Props) {
   ];
 
   useEffect(() => {
+    setSelectedClassId(classId ?? "");
+  }, [classId]);
+
+  useEffect(() => {
+    let cancelled = false;
     setAllColumns(COLUMN_DEFS);
-    fetchJson<Template[]>("/api/export/templates").then(setTemplates).catch(() => {});
+    fetchJson<Template[]>("/api/export/templates").then((data) => { if (!cancelled) setTemplates(data); }).catch(() => {});
+    fetchJson<Array<{ classId: number; className: string; gradeName?: string | null }>>(
+      `/api/analysis/exams/${examId}/classes`
+    )
+      .then((data) => {
+        if (cancelled) return;
+        const list = (Array.isArray(data) ? data : [])
+          .filter((c) => typeof c.classId === "number" && c.classId > 0)
+          .map((c) => ({
+            id: c.classId,
+            name: c.className,
+            grade_name: c.gradeName ?? undefined,
+          }));
+        setExamClasses(list);
+      })
+      .catch(() => { if (!cancelled) setExamClasses([]); });
+    return () => { cancelled = true; };
+  }, [examId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setPreviewLoading(true);
     const params = new URLSearchParams();
-    if (classId) params.set("classId", classId);
+    if (selectedClassId) params.set("classId", selectedClassId);
     fetchJson<{ rows: Record<string, unknown>[]; hasAssignedScore: boolean }>(`/api/analysis/exams/${examId}/score-table?${params.toString()}`)
-      .then((data) => { setPreviewRows(data.rows.slice(0, 3)); })
-      .catch(() => setPreviewRows([]));
-  }, [examId, classId]);
+      .then((data) => { if (!cancelled) setPreviewRows(data.rows.slice(0, 3)); })
+      .catch(() => { if (!cancelled) setPreviewRows([]); })
+      .finally(() => { if (!cancelled) setPreviewLoading(false); });
+    return () => { cancelled = true; };
+  }, [examId, selectedClassId]);
+
+  const classOptions = useMemo(() => {
+    const gradeLookup = new Map((classes ?? []).map((c) => [c.id, c.grade_name]));
+    const source = examClasses.length > 0
+      ? examClasses.map((c) => ({ ...c, grade_name: c.grade_name ?? gradeLookup.get(c.id) }))
+      : (classes ?? []);
+    const byId = new Map<number, ExportClassOption>();
+    for (const c of source) byId.set(c.id, c);
+    if (selectedClassId) {
+      const id = Number(selectedClassId);
+      if (id === 0) {
+        byId.set(0, { id: 0, name: "未分班" });
+      } else if (Number.isInteger(id) && id > 0 && !byId.has(id)) {
+        const fallback = classes?.find((c) => c.id === id);
+        if (fallback) byId.set(id, fallback);
+      }
+    }
+    return Array.from(byId.values()).sort((a, b) => {
+      if (a.id === 0 && b.id !== 0) return 1;
+      if (a.id !== 0 && b.id === 0) return -1;
+      const g = (a.grade_name ?? "").localeCompare(b.grade_name ?? "", "zh-CN", { numeric: true });
+      if (g !== 0) return g;
+      return a.name.localeCompare(b.name, "zh-CN", { numeric: true });
+    });
+  }, [examClasses, classes, selectedClassId]);
+
+  const classGroups = useMemo(() => {
+    const m = new Map<string, ExportClassOption[]>();
+    for (const c of classOptions) {
+      const g = c.grade_name || "无年级";
+      if (!m.has(g)) m.set(g, []);
+      m.get(g)!.push(c);
+    }
+    return Array.from(m.entries());
+  }, [classOptions]);
 
   const unselected = allColumns.filter((c) => !selected.includes(c.id));
 
@@ -206,17 +288,28 @@ export function ExportModal({ examId, examName, classId, onClose }: Props) {
   async function doExport() {
     setExporting(true);
     try {
+      const targetClassId = selectedClassId ? Number(selectedClassId) : undefined;
       const resp = await authFetch(`/api/export/exams/${examId}/scores`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ examId, classId: classId ? Number(classId) : undefined, columns: selected, sideTableN: sideN, gapCols })
+        body: JSON.stringify({ examId, classId: targetClassId, columns: selected, sideTableN: sideN, gapCols })
       });
-      if (!resp.ok) throw new Error("导出失败");
+      if (!resp.ok) {
+        const errBody = await resp.json().catch(() => null) as { message?: string } | null;
+        throw new Error(errBody?.message || "导出失败");
+      }
       const blob = await resp.blob();
+      const selectedClassName = selectedClassId
+        ? classOptions.find((c) => String(c.id) === selectedClassId)?.name
+        : undefined;
+      const safeExam = examName.replace(/[\\/:*?"<>|]/g, "_");
+      const safeClassSuffix = selectedClassName
+        ? `_${selectedClassName.replace(/[\\/:*?"<>|]/g, "_")}`
+        : "";
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `${examName.replace(/[\/:*?"<>|]/g, "_")}_成绩表.xlsx`;
+      a.download = `${safeExam}${safeClassSuffix}_成绩表.xlsx`;
       document.body.appendChild(a); a.click(); document.body.removeChild(a);
       URL.revokeObjectURL(url);
       notify.success("成绩表已导出");
@@ -253,7 +346,7 @@ export function ExportModal({ examId, examName, classId, onClose }: Props) {
         </DialogHeader>
 
         <DialogBody className="flex flex-col gap-4">
-          {/* 快捷预设 */}
+          {/* 快捷预设与班级选择 */}
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-sm font-medium text-foreground">快捷</span>
             <Button
@@ -274,6 +367,36 @@ export function ExportModal({ examId, examName, classId, onClose }: Props) {
             >
               全列
             </Button>
+            {classOptions.length > 0 && (
+              <div className="ml-auto flex items-center gap-2">
+                <label htmlFor="export-class-select" className="text-sm font-medium text-foreground">
+                  班级
+                </label>
+                <Select
+                  value={selectedClassId === "" ? ALL_CLASSES : selectedClassId}
+                  onValueChange={(v) => setSelectedClassId(v === ALL_CLASSES ? "" : v)}
+                >
+                  <SelectTrigger id="export-class-select" className="h-control-sm w-36 text-sm">
+                    <SelectValue placeholder="全部班级" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={ALL_CLASSES}>全部班级</SelectItem>
+                    {classGroups.length > 1
+                      ? classGroups.map(([grade, list]) => (
+                          <SelectGroup key={grade}>
+                            <SelectLabel>{grade}</SelectLabel>
+                            {list.map((c) => (
+                              <SelectItem key={c.id} value={String(c.id)}>{c.name}</SelectItem>
+                            ))}
+                          </SelectGroup>
+                        ))
+                      : classOptions.map((c) => (
+                          <SelectItem key={c.id} value={String(c.id)}>{c.name}</SelectItem>
+                        ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
           </div>
 
           {/* 已选列胶囊 */}
@@ -407,7 +530,7 @@ export function ExportModal({ examId, examName, classId, onClose }: Props) {
                         colSpan={selected.length || 1}
                         className="text-center text-muted-foreground"
                       >
-                        加载预览数据中…
+                        {previewLoading ? "加载预览数据中…" : "暂无成绩数据"}
                       </TableCell>
                     </TableRow>
                   )}
@@ -427,7 +550,7 @@ export function ExportModal({ examId, examName, classId, onClose }: Props) {
                 checked={sideN > 0}
                 onCheckedChange={(v) => setSideN(v === true ? 10 : 0)}
               />
-              附加年级排名参照表（同 Sheet 右侧）
+              附加排名参照表（同 Sheet 右侧）
             </label>
             {sideN > 0 && (
               <div className="flex flex-wrap items-center gap-4 pl-6">

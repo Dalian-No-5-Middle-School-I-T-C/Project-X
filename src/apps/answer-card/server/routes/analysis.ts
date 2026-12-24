@@ -9,7 +9,7 @@ import { databaseTimestamp } from "../../../../server/db/timestamp";
 import express from "express";
 import { getMysqlDb, buildUpsertSQL } from "../../../../server/db";
 import { AnalysisRepository } from "../../../../server/repositories/AnalysisRepository";
-import { KnowledgePointRepository } from "../../../../server/repositories/KnowledgePointRepository";
+import { KnowledgePointRepository, KnowledgePointValidationError } from "../../../../server/repositories/KnowledgePointRepository";
 import { analysisCache } from "../../../../server/services/analysisCache";
 import { enqueueAiAnalysisJob, getAiAnalysisJobWithCreator, getLatestAiAnalysisJob, reserveAiAnalysisJob } from "../../../../server/services/aiAnalysisJobs";
 // 安全（R11 + PR #312 CR9）：AI 计费与并发配额——判定与占位在同一临界区内完成
@@ -971,13 +971,21 @@ router.post("/knowledge-points/:examId/apply-suggestions", requireExamAccess, as
       return;
     }
     const cleaned = points
-      .filter((p: any) => p && Number.isInteger(Number(p.question_number)) && typeof p.point_text === "string" && p.point_text.trim())
+      .filter((p: any) => {
+        if (!p || typeof p.point_text !== "string" || !p.point_text.trim()) return false;
+        const qn = Number(p.question_number);
+        return Number.isFinite(qn) && qn > 0;
+      })
       .map((p: any) => ({ question_number: Number(p.question_number), point_text: p.point_text.trim(), category: p.category || null }));
     const repo = new KnowledgePointRepository();
-    await repo.mergeByCard(exam.card_id, cleaned);
+    const applied = await repo.mergeByCard(exam.card_id, cleaned);
     analysisCache.invalidateExam(examId);
-    res.json({ ok: true, applied: cleaned.length });
+    res.json({ ok: true, applied });
   } catch (error) {
+    if (error instanceof KnowledgePointValidationError) {
+      res.status(400).json({ message: error.message });
+      return;
+    }
     next(error);
   }
 });

@@ -35,7 +35,11 @@ import { PaperInputError } from "../paper-docx";
 import type { DbAdapter } from "../../../../server/db/mysql";
 import { getMysqlDb } from "../../../../server/db/mysql";
 import { CardRepository } from "../../../../server/repositories/CardRepository";
-import { KnowledgePointRepository } from "../../../../server/repositories/KnowledgePointRepository";
+import {
+  KnowledgePointRepository,
+  KnowledgePointValidationError,
+  normalizeKnowledgePointInputs,
+} from "../../../../server/repositories/KnowledgePointRepository";
 import type { Request, Response } from "express";
 import { readdir } from "node:fs/promises";
 import { fetchLlmClient } from "../llm-client";
@@ -71,14 +75,52 @@ const paperUpload = multer({
   },
 });
 
-async function readKnowledgePointResponse(resp: globalThis.Response): Promise<any[]> {
+export function normalizeAnalyzedKnowledgePoints(
+  items: unknown
+): Array<{ questionNumber: number; question_number: number; points: string[] }> {
+  if (!Array.isArray(items)) return [];
+  const merged = new Map<number, { points: string[]; seen: Set<string> }>();
+  for (const raw of items) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw as Record<string, unknown>;
+    const rawQn = item.question_number ?? item.questionNumber;
+    const qn = typeof rawQn === "number"
+      ? rawQn
+      : (typeof rawQn === "string" && rawQn.trim() !== "" ? Number(rawQn.trim()) : NaN);
+    if (!Number.isFinite(qn) || qn <= 0 || qn > 100_000) continue;
+
+    const rawPts = Array.isArray(item.points) ? item.points : [];
+    const cleaned = rawPts
+      .map((p) => (typeof p === "string" ? p.trim() : ""))
+      .filter((p) => p.length > 0 && Array.from(p).length <= 50);
+    if (cleaned.length === 0) continue;
+
+    let entry = merged.get(qn);
+    if (!entry) {
+      entry = { points: [], seen: new Set<string>() };
+      merged.set(qn, entry);
+    }
+    for (const pt of cleaned) {
+      const key = pt.toLowerCase();
+      if (!entry.seen.has(key)) {
+        entry.seen.add(key);
+        entry.points.push(pt);
+      }
+    }
+  }
+  return Array.from(merged.entries())
+    .sort(([a], [b]) => a - b)
+    .map(([qn, entry]) => ({ questionNumber: qn, question_number: qn, points: entry.points }));
+}
+
+async function readKnowledgePointResponse(resp: globalThis.Response): Promise<Array<{ questionNumber: number; question_number: number; points: string[] }>> {
   const data = await resp.json().catch(() => ({} as any));
   if (!resp.ok) {
     const detail = data?.detail || data?.message || data?.error || `LLM 服务返回 ${resp.status}`;
     if (resp.status === 413) throw new PaperInputError("PAPER_TOO_LARGE", String(detail), 413);
     throw new Error(String(detail));
   }
-  return data.knowledgePoints || [];
+  return normalizeAnalyzedKnowledgePoints(data.knowledgePoints);
 }
 
 export function paperRoutes(): Router {
@@ -584,35 +626,39 @@ export function paperRoutes(): Router {
   });
 
   // PUT /api/cards/:cardId/knowledge-points — 保存教师编辑后的知识点
-  router.put("/api/cards/:cardId/knowledge-points", async (req: Request, res: Response) => {
+  router.put(
+    "/api/cards/:cardId/knowledge-points",
+    refreshAuthenticatedUser,
+    recheckWritePermission(PERMISSIONS.GRADE_WRITE),
+    async (req: Request, res: Response) => {
     try {
       const cardId = String(req.params.cardId);
-      const { points } = req.body as {
-        points: Array<{ question_number: number; point_text: string; category?: string }>;
-      };
+      const points = (req.body as { points?: unknown } | null | undefined)?.points;
 
       if (!Array.isArray(points)) {
         res.status(400).json({ error: "points 必须为数组" });
         return;
       }
 
-      const repo = new KnowledgePointRepository();
-      await repo.replaceAll(cardId, points);
-
-      // 更新纯文本备份
-      const textBackup = points
-        .map((p) => `${p.question_number}. ${p.point_text}`)
-        .join("\n");
+      const normalized = normalizeKnowledgePointInputs(points);
       const db = getMysqlDb();
-      await db.run(
-        "UPDATE answer_cards SET knowledge_points_text = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-        textBackup, cardId
-      );
+      const cardExists = await db.get("SELECT id FROM answer_cards WHERE id = ?", cardId);
+      if (!cardExists) {
+        res.status(404).json({ error: "答题卡不存在" });
+        return;
+      }
 
-      res.json({ success: true, count: points.length });
+      const repo = new KnowledgePointRepository();
+      const count = await repo.replaceAll(cardId, normalized, { syncCardTextBackup: true });
+
+      res.json({ success: true, count });
     } catch (err: any) {
+      if (err instanceof KnowledgePointValidationError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
       console.error("[knowledge-points] save failed:", err);
-      res.status(500).json({ error: err.message || "保存失败" });
+      res.status(500).json({ error: sanitizeOpsMessage(err?.message, { fallback: "保存失败" }) });
     }
   });
 
