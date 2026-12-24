@@ -12,8 +12,10 @@
  *     不存在的 classId 返回 404、0 成绩空考试）；非法 classId/columns 400；缺失 can_view_students 403；
  *     getScoreTableData 回归。
  *
- * 运行：npm run verify:feedback-fixes
- * 隔离：临时 SQLite 库、临时数据目录、临时 token 目录、本地随机端口。
+ * 运行：
+ *   npm run verify:feedback-fixes           # 临时 SQLite
+ *   npm run verify:feedback-fixes:mariadb   # 专用空 MariaDB（PROJECTX_MARIADB_DATABASE=projectx_feedback_fixes_test）
+ * 隔离：临时数据目录、临时 token 目录、本地随机端口。
  */
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -21,6 +23,22 @@ import { createServer, type Server } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import XLSX from "xlsx";
+
+const useMariadb = process.argv.includes("--mariadb");
+if (useMariadb) {
+  assert.equal(process.env.PROJECTX_MARIADB_HOST, "127.0.0.1", "MariaDB 模式必须显式设置 PROJECTX_MARIADB_HOST=127.0.0.1");
+  assert.equal(
+    process.env.PROJECTX_MARIADB_DATABASE,
+    "projectx_feedback_fixes_test",
+    "MariaDB 模式仅允许使用专用空库 projectx_feedback_fixes_test"
+  );
+  assert.ok(process.env.PROJECTX_MARIADB_USER, "请显式设置 PROJECTX_MARIADB_USER");
+  assert.ok(process.env.PROJECTX_MARIADB_PASSWORD, "请显式设置 PROJECTX_MARIADB_PASSWORD");
+} else {
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith("PROJECTX_MARIADB_") || key.startsWith("PROJECTX_MYSQL_")) delete process.env[key];
+  }
+}
 
 let failures = 0;
 let passed = 0;
@@ -43,15 +61,13 @@ const tmpDir = mkdtempSync(path.join(os.tmpdir(), "projectx-feedback-fixes-"));
 process.env.PROJECTX_DB_PATH = path.join(tmpDir, "feedback-fixes.db");
 process.env.PROJECTX_TOKEN_DIR = path.join(tmpDir, "tokens");
 process.env.ANSWER_CARD_DATA_DIR = path.join(tmpDir, "data");
-for (const key of Object.keys(process.env)) {
-  if (key.startsWith("PROJECTX_MARIADB_") || key.startsWith("PROJECTX_MYSQL_")) delete process.env[key];
-}
 delete process.env.PROJECTX_ENABLE_SCANNER;
 
 let appServer: Server | null = null;
 let dbInitialized = false;
 const originalCwd = process.cwd();
 let closeDbFn: (() => void) | null = null;
+let resetAdapterFn: (() => Promise<void>) | null = null;
 
 try {
 // ── 1. 解答题行数与排版一致性（#2） ────────────────────────
@@ -141,7 +157,9 @@ section("2. Excel 工作表名清洗与去重");
   process.chdir(path.join(tmpDir, "run"));
 
   const { initializeDatabase, ensureDefaultAdmin, closeDatabase, getMysqlDb } = await import("../src/server/db/index");
+  const { initMariadbSchema, resetAdapter } = await import("../src/server/db/mysql");
   closeDbFn = closeDatabase;
+  resetAdapterFn = resetAdapter;
   const { authService } = await import("../src/server/services/AuthService");
   const { loadRolePermissions, ROLE_IDS } = await import("../src/server/auth/permissions");
   const { UserRepository } = await import("../src/server/repositories/UserRepository");
@@ -150,12 +168,25 @@ section("2. Excel 工作表名清洗与去重");
   const { normalizeAnalyzedKnowledgePoints } = await import("../src/apps/answer-card/server/routes/paper-routes");
   const { createApp } = await import("../src/apps/answer-card/server/index");
 
-  initializeDatabase();
-  dbInitialized = true;
-  const bootstrap = await ensureDefaultAdmin();
-  loadRolePermissions(true);
-  const adminPassword = readFileSync(bootstrap.passwordFile, "utf8").trim();
+  if (useMariadb) {
+    const preDb = getMysqlDb();
+    assert.equal(preDb.dialect, "mariadb", "应连接到真实 MariaDB 适配器");
+    const tables = await preDb.all("SHOW TABLES");
+    assert.equal(tables.length, 0, "MariaDB 模式要求专用空库 projectx_feedback_fixes_test");
+    await initMariadbSchema();
+    dbInitialized = true;
+    await ensureDefaultAdmin();
+    await loadRolePermissions(true);
+  } else {
+    initializeDatabase();
+    dbInitialized = true;
+    await ensureDefaultAdmin();
+    await loadRolePermissions(true);
+  }
+
   const db = getMysqlDb();
+  const bootstrapPath = path.join(tmpDir, "bootstrap-admin.txt");
+  const adminPassword = readFileSync(bootstrapPath, "utf8").trim();
   const adminRow = await db.get<{ id: number }>("SELECT id FROM users WHERE username = 'admin'");
   assert.ok(adminRow, "默认管理员应存在");
   const changed = await authService.changePassword(adminRow.id, adminPassword, "FeedbackFixes-Verify-2026");
@@ -180,7 +211,7 @@ section("2. Excel 工作表名清洗与去重");
   const teacherHeaders = { Authorization: `Bearer ${teacherLogin.token}`, "Content-Type": "application/json" };
 
   // ── 3. 原卷知识点归一与保存校验（#8 & #3） ────────────────
-  section("3. 原卷知识点分析归一与保存校验（真 HTTP + 真 SQLite）");
+  section(`3. 原卷知识点分析归一与保存校验（真 HTTP + 真 ${useMariadb ? "MariaDB" : "SQLite"}）`);
   {
     const normalizedAi = normalizeAnalyzedKnowledgePoints([
       { questionNumber: 3, points: ["Word", "  ", "word"] },
@@ -527,8 +558,12 @@ section("2. Excel 工作表名清洗与去重");
   if (appServer) {
     await new Promise<void>((resolve) => appServer!.close(() => resolve()));
   }
-  if (dbInitialized && closeDbFn) {
-    try { closeDbFn(); } catch { /* ignore */ }
+  if (dbInitialized) {
+    if (useMariadb && resetAdapterFn) {
+      try { await resetAdapterFn(); } catch { /* ignore */ }
+    } else if (closeDbFn) {
+      try { closeDbFn(); } catch { /* ignore */ }
+    }
   }
   process.chdir(originalCwd);
   rmSync(tmpDir, { recursive: true, force: true });
