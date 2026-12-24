@@ -881,7 +881,9 @@ export function SubjectiveEditor({
                           if (draft.lineGrid?.enabled) draft.lineGrid = { ...draft.lineGrid, enabled: false };
                         } else if (draft.kind === "lined_answer") {
                           const spacing = draft.lineGrid?.lineSpacingMm ?? 7;
-                          const count = draft.lineGrid?.fixedLineCount && draft.lineGrid.fixedLineCount > 0
+                          const count = typeof draft.lineGrid?.fixedLineCount === "number"
+                            && Number.isFinite(draft.lineGrid.fixedLineCount)
+                            && draft.lineGrid.fixedLineCount > 0
                             ? Math.max(1, Math.min(30, Math.round(draft.lineGrid.fixedLineCount)))
                             : answerLineCount(draft);
                           draft.lineGrid = {
@@ -1011,7 +1013,9 @@ export function SubjectiveEditor({
                       };
                       if (!wasOn && enabled) {
                         draft.kind = "lined_answer";
-                        const count = draft.lineGrid.fixedLineCount && draft.lineGrid.fixedLineCount > 0
+                        const count = typeof draft.lineGrid.fixedLineCount === "number"
+                          && Number.isFinite(draft.lineGrid.fixedLineCount)
+                          && draft.lineGrid.fixedLineCount > 0
                           ? Math.max(1, Math.min(30, Math.round(draft.lineGrid.fixedLineCount)))
                           : answerLineCount(draft);
                         draft.lineGrid = { ...draft.lineGrid, fixedLineCount: count };
@@ -1056,7 +1060,9 @@ export function SubjectiveEditor({
                             onChange={(event) => updateQuestion(question.id, (draft) => {
                               if (!draft.lineGrid) return;
                               const sp = Math.max(5, Math.min(16, Number(event.target.value) || 8));
-                              const count = draft.lineGrid.fixedLineCount && draft.lineGrid.fixedLineCount > 0
+                              const count = typeof draft.lineGrid.fixedLineCount === "number"
+                                && Number.isFinite(draft.lineGrid.fixedLineCount)
+                                && draft.lineGrid.fixedLineCount > 0
                                 ? Math.max(1, Math.min(30, Math.round(draft.lineGrid.fixedLineCount)))
                                 : answerLineCount(draft);
                               draft.lineGrid = { ...draft.lineGrid, lineSpacingMm: sp, fixedLineCount: count };

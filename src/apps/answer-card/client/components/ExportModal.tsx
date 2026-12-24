@@ -166,11 +166,11 @@ export function ExportModal({ examId, examName, classId, classes, onClose }: Pro
       .then((data) => {
         if (cancelled) return;
         const list = (Array.isArray(data) ? data : [])
-          .filter((c) => typeof c.classId === "number" && c.classId > 0)
+          .filter((c) => typeof c.classId === "number" && Number.isInteger(c.classId) && c.classId >= 0)
           .map((c) => ({
             id: c.classId,
-            name: c.className,
-            grade_name: c.gradeName ?? undefined,
+            name: c.classId === 0 ? "未分班" : c.className,
+            grade_name: c.classId === 0 ? undefined : (c.gradeName ?? undefined),
           }));
         setExamClasses(list);
       })
@@ -215,15 +215,24 @@ export function ExportModal({ examId, examName, classId, classes, onClose }: Pro
     });
   }, [examClasses, classes, selectedClassId]);
 
+  const regularClassOptions = useMemo(
+    () => classOptions.filter((c) => c.id > 0),
+    [classOptions]
+  );
+  const unassignedOption = useMemo(
+    () => classOptions.find((c) => c.id === 0) ?? null,
+    [classOptions]
+  );
+
   const classGroups = useMemo(() => {
     const m = new Map<string, ExportClassOption[]>();
-    for (const c of classOptions) {
+    for (const c of regularClassOptions) {
       const g = c.grade_name || "无年级";
       if (!m.has(g)) m.set(g, []);
       m.get(g)!.push(c);
     }
     return Array.from(m.entries());
-  }, [classOptions]);
+  }, [regularClassOptions]);
 
   const unselected = allColumns.filter((c) => !selected.includes(c.id));
 
@@ -390,9 +399,12 @@ export function ExportModal({ examId, examName, classId, classes, onClose }: Pro
                             ))}
                           </SelectGroup>
                         ))
-                      : classOptions.map((c) => (
+                      : regularClassOptions.map((c) => (
                           <SelectItem key={c.id} value={String(c.id)}>{c.name}</SelectItem>
                         ))}
+                    {unassignedOption && (
+                      <SelectItem value="0">{unassignedOption.name}</SelectItem>
+                    )}
                   </SelectContent>
                 </Select>
               </div>

@@ -467,7 +467,14 @@ section("2. Excel 工作表名清洗与去重");
       `单班导出含 ASCII 回退与单 Sheet「1班」（sheets=${JSON.stringify(singleWb.SheetNames)}）`
     );
 
-    // 4c. 指定 classId=0（仅导未分班）
+    // 4c. /api/analysis/exams/:examId/classes 应包含未分班（classId=0），且指定 classId=0 可单表导出未分班
+    const examClassesResp = await fetch(`${base}/api/analysis/exams/${examId}/classes`, { headers: adminHeaders });
+    const examClassesBody = await examClassesResp.json() as Array<{ classId: number; className: string }>;
+    ok(
+      examClassesResp.status === 200 && examClassesBody.some((c) => c.classId === 0),
+      `考试班级接口在存在无班级考生时返回 classId=0 选项（实际 ${JSON.stringify(examClassesBody.map((c) => c.classId))}）`
+    );
+
     const unassignedResp = await fetch(`${base}/api/export/exams/${examId}/scores`, {
       method: "POST", headers: adminHeaders,
       body: JSON.stringify({ examId, classId: 0, columns: ["studentName", "totalScore"], sideTableN: 1, gapCols: 1 }),
