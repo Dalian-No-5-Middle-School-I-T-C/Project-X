@@ -61,30 +61,25 @@ export async function recomputeExamRankings(db: DbAdapter, examId: number): Prom
     (row, rank) => ranks.set(row.id, rank)
   );
 
-  // 单条 CASE WHEN 批量更新，避免每名学生一次 UPDATE；两方言均支持绑定参数。
-  // 绑定参数必须按 SQL 的消费顺序成组排列：先全部 (id, rank)，再全部 (id, percentile)，
-  // 最后 WHERE IN 的 id。交错排列会让第二组 CASE 吃进错位的值。
-  const rankCases: string[] = [];
-  const percentileCases: string[] = [];
-  const rankParams: unknown[] = [];
-  const percentileParams: unknown[] = [];
-  const ids: number[] = [];
-  for (const student of allStudents) {
-    const rank = ranks.get(student.id) ?? 1;
-    rankCases.push("WHEN ? THEN ?");
-    percentileCases.push("WHEN ? THEN ?");
-    rankParams.push(student.id, rank);
-    percentileParams.push(student.id, rankPercentile(rank, n));
-    ids.push(student.id);
-  }
-  const params = [...rankParams, ...percentileParams, ...ids];
-  await db.run(
-    `UPDATE student_scores
-     SET \`rank\` = CASE id ${rankCases.join(" ")} ELSE \`rank\` END,
-         percentile = CASE id ${percentileCases.join(" ")} ELSE percentile END
-     WHERE id IN (${ids.map(() => "?").join(",")})`,
-    ...params
-  );
+  // 每人五个绑定参数。先算全场名次，再在同一事务内分页写回。
+  const batchSize = 500;
+  const writeRanks = async (tx: DbAdapter) => {
+    for (let start = 0; start < n; start += batchSize) {
+      const ids = allStudents.slice(start, start + batchSize).map(row => row.id);
+      const cases = ids.map(() => "WHEN ? THEN ?").join(" ");
+      await tx.run(
+        `UPDATE student_scores
+         SET \`rank\` = CASE id ${cases} ELSE \`rank\` END,
+             percentile = CASE id ${cases} ELSE percentile END
+         WHERE id IN (${ids.map(() => "?").join(",")})`,
+        ...ids.flatMap(id => [id, ranks.get(id)!]),
+        ...ids.flatMap(id => [id, rankPercentile(ranks.get(id)!, n)]),
+        ...ids
+      );
+    }
+  };
+  if (n <= batchSize || db.transactionBound || db.hasOpenTransaction?.()) await writeRanks(db);
+  else await db.transaction(writeRanks);
 
   let assignedScoresRecalculated = true;
   let assignedScoreError: string | undefined;

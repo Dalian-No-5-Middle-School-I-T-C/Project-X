@@ -135,8 +135,14 @@ router.get("/exam-groups/:id", requirePerm(PERMISSIONS.EXAM_READ), async (req: R
       return;
     }
     const members = (await db.all(
-      `SELECT egm.id, egm.exam_id, egm.sort_order, egm.track_type, e.name as exam_name, e.subject, e.card_id
-       FROM exam_group_members egm JOIN exams e ON e.id = egm.exam_id
+      `SELECT egm.id, egm.exam_id, egm.sort_order, egm.track_type,
+              e.name as exam_name, e.subject, e.card_id, e.status,
+              ac.title as card_title, ac.sided as card_sided, ac.exam_date,
+              (SELECT COUNT(*) FROM exam_participants ep WHERE ep.exam_id = e.id) as participant_count,
+              (SELECT COUNT(*) FROM student_scores ss WHERE ss.exam_id = e.id) as graded_count
+       FROM exam_group_members egm
+       JOIN exams e ON e.id = egm.exam_id
+       LEFT JOIN answer_cards ac ON ac.id = e.card_id
        WHERE egm.group_id = ? AND ${EXAM_NOT_SOFT_DELETED_SQL}
        ORDER BY egm.sort_order, egm.id`, groupId
     )) as any[];
@@ -146,7 +152,21 @@ router.get("/exam-groups/:id", requirePerm(PERMISSIONS.EXAM_READ), async (req: R
       total_score_mode: group.total_score_mode, only_full_participants: group.only_full_participants,
       created_by: group.created_by, created_at: group.created_at, updated_at: group.updated_at,
       memberTracks: Object.fromEntries(members.map((m: any) => [String(m.exam_id), m.track_type || "common"])),
-      members: members.map((m: any) => ({ id: m.id, examId: m.exam_id, examName: m.exam_name, subject: m.subject, cardId: m.card_id ?? null, sortOrder: m.sort_order, trackType: m.track_type || "common" })),
+      members: members.map((m: any) => ({
+        id: m.id,
+        examId: m.exam_id,
+        examName: m.exam_name,
+        subject: m.subject,
+        cardId: m.card_id ?? null,
+        cardTitle: m.card_title ?? null,
+        cardSided: m.card_sided ?? null,
+        examDate: m.exam_date ?? null,
+        status: m.status ?? null,
+        participantCount: Number(m.participant_count ?? 0),
+        gradedCount: Number(m.graded_count ?? 0),
+        sortOrder: m.sort_order,
+        trackType: m.track_type || "common",
+      })),
     });
   } catch (e: any) {
     res.status(500).json({ message: e.message || "获取大考详情失败" });
@@ -166,21 +186,48 @@ router.get("/classes/grades", requirePerm(PERMISSIONS.EXAM_READ), async (_req: R
 // GET /api/scanner/sync/exams
 router.get("/exams", requirePerm(PERMISSIONS.EXAM_READ), async (req: Request, res: Response) => {
   try {
-    // Scanner Key 直通全量；JWT 复用业务可见范围（与 /api/exams 一致）
-    if ((req as any).isApiClient) {
-      const db = getMysqlDb();
-      const rows = (await db.all(`SELECT * FROM exams e WHERE ${EXAM_NOT_SOFT_DELETED_SQL} ORDER BY e.created_at DESC LIMIT 200`)) as any[];
-      res.json(rows);
-      return;
+    const db = getMysqlDb();
+    let visibleIds: number[] | null = null;
+    if (!(req as any).isApiClient) {
+      visibleIds = await getVisibleExamIds((req as any).user);
+      if (visibleIds !== null && visibleIds.length === 0) { res.json([]); return; }
     }
-    const visibleIds = await getVisibleExamIds((req as any).user);
-    if (visibleIds !== null && visibleIds.length === 0) { res.json([]); return; }
-    const examRepo = new ExamRepository();
-    const rows = await examRepo.listExams(visibleIds !== null ? { examIds: visibleIds } as any : {});
-    // listExams 已按保留策略过滤软删除（#246 auto_delete），此处仅剔除 null 行
-    const softRows = rows.filter((r: any) => r != null);
-    // 统一截断 200
-    res.json(softRows.slice(0, 200));
+
+    const whereParts: string[] = [EXAM_NOT_SOFT_DELETED_SQL];
+    const params: any[] = [];
+    if (visibleIds !== null) {
+      whereParts.push(`e.id IN (${visibleIds.map(() => "?").join(",")})`);
+      params.push(...visibleIds);
+    }
+
+    const rows = (await db.all(
+      `SELECT e.id, e.name, e.card_id, e.grade_id, e.class_id, e.subject, e.status,
+              e.score_published, e.exam_mode, e.created_at, e.updated_at,
+              g.name AS grade_name,
+              c.name AS class_name,
+              ac.title AS card_title,
+              ac.sided AS card_sided,
+              COALESCE(ac.exam_date, date(e.created_at)) AS exam_date,
+              (SELECT COUNT(*) FROM exam_participants ep WHERE ep.exam_id = e.id) AS participant_count,
+              (SELECT COUNT(*) FROM student_scores ss WHERE ss.exam_id = e.id) AS graded_count
+       FROM exams e
+       LEFT JOIN grades g ON g.id = e.grade_id
+       LEFT JOIN classes c ON c.id = e.class_id
+       LEFT JOIN answer_cards ac ON ac.id = e.card_id
+       WHERE ${whereParts.join(" AND ")}
+       ORDER BY e.created_at DESC, e.id DESC
+       LIMIT 500`,
+      ...params
+    )) as any[];
+
+    res.json(rows.map((r) => ({
+      ...r,
+      id: Number(r.id),
+      grade_id: r.grade_id == null ? null : Number(r.grade_id),
+      class_id: r.class_id == null ? null : Number(r.class_id),
+      participant_count: Number(r.participant_count ?? 0),
+      graded_count: Number(r.graded_count ?? 0),
+    })));
   } catch (e: any) {
     res.status(500).json({ message: e.message || "获取考试失败" });
   }

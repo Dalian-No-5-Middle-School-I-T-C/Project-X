@@ -5,12 +5,27 @@ import { cropQuestionNumbers, isInsideDir } from "./AnswerBlockCropService";
 import { getMysqlDb } from "../db";
 import type { DbAdapter } from "../db";
 import { getBlockConfig, loadHalfPointRule } from "./BlockGradingConfigService";
-import type { ArbitratorCandidate, ReviewImage } from "../../shared/types";
+import type { ArbitratorCandidate, BodyBlock, ReviewImage } from "../../shared/types";
 import type { ArbitrationDisputeItem, ArbitrationQuestionRule } from "../../shared/arbitration";
 import { objectiveQuestionDefinitions } from "../../shared/grading";
 import type { ScanBatchPage } from "../../shared/scanPages";
 import { CardRepository } from "../repositories/CardRepository";
 import { dataDir } from "../../apps/answer-card/server/storage";
+
+/** 争议清单和最终写分共用题块满分。零分小空只展示作答，缺失定义的老卷另查历史分。 */
+export function arbitrationMaxScores(block?: BodyBlock): Map<number, number> {
+  const scores = new Map<number, number>();
+  if (block?.type === "objective") {
+    for (const q of objectiveQuestionDefinitions(block)) scores.set(q.questionNumber, q.score);
+  } else if (block?.type === "subjective") {
+    for (const q of block.questions) scores.set(Number(q.number), q.score);
+  }
+  return scores;
+}
+
+export function arbitrationQuestionNumbers(raw: string | Array<number | string> | null, scores: ReadonlyMap<number, number>) {
+  return cropQuestionNumbers(raw).filter(number => scores.get(number) !== 0);
+}
 
 /**
  * 争议检测结果
@@ -221,9 +236,11 @@ async function originalPageRows(db: DbAdapter, cropId: string): Promise<Arbitrat
   const block = await db.get<{ block_kind: string }>(
     "SELECT block_kind FROM subjective_blocks WHERE card_id=? AND id=?", crop.card_id, crop.block_id
   );
-  if (block?.block_kind !== "essay") return [crop];
+  if (block?.block_kind !== "essay" && block?.block_kind !== "fill_blank") return [crop];
   const essays = await loadEssayReviews(db, Number(crop.exam_id), crop.block_id, Number(crop.student_id));
   const unit = essays.get(cropId);
+  // 普通填空题没有零分续图，沿用单张切图的原卷页范围。
+  if (!unit && block.block_kind === "fill_blank") return [crop];
   if (!unit || essayReviewIssue(unit, cropId)) return [];
   const ids = unit.images.map(image => image.id);
   if (!ids.length) return [];
@@ -387,21 +404,18 @@ export async function getDisputes(
     for (const user of users) reviewerNames.set(user.id, user.name || "评阅人");
   }
 
-  const cards = new Map<string, Map<number, number>>();
+  const cards = new Map<string, Map<string, Map<number, number>>>();
   for (const cardId of new Set(rows.map(row => row.card_id))) {
     const card = await new CardRepository(db).findById(cardId);
-    const definitions = new Map<number, number>();
-    if (card) for (const block of card.bodyBlocks) {
-      if (block.type === "objective") {
-        for (const question of objectiveQuestionDefinitions(block)) definitions.set(question.questionNumber, question.score);
-      } else {
-        for (const question of block.questions) definitions.set(Number(question.number), question.score);
-      }
-    }
-    cards.set(cardId, definitions);
+    cards.set(cardId, new Map(card?.bodyBlocks.map(block => [block.id, arbitrationMaxScores(block)])));
   }
+  const crops = rows.map(row => {
+    const definitions = cards.get(row.card_id)?.get(row.block_id) ?? new Map<number, number>();
+    const numbers = arbitrationQuestionNumbers(row.question_numbers, definitions);
+    return { row, definitions, numbers };
+  });
   const studentIds = [...new Set(rows.map(row => Number(row.student_id)))];
-  const questionNumbers = [...new Set(rows.flatMap(row => cropQuestionNumbers(row.question_numbers)))];
+  const questionNumbers = [...new Set(crops.flatMap(crop => crop.numbers))];
   const previousMax = new Map<string, number>();
   if (studentIds.length && questionNumbers.length) {
     const marks = await db.all<{ student_id: number; question_number: number; max_score: number }>(
@@ -412,7 +426,7 @@ export async function getDisputes(
     for (const mark of marks) previousMax.set(`${Number(mark.student_id)}:${Number(mark.question_number)}`, Number(mark.max_score));
   }
 
-  return Promise.all(rows.map(async row => {
+  return Promise.all(crops.map(async ({ row, definitions, numbers }) => {
     const essay = essays.get(row.crop_id);
     const issue = essayReviewIssue(essay, row.crop_id);
     const breakdown = breakdowns.get(row.crop_id) ?? [];
@@ -423,9 +437,7 @@ export async function getDisputes(
       score: Number(entry.score),
     }));
     const scoreDiff = scores.length >= 2 ? Math.max(...scores.map(s => s.score)) - Math.min(...scores.map(s => s.score)) : 0;
-    const numbers = cropQuestionNumbers(row.question_numbers);
     const step = halfPointRule(row.block_id) ? 0.5 : 1;
-    const definitions = cards.get(row.card_id) ?? new Map<number, number>();
     const questions: ArbitrationQuestionRule[] = numbers.map(number => ({
       number,
       maxScore: definitions.get(number) ?? previousMax.get(`${Number(row.student_id)}:${number}`) ?? 0,

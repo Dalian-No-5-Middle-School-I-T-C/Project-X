@@ -8,7 +8,7 @@ import type { DbAdapter } from "../db";
 import { blockCropsDir, safeId } from "../../apps/answer-card/server/storage";
 import type { AnswerBlockCrop, AnswerBlockCropSourceType, RecognitionBlockCrop, Rect, ReviewScoreBreakdownEntry } from "../../shared/types";
 import { loadHalfPointRule } from "./BlockGradingConfigService";
-import { loadReviewQuestionContracts } from "./ReviewQuestionContractService";
+import { contractForCrop, loadReviewQuestionContracts } from "./ReviewQuestionContractService";
 import { examClassPredicate } from "./examClassMemberships";
 import { REVIEW_AMENDMENT_WINDOW_MS } from "../../shared/reviewPoolLimits";
 
@@ -499,19 +499,17 @@ async function withQuestionScores(rows: CropRow[], examId: number, db: DbAdapter
 
   return rows.map((row) => {
     const crop = toAnswerBlockCrop(row);
-    const contract = contracts.get(row.block_id);
+    const contract = contractForCrop(contracts.get(row.block_id), crop.questionNumbers);
     crop.hasHalfPoint = hasHalfPoint(row.block_id);
-    crop.questionMaxScores = Object.fromEntries((contract?.questions ?? []).map((question) => [String(question.questionNumber), question.maxScore]));
-    const cropQuestionScores = crop.questionNumbers
-      .map((questionNumber) => crop.questionMaxScores?.[String(questionNumber)])
-      .filter((score): score is number => typeof score === "number");
-    crop.maxScore = cropQuestionScores.length ? cropQuestionScores.reduce((sum, score) => sum + score, 0) : crop.maxScore ?? 0;
+    crop.questionMaxScores = Object.fromEntries(contract.questions.map(q => [String(q.questionNumber), q.maxScore]));
+    crop.maxScore = contract.maxScore;
     crop.amendmentDeadline = amendmentDeadline(crop.scoreBreakdown);
 
-    const questionSet = new Set(crop.questionNumbers.map((item) => String(item)));
+
+    const visible = new Set(contract.questions.map(q => String(q.questionNumber)));
     const scores = row.student_id != null
       ? (scoresByStudent.get(row.student_id) ?? []).filter((score) =>
-          questionSet.has(String(score.question_number)) &&
+          visible.has(String(score.question_number)) && score.score != null &&
           (score.block_id == null || score.block_id === row.block_id)
         )
       : [];

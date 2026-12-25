@@ -1,4 +1,5 @@
 import { competitionRank } from "../../shared/ranking";
+import { roundScore } from "./rankingUpdate";
 
 export interface ExamGroupExportMember {
   exam_id: number;
@@ -44,11 +45,27 @@ export function selectExamGroupExportMembers(
   return { ok: true, examIds };
 }
 
-/**
- * Build the overview workbook from real score rows. Missing subjects stay blank
- * in subject columns, while totals use zero so partial participation remains
- * comparable with the group ranking endpoint.
- */
+type ClassScore = Pick<ExamGroupExportScore, "student_id" | "class_id" | "total_score">;
+
+/** 同一学生的第一条班级记录是展示班。该生参与全部所属班级的排名，只展示首选班名次。 */
+export function rankExportClasses(scores: ClassScore[]): Map<number, number> {
+  const displayClasses = new Map<number, number | null>();
+  const groups = new Map<number | null, ClassScore[]>();
+  for (const score of scores) {
+    if (!displayClasses.has(score.student_id)) displayClasses.set(score.student_id, score.class_id);
+    if (!groups.has(score.class_id)) groups.set(score.class_id, []);
+    groups.get(score.class_id)!.push(score);
+  }
+  const ranks = new Map<number, number>();
+  for (const [classId, group] of groups) {
+    group.sort((a, b) => b.total_score - a.total_score);
+    competitionRank(group, row => row.total_score, (row, rank) => {
+      if (displayClasses.get(row.student_id) === classId) ranks.set(row.student_id, rank);
+    });
+  }
+  return ranks;
+}
+
 /**
  * 同一科目在大考里可以有多场考试（如多次模考）；裸科目名会让表头与行键互相覆盖，
  * 后一场的分数顶掉前一场。重名时用考试名区分，考试名也重名时再补考试 ID。
@@ -83,22 +100,29 @@ export function buildExamGroupExportOverview(
   const studentMap = new Map<number, {
     number: string;
     name: string;
-    classId: number | null;
+    referenceExamId: number;
+    classIds: Set<number | null>;
     className: string;
     exams: Map<number, { raw: number; assigned: number | null }>;
   }>();
+  const subjectScores = new Map<number, ClassScore[]>();
   for (const score of scores) {
+    if (!subjectScores.has(score.exam_id)) subjectScores.set(score.exam_id, []);
+    subjectScores.get(score.exam_id)!.push(score);
     let student = studentMap.get(score.student_id);
     if (!student) {
       student = {
         number: score.student_number,
         name: score.name,
-        classId: score.class_id,
+        referenceExamId: score.exam_id,
+        classIds: new Set(),
         className: score.class_name || "未知班级",
         exams: new Map(),
       };
       studentMap.set(score.student_id, student);
     }
+    // 与大考排行榜一致，总分班排取该生首场参考考试的班级快照。
+    if (score.exam_id === student.referenceExamId) student.classIds.add(score.class_id);
     student.exams.set(score.exam_id, { raw: score.total_score, assigned: score.assigned_score });
   }
 
@@ -111,8 +135,10 @@ export function buildExamGroupExportOverview(
   }
 
   const rows: ExamGroupExportRows = [];
-  const rowClassIds = new Map<ExamGroupExportRows[number], number | null>();
-  for (const student of studentMap.values()) {
+  const rowStudentIds = new Map<ExamGroupExportRows[number], number>();
+  const totalKey = totalScoreMode === "assigned" ? "赋分总分" : "原始总分";
+  const totalScores: ClassScore[] = [];
+  for (const [studentId, student] of studentMap) {
     let totalRaw = 0;
     let totalAssigned = 0;
     const row: Record<string, string | number> = {
@@ -141,28 +167,21 @@ export function buildExamGroupExportOverview(
       row[`${subject}年排`] = "";
       row[`${subject}班排`] = "";
     }
-    row["原始总分"] = totalRaw;
-    row["赋分总分"] = totalAssigned;
+    row["原始总分"] = roundScore(totalRaw);
+    row["赋分总分"] = roundScore(totalAssigned);
     rows.push(row);
-    rowClassIds.set(row, student.classId);
+    rowStudentIds.set(row, studentId);
+    for (const classId of student.classIds) {
+      totalScores.push({ student_id: studentId, class_id: classId, total_score: Number(row[totalKey]) });
+    }
   }
 
-  const totalKey = totalScoreMode === "assigned" ? "赋分总分" : "原始总分";
+  const totalRanks = rankExportClasses(totalScores);
   rows.sort((a, b) => Number(b[totalKey]) - Number(a[totalKey]));
   competitionRank(rows, (row) => Number(row[totalKey]), (row, rank) => {
     row["总分年排"] = rank;
-    row["总分班排"] = "";
+    row["总分班排"] = totalRanks.get(rowStudentIds.get(row)!) ?? "";
   });
-
-  const classGroups = new Map<number | null, ExamGroupExportRows>();
-  for (const row of rows) {
-    const key = rowClassIds.get(row) ?? null;
-    if (!classGroups.has(key)) classGroups.set(key, []);
-    classGroups.get(key)!.push(row);
-  }
-  for (const group of classGroups.values()) {
-    competitionRank(group, (row) => Number(row[totalKey]), (row, rank) => { row["总分班排"] = rank; });
-  }
 
   for (const member of members) {
     const subject = subjectLabelOf(member);
@@ -173,15 +192,8 @@ export function buildExamGroupExportOverview(
     withScore.sort((a, b) => Number(b[rawKey]) - Number(a[rawKey]));
     competitionRank(withScore, (row) => Number(row[rawKey]), (row, rank) => { row[gradeKey] = rank; });
 
-    const subjectClasses = new Map<number | null, ExamGroupExportRows>();
-    for (const row of withScore) {
-      const key = rowClassIds.get(row) ?? null;
-      if (!subjectClasses.has(key)) subjectClasses.set(key, []);
-      subjectClasses.get(key)!.push(row);
-    }
-    for (const group of subjectClasses.values()) {
-      competitionRank(group, (row) => Number(row[rawKey]), (row, rank) => { row[classKey] = rank; });
-    }
+    const subjectRanks = rankExportClasses(subjectScores.get(member.exam_id) ?? []);
+    for (const row of withScore) row[classKey] = subjectRanks.get(rowStudentIds.get(row)!) ?? "";
   }
 
   return { headers, rows };

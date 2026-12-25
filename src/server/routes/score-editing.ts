@@ -22,7 +22,7 @@ import { recomputeExamRankings, roundScore } from "../services/rankingUpdate";
 import { analysisCache } from "../services/analysisCache";
 import { resolveReviewConfidenceThreshold } from "../services/userSettings";
 import {
-  requireExamAccess,
+  requireExamAccess, validateExamIdsAccess,
   makeViewPermissionGate,
   requirePermissionCompat,
   requireWholeExamGradingAccess,
@@ -282,8 +282,8 @@ router.get(
     FROM objective_recognitions orr
     JOIN scan_records sr ON sr.id = orr.record_id
     JOIN scan_batches sb ON sb.id = sr.batch_id
-    WHERE sb.exam_id = ? AND sr.student_id = ?
-    ORDER BY orr.confidence DESC
+    WHERE sb.exam_id = ? AND sr.student_id = ? AND orr.selected_options IS NOT NULL
+    ORDER BY orr.confidence DESC, orr.id DESC
   `, examId, studentId) as any[];
 
   for (const r of recognitionRows) {
@@ -761,7 +761,7 @@ router.get("/:examId/answers", requireExamAccess, async (req: Request, res: Resp
     }
   }
 
-  res.json({ examId, examName: exam.name, cardId: exam.card_id, questions, sided: card.sided ?? "double" });
+  res.json({ examId, examName: exam.name, cardId: exam.card_id, revision: card.revision, questions, sided: card.sided ?? "double" });
 });
 
 // ── 修改答案并自动重算所有学生分数 ────────────────
@@ -791,7 +791,7 @@ router.put(
   }
   // 校验题号键为数字、值为字符串数组，防止非法键/值进入答案重写
   for (const [key, val] of answerEntries) {
-    if (!/^\d+$/.test(key)) {
+    if (!/^[1-9]\d*$/.test(key)) {
       res.status(400).json({ message: `题号非法: ${key}` });
       return;
     }
@@ -813,10 +813,24 @@ router.put(
   const card = await cardRepo.findById(exam.card_id);
   if (!card) { res.status(404).json({ message: "答题卡数据不存在" }); return; }
 
+  // 单场旧客户端可直接提交。预览和确认必须沿用打开编辑页时的同一张卡、同一版答案。
+  const hasVersion = req.body.cardId !== undefined || req.body.revision !== undefined;
+  if ((hasVersion || req.body.previewOnly === true || req.body.confirmedExamIds !== undefined)
+      && (req.body.cardId !== card.id || req.body.revision !== card.revision)) {
+    res.status(409).json({ message: "答题卡或标准答案已变化，请刷新后重新核对" });
+    return;
+  }
+
   const definitions = objectiveDefinitions(card);
   for (const [key] of answerEntries) {
-    if (!definitions.has(Number(key))) {
+    const definition = definitions.get(Number(key))?.definition;
+    if (!definition) {
       res.status(400).json({ message: `题号 ${key} 不在当前答题卡的客观题范围内` });
+      return;
+    }
+    const options = answerUpdates[key];
+    if (!options.length || canonicalAnswer(options, definition.optionCount, definition.mode).length !== options.length) {
+      res.status(400).json({ message: `第 ${key} 题答案不能为空、重复或越界，单选题只能选一项` });
       return;
     }
   }
@@ -835,7 +849,7 @@ router.put(
         const key = String(q.questionNumber);
         if (!(key in answerUpdates)) continue;
         const target = definitions.get(q.questionNumber)!;
-        const oldAnswer = canonicalAnswer(q.answerKey ?? [], target.definition.optionCount, target.definition.mode);
+        const oldAnswer = canonicalAnswer(target.definition.answerKey ?? [], target.definition.optionCount, target.definition.mode);
         const newAnswer = canonicalAnswer(answerUpdates[key], target.definition.optionCount, target.definition.mode);
         if (!sameAnswer(oldAnswer, newAnswer)) {
           changedQuestions.set(q.questionNumber, {
@@ -843,6 +857,7 @@ router.put(
           });
         }
         q.answerKey = newAnswer;
+        (block.answerKey ??= {})[q.questionNumber] = newAnswer;
       }
     } else {
       for (const key of Object.keys(answerUpdates)) {
@@ -865,136 +880,187 @@ router.put(
     return;
   }
 
+  // 软删除可以恢复，不能让恢复后的旧成绩对应新版答案。锁定时也要复查归档状态。
+  type LinkedExam = { id: number; name: string; deleted: number | null };
+  const scopeSql = `SELECT e.id, e.name, a.is_deleted AS deleted FROM exams e
+    LEFT JOIN exam_archives a ON a.exam_id = e.id AND a.is_deleted = 1
+    WHERE e.card_id = ? ORDER BY e.id`;
+  const linked = await db.all<LinkedExam>(scopeSql, card.id);
+  const affected = linked.map(({ id, name }) => ({ id, name }));
+  const ids = affected.map(row => Number(row.id));
+  if (!ids.includes(examId)) { res.status(409).json({ message: "考试用卡已变更，请刷新" }); return; }
+  if (ids.length > 1) {
+    if (!await validateExamIdsAccess(req, res, ids)) return;
+    for (const id of ids) {
+      let allowed = false;
+      await requireWholeExamGradingAccessForExam(req, res, () => { allowed = true; }, id);
+      if (!allowed) return;
+    }
+  }
+  if (linked.some(row => row.deleted != null)) {
+    res.status(409).json({ message: "这张答题卡还有考试在回收站，请联系管理员恢复后再修改答案" });
+    return;
+  }
+  if (req.body.previewOnly === true) {
+    res.json({ affected, revision: card.revision });
+    return;
+  }
+  if ((ids.length > 1 || req.body.confirmedExamIds !== undefined) && JSON.stringify(req.body.confirmedExamIds) !== JSON.stringify(ids)) {
+    res.status(409).json({ message: "请重新预览并确认共用答题卡的全部考试" });
+    return;
+  }
   let updatedCount = 0;
   const confidenceThreshold = await resolveReviewConfidenceThreshold(req.user?.id);
-  let assignedScoreWarning: string | undefined;
-  await db.transaction(async (tx) => {
-    await cardRepo.updateCardInTx(card, tx);
-
-    for (const [questionNumber, changed] of changedQuestions) {
-      await tx.run(
-        `INSERT INTO answer_overrides (exam_id, card_id, question_number, score_type, override_type, old_value, new_value, created_by, created_at)
-         VALUES (?, ?, ?, 'objective', 'answer', ?, ?, ?, ?)`,
-        examId, exam.card_id, questionNumber,
-        JSON.stringify(changed.oldAnswer), JSON.stringify(changed.newAnswer), userId, now
-      );
+  const assignedScoreWarnings: Array<{ examId: number; error: string }> = [];
+  const committed = await db.transaction(async (tx) => {
+    const lock = tx.dialect === "mariadb" ? " FOR UPDATE" : "";
+    const locked = await tx.all<LinkedExam>(scopeSql + lock, card.id);
+    const current = await tx.get<{ revision: number }>("SELECT revision FROM answer_cards WHERE id = ?" + lock, card.id);
+    if (locked.some(row => row.deleted != null) || JSON.stringify(locked.map(row => Number(row.id))) !== JSON.stringify(ids) || current?.revision !== card.revision) {
+      return false;
     }
-
-    const students = await tx.all("SELECT student_id FROM student_scores WHERE exam_id = ?", examId) as Array<{ student_id: number }>;
-    for (const { student_id: studentId } of students) {
-      const optionRows = await tx.all(`
-        SELECT question_number, selected_options
-        FROM question_scores
-        WHERE exam_id = ? AND student_id = ? AND score_type = 'objective' AND selected_options IS NOT NULL
-      `, examId, studentId) as any[];
-      const recognitionMap = new Map<number, { selectedOptions: string[]; confidence: number }>();
-      for (const row of optionRows) {
-        let options: string[] = [];
-        try { options = row.selected_options ? JSON.parse(row.selected_options) : []; } catch { options = []; }
-        recognitionMap.set(row.question_number, { selectedOptions: options, confidence: 1 });
+    await cardRepo.updateCardInTx(card, tx);
+    for (const examId of ids) {
+      for (const [questionNumber, changed] of changedQuestions) {
+        await tx.run(
+          `INSERT INTO answer_overrides (exam_id, card_id, question_number, score_type, override_type, old_value, new_value, created_by, created_at)
+           VALUES (?, ?, ?, 'objective', 'answer', ?, ?, ?, ?)`,
+          examId, exam.card_id, questionNumber,
+          JSON.stringify(changed.oldAnswer), JSON.stringify(changed.newAnswer), userId, now
+        );
       }
 
-      if (recognitionMap.size === 0) {
-        const recognitionRows = await tx.all(`
-          SELECT orr.question_number, orr.selected_options, orr.confidence
-          FROM objective_recognitions orr
-          JOIN scan_records sr ON sr.id = orr.record_id
-          JOIN scan_batches sb ON sb.id = sr.batch_id
-          WHERE sb.exam_id = ? AND sr.student_id = ?
-          ORDER BY orr.confidence DESC
+      const students = await tx.all("SELECT student_id FROM student_scores WHERE exam_id = ?", examId) as Array<{ student_id: number }>;
+      for (const { student_id: studentId } of students) {
+        const optionRows = await tx.all(`
+          SELECT question_number, selected_options
+          FROM question_scores
+          WHERE exam_id = ? AND student_id = ? AND score_type = 'objective' AND selected_options IS NOT NULL
         `, examId, studentId) as any[];
-        for (const row of recognitionRows) {
-          const existing = recognitionMap.get(row.question_number);
-          if (!existing || row.confidence > existing.confidence) {
+        const recognitionMap = new Map<number, { selectedOptions: string[]; confidence: number }>();
+        for (const row of optionRows) {
+          let options: string[] = [];
+          try { options = row.selected_options ? JSON.parse(row.selected_options) : []; } catch { options = []; }
+          recognitionMap.set(row.question_number, { selectedOptions: options, confidence: 1 });
+        }
+
+        // NULL 才需要历史识别兜底。明确保存的 [] 表示空选，不能被旧扫描覆盖。
+        const missing = [...changedQuestions.keys()].filter(number => !recognitionMap.has(number));
+        if (missing.length) {
+          const recognitionRows = await tx.all(`
+            SELECT orr.question_number, orr.selected_options, orr.confidence
+            FROM objective_recognitions orr
+            JOIN scan_records sr ON sr.id = orr.record_id
+            JOIN scan_batches sb ON sb.id = sr.batch_id
+            WHERE sb.exam_id = ? AND sr.student_id = ?
+              AND orr.selected_options IS NOT NULL
+              AND orr.question_number IN (${missing.map(() => "?").join(",")})
+            ORDER BY orr.confidence DESC, orr.id DESC
+          `, examId, studentId, ...missing) as Array<{ question_number: number; selected_options: string | null; confidence: number }>;
+          for (const row of recognitionRows) {
+            if (recognitionMap.has(row.question_number)) continue;
             recognitionMap.set(row.question_number, {
               selectedOptions: row.selected_options ? JSON.parse(row.selected_options) : [],
               confidence: row.confidence
             });
           }
         }
-      }
 
-      for (const [questionNumber, changed] of changedQuestions) {
-        const existing = await tx.get(
-          `SELECT id, score, max_score, selected_options, manually_modified
-           FROM question_scores
-           WHERE exam_id = ? AND student_id = ? AND question_number = ? AND score_type = 'objective'`,
-          examId, studentId, questionNumber
-        ) as { id: number; score: number; max_score: number; selected_options: string | null; manually_modified: number } | undefined;
-        let selectedOptions = recognitionMap.get(questionNumber)?.selectedOptions ?? [];
-        if (existing?.selected_options != null) {
-          try { selectedOptions = JSON.parse(existing.selected_options); } catch { selectedOptions = []; }
-        }
-        const recognition = recognitionMap.get(questionNumber);
-        const grade = gradeObjectiveQuestion(card, {
-          questionNumber,
-          selectedOptions,
-          confidence: recognition?.confidence ?? 1,
-        } as ObjectiveRecognitionQuestion, confidenceThreshold);
+        for (const [questionNumber, changed] of changedQuestions) {
+          const existing = await tx.get(
+            `SELECT id, score, max_score, selected_options, manually_modified
+             FROM question_scores
+             WHERE exam_id = ? AND student_id = ? AND question_number = ? AND score_type = 'objective'`,
+            examId, studentId, questionNumber
+          ) as { id: number; score: number; max_score: number; selected_options: string | null; manually_modified: number } | undefined;
+          let selectedOptions = recognitionMap.get(questionNumber)?.selectedOptions ?? [];
+          if (existing?.selected_options != null) {
+            try { selectedOptions = JSON.parse(existing.selected_options); } catch { selectedOptions = []; }
+          }
+          const recognition = recognitionMap.get(questionNumber);
+          const grade = gradeObjectiveQuestion(card, {
+            questionNumber,
+            selectedOptions,
+            confidence: recognition?.confidence ?? 1,
+          } as ObjectiveRecognitionQuestion, confidenceThreshold);
 
-        if (existing) {
+          if (existing) {
+            await tx.run(
+              `UPDATE question_scores SET score = ?, max_score = ?, manually_modified = 0, modified_by = ?, modified_at = ?,
+                 selected_options = COALESCE(selected_options, ?)
+               WHERE id = ?`,
+              grade.score, grade.maxScore, userId, now, recognition ? JSON.stringify(selectedOptions) : null, existing.id
+            );
+          } else {
+            await tx.run(
+              `INSERT INTO question_scores
+               (exam_id, student_id, question_number, question_id, block_id, score, max_score, score_type,
+                manually_modified, modified_by, modified_at, selected_options)
+               VALUES (?, ?, ?, NULL, ?, ?, ?, 'objective', 0, ?, ?, ?)`,
+              examId, studentId, questionNumber, changed.blockId, grade.score, grade.maxScore,
+              userId, now, JSON.stringify(selectedOptions)
+            );
+          }
+
           await tx.run(
-            `UPDATE question_scores SET score = ?, max_score = ?, manually_modified = 0, modified_by = ?, modified_at = ?
-             WHERE id = ?`,
-            grade.score, grade.maxScore, userId, now, existing.id
-          );
-        } else {
-          await tx.run(
-            `INSERT INTO question_scores
-             (exam_id, student_id, question_number, question_id, block_id, score, max_score, score_type,
-              manually_modified, modified_by, modified_at, selected_options)
-             VALUES (?, ?, ?, NULL, ?, ?, ?, 'objective', 0, ?, ?, ?)`,
-            examId, studentId, questionNumber, changed.blockId, grade.score, grade.maxScore,
-            userId, now, JSON.stringify(selectedOptions)
+            `INSERT INTO answer_overrides
+             (exam_id, card_id, question_number, score_type, override_type, old_value, new_value, created_by, created_at)
+             VALUES (?, ?, ?, 'objective', 'score', ?, ?, ?, ?)`,
+            examId, exam.card_id, questionNumber,
+            JSON.stringify(existing?.score ?? null), JSON.stringify(grade.score), userId, now
           );
         }
 
-        await tx.run(
-          `INSERT INTO answer_overrides
-           (exam_id, card_id, question_number, score_type, override_type, old_value, new_value, created_by, created_at)
-           VALUES (?, ?, ?, 'objective', 'score', ?, ?, ?, ?)`,
-          examId, exam.card_id, questionNumber,
-          JSON.stringify(existing?.score ?? null), JSON.stringify(grade.score), userId, now
-        );
+        const rows = await tx.all(
+          "SELECT score, score_type FROM question_scores WHERE exam_id = ? AND student_id = ?",
+          examId, studentId
+        ) as Array<{ score: number | null; score_type: string }>;
+        let objectiveScore = 0;
+        let subjectiveScore = 0;
+        for (const row of rows) {
+          if (row.score_type === "objective") objectiveScore += Number(row.score ?? 0);
+          else subjectiveScore += Number(row.score ?? 0);
+        }
+        objectiveScore = roundScore(objectiveScore);
+        subjectiveScore = roundScore(subjectiveScore);
+        await tx.run(`
+          UPDATE student_scores SET objective_score = ?, subjective_score = ?, total_score = ?,
+            modified_by = ?, modified_at = ?
+          WHERE exam_id = ? AND student_id = ?
+        `, objectiveScore, subjectiveScore, roundScore(objectiveScore + subjectiveScore),
+          userId, now, examId, studentId);
+        updatedCount += 1;
       }
 
-      const rows = await tx.all(
-        "SELECT score, score_type FROM question_scores WHERE exam_id = ? AND student_id = ?",
-        examId, studentId
-      ) as Array<{ score: number | null; score_type: string }>;
-      let objectiveScore = 0;
-      let subjectiveScore = 0;
-      for (const row of rows) {
-        if (row.score_type === "objective") objectiveScore += Number(row.score ?? 0);
-        else subjectiveScore += Number(row.score ?? 0);
+      if (students.length > 0) {
+        const recalc = await recomputeExamRankings(tx, examId);
+        if (recalc.assignedScoresRecalculated === false) {
+          assignedScoreWarnings.push({ examId, error: recalc.assignedScoreError || "赋分重算失败" });
+        }
+        await markScoreMutated(tx, examId, userId, "answer_edit");
       }
-      objectiveScore = roundScore(objectiveScore);
-      subjectiveScore = roundScore(subjectiveScore);
-      await tx.run(`
-        UPDATE student_scores SET objective_score = ?, subjective_score = ?, total_score = ?,
-          modified_by = ?, modified_at = ?
-        WHERE exam_id = ? AND student_id = ?
-      `, objectiveScore, subjectiveScore, roundScore(objectiveScore + subjectiveScore),
-        userId, now, examId, studentId);
-      updatedCount += 1;
     }
-
-    if (updatedCount > 0) {
-      const recalc = await recomputeExamRankings(tx, examId);
-      if (recalc.assignedScoresRecalculated === false) {
-        assignedScoreWarning = recalc.assignedScoreError;
-      }
-      await markScoreMutated(tx, examId, userId, "answer_edit");
-    }
+    return true;
   });
 
-  if (updatedCount > 0) analysisCache.invalidateExam(examId);
+  if (!committed) { res.status(409).json({ message: "答题卡或关联考试已变化，请刷新后重试" }); return; }
+  for (const id of ids) analysisCache.invalidateExam(id);
 
+  const assignedScoreWarning = assignedScoreWarnings.length === 1
+    ? assignedScoreWarnings[0].error
+    : assignedScoreWarnings.length > 1
+      ? assignedScoreWarnings.map(item => `考试 #${item.examId}: ${item.error}`).join("；")
+      : undefined;
   res.json({
     ok: true,
     updatedCount,
     modifiedAnswers: changedQuestions.size,
-    ...(assignedScoreWarning ? { warnings: { assignedScoreError: assignedScoreWarning } } : {})
+    ...(assignedScoreWarning ? {
+      warnings: {
+        assignedScoreError: assignedScoreWarning,
+        ...(assignedScoreWarnings.length > 1 ? { assignedScoreErrors: assignedScoreWarnings } : {}),
+      }
+    } : {})
   });
 });
 

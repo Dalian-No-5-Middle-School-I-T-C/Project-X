@@ -12,7 +12,7 @@ import {
 } from "./AnswerBlockCropService";
 import { computeMultiReviewResult } from "./ArbitrationService";
 import { getBlockConfig, loadHalfPointRule } from "./BlockGradingConfigService";
-import { loadReviewQuestionContracts } from "./ReviewQuestionContractService";
+import { contractForCrop, loadReviewQuestionContracts } from "./ReviewQuestionContractService";
 import { REVIEW_AMENDMENT_WINDOW_MS } from "../../shared/reviewPoolLimits";
 import { validateScoringModeConsistency, validateBlockTotalCoverage, type ScoringMode } from "./scoringModeValidator";
 import type {
@@ -34,6 +34,7 @@ export class ReviewValidationError extends Error {
 }
 
 type CropRow = {
+  question_numbers: string;
   id: string;
   card_id: string;
   exam_id: number | null;
@@ -430,10 +431,21 @@ async function persistReviewVote(params: ReviewSubmissionParams, db: DbAdapter):
   const targetBlock =
     card.bodyBlocks.find((b) => b.id === targetBlockId) ??
     card.bodyBlocks.find((b) => b.type === blockType);
-  const contract = (await loadReviewQuestionContracts(params.examId, db, [targetBlockId])).get(targetBlockId);
-  const maxScoreByQuestion = new Map<number, number>((contract?.questions ?? []).map((question) => [question.questionNumber, question.maxScore]));
-  const zeroMaxQuestions = contract?.zeroQuestionNumbers ?? new Set<number>();
-  const maxBlockScore = contract?.maxScore ?? 0;
+  const parseCropQuestionNumbers = (raw: unknown): Array<string | number> => {
+    const items = Array.isArray(raw)
+      ? raw
+      : typeof raw === "string"
+        ? (() => { try { const parsed: unknown = JSON.parse(raw || "[]"); return Array.isArray(parsed) ? parsed : []; } catch { return []; } })()
+        : [];
+    return items.filter((item): item is string | number => typeof item === "string" || typeof item === "number");
+  };
+  const block = (await loadReviewQuestionContracts(params.examId, db, [targetBlockId])).get(targetBlockId);
+  const numbers = parseCropQuestionNumbers(crop.question_numbers);
+  const normalizedCropQuestionNumbers = JSON.stringify(numbers);
+  const { questions, zeroQuestionNumbers: zeroMaxQuestions, maxScore: maxBlockScore } =
+    contractForCrop(block, numbers);
+  if (!questions.length) throw new ReviewValidationError("切块没有可评分的题目");
+  const maxScoreByQuestion = new Map(questions.map(q => [q.questionNumber, q.maxScore]));
   const scores = params.scores.filter(item => !zeroMaxQuestions.has(Number(item.questionNumber)));
 
   if (targetBlock?.type === "subjective" && targetBlock.blockKind === "essay"
@@ -560,21 +572,23 @@ async function persistReviewVote(params: ReviewSubmissionParams, db: DbAdapter):
 
   // P0-2: 争议检测 + 状态更新全部在事务内执行
   await db.transaction(async (tx) => {
-    if (targetBlock?.type === "subjective" && targetBlock.blockKind === "essay") {
+    if (targetBlock?.type === "subjective" && (targetBlock.blockKind === "essay" || targetBlock.blockKind === "fill_blank")) {
       await tx.run("UPDATE exams SET id=id WHERE id=?", params.examId);
       const essays = await loadEssayReviews(tx, params.examId, targetBlockId, crop.student_id!);
       const unit = essays.get(params.cropId);
-      const issue = unit ? essayReviewIssue(unit, params.cropId) : "作文切图归属已变更，请重新领取";
+      const issue = unit ? essayReviewIssue(unit, params.cropId) : targetBlock.blockKind === "fill_blank" ? undefined : "作文切图归属已变更，请重新领取";
       if (issue) throw new ReviewValidationError(issue);
     }
     // 评分历史、改票版本、领取/完成状态与题块归属必须在同一事务内复核。
     const freshCrop = await tx.get(
-      `SELECT exam_id, block_id, review_round, score_breakdown, status, claimed_by
+      `SELECT exam_id, block_id, student_id, question_numbers, review_round, score_breakdown, status, claimed_by
        FROM answer_block_crops WHERE id = ?`,
       params.cropId
     ) as {
       exam_id: number | null;
       block_id: string;
+      student_id: number | null;
+      question_numbers: string | unknown[];
       review_round: number;
       score_breakdown: string | Array<ReviewBreakdownEntry> | null;
       status: string | null;
@@ -582,7 +596,9 @@ async function persistReviewVote(params: ReviewSubmissionParams, db: DbAdapter):
     } | undefined;
     const currentRound = freshCrop?.review_round ?? 0;
     if (!freshCrop) throw new Error("作答切块不存在");
-    if (freshCrop.exam_id !== params.examId || freshCrop.block_id !== targetBlockId) {
+    if (freshCrop.exam_id !== params.examId || freshCrop.block_id !== targetBlockId
+      || freshCrop.student_id !== crop.student_id
+      || JSON.stringify(parseCropQuestionNumbers(freshCrop.question_numbers)) !== normalizedCropQuestionNumbers) {
       throw new ReviewValidationError("试卷题块归属已变更，请刷新后重试");
     }
     if (amendment) {

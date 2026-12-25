@@ -237,9 +237,10 @@ export class CardRepository {
           for (let ii = 0; ii < q.images.length; ii++) {
             const img = q.images[ii];
             await tx.run(
-              `INSERT INTO subjective_question_images (question_id, asset_id, original_name, width_mm, height_mm, align, sort_order)
-               VALUES (?, ?, ?, ?, ?, ?, ?)`,
-              q.id, img.assetId, img.originalName, img.widthMm, img.heightMm, img.align ?? "left", ii
+              `INSERT INTO subjective_question_images (question_id, asset_id, original_name, width_mm, height_mm, align, sort_order, placement_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+              q.id, img.assetId, img.originalName, img.widthMm, img.heightMm, img.align ?? "left", ii,
+              img.placement ? JSON.stringify(img.placement) : null
             );
           }
         }
@@ -321,7 +322,8 @@ export class CardRepository {
           id: q.id, number: q.number, score: q.score, style: q.style, kind: q.kind,
           annotation: q.annotation ?? undefined, minHeightMm: q.min_height_mm, lineGrid, essayGrid, scoreGrid,
           blanks: q.blanks_count ? { count: q.blanks_count, widthMm: q.blanks_width_mm, heightMm: q.blanks_height_mm, labelStyle: q.blanks_label_style ?? undefined, items: q.blanks_items_json ? JSON.parse(q.blanks_items_json) : undefined } : undefined,
-          images: images.map((img: any) => ({ assetId: img.asset_id, originalName: img.original_name, widthMm: img.width_mm, heightMm: img.height_mm, align: img.align }))
+          images: images.map((img: any) => ({ assetId: img.asset_id, originalName: img.original_name, widthMm: img.width_mm, heightMm: img.height_mm, align: img.align,
+            placement: img.placement_json ? JSON.parse(img.placement_json) : undefined }))
         };
       }));
       persistedBlocks.push({

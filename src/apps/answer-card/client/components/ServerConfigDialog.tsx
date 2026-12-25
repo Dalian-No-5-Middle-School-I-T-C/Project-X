@@ -48,7 +48,10 @@ function saveUrl(url: string): void {
 
 export function ServerConfigDialog({ mode, open, onOpenChange, onSaved, saveRef }: Props) {
   const [serverUrl, setServerUrl] = useState(loadUrl);
-  const [apiKey, setApiKey] = useState(() => getStoredApiKey() ?? "");
+  const [apiKey, setApiKey] = useState(() => {
+    const current = loadUrl();
+    return current ? (getStoredApiKey(current) ?? "") : "";
+  });
   const [showKey, setShowKey] = useState(false);
   const [testStatus, setTestStatus] = useState<"" | "testing" | "reachable" | "ok" | "fail">("");
   const [testMessage, setTestMessage] = useState("");
@@ -71,10 +74,19 @@ export function ServerConfigDialog({ mode, open, onOpenChange, onSaved, saveRef 
     hostRef.current = typedHost;
     setAllowInsecure(false);
   }, [typedHost]);
+  // 审查 P1-4：切换目标服务器地址时自动切换到该服务器自己的密钥槽（未保存过则清空），
+  // 杜绝旧服务器 API Key 跟着地址切换一起保存到新服务器。
+  const normalizedUrlRef = useRef(typedUrl);
+  useEffect(() => {
+    if (normalizedUrlRef.current === typedUrl) return;
+    normalizedUrlRef.current = typedUrl;
+    setApiKey(typedUrl ? (getStoredApiKey(typedUrl) ?? "") : "");
+  }, [typedUrl]);
 
   const initialKey = (() => {
     try {
-      return getStoredApiKey() ?? "";
+      const current = loadUrl();
+      return current ? (getStoredApiKey(current) ?? "") : "";
     } catch {
       return "";
     }
@@ -173,8 +185,9 @@ export function ServerConfigDialog({ mode, open, onOpenChange, onSaved, saveRef 
       return;
     }
     saveUrl(serverUrl);
-    setServerUrl(loadUrl()); // 回显归一化后的实际生效地址
-    storeApiKey(apiKey.trim() || null);
+    const savedNormalizedUrl = loadUrl();
+    setServerUrl(savedNormalizedUrl); // 回显归一化后的实际生效地址
+    storeApiKey(apiKey.trim() || null, savedNormalizedUrl);
     // 同意只留给当前这一个 host:port；改成 https/回环时把历史明文同意一并清掉。
     // 评审 P2：已获许可的地址也要一并保住——它命中许可时 decision.reason 是
     // explicit-allowance 而不是 blocked-plaintext，下面这句只按后者补发，

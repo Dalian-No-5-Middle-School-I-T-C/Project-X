@@ -84,11 +84,11 @@ export function QuestionScorePad({ maxScore, step, value, onChange, disabled }: 
             ))
           ) : (
             <>
-              <button type="button" disabled={disabled} onClick={() => commit(0)} className={padButtonClass(current === 0, disabled)}>
+              <button type="button" disabled={disabled} onClick={() => commit(0)} className={padButtonClass(Number.isFinite(numericValue) && current === 0, disabled)}>
                 0
               </button>
               {step === 0.5 && (
-                <button type="button" disabled={disabled} onClick={() => commit(0.5)} className={padButtonClass(current === 0.5, disabled)}>
+                <button type="button" disabled={disabled} onClick={() => commit(0.5)} className={padButtonClass(Number.isFinite(numericValue) && current === 0.5, disabled)}>
                   0.5
                 </button>
               )}
@@ -110,7 +110,7 @@ export function QuestionScorePad({ maxScore, step, value, onChange, disabled }: 
               >
                 +{step}
               </button>
-              <button type="button" disabled={disabled} onClick={() => commit(maxScore)} className={padButtonClass(current === maxScore, disabled)}>
+              <button type="button" disabled={disabled} onClick={() => commit(maxScore)} className={padButtonClass(Number.isFinite(numericValue) && current === maxScore, disabled)}>
                 满分
               </button>
             </>

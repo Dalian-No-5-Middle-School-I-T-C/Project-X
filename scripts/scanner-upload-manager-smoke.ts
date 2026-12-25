@@ -452,6 +452,32 @@ async function main() {
           pages: [{ pageNum: 1, side: "front", groupId: "0", recordId: "rec_1", getBlob: async () => blob() }],
         });
         assert((await waitTerminal(reuseMgr, reuseId)).status === "done", "复用扫描识别结果的上传应完成");
+        const reopened = createScannerUploadManager(deps({
+          remoteFetch: async (url, init) => {
+            if (url === "/api/scanner/upload/sessions/reuse/saved-scores") return jsonRes({
+              cardId: "card_1", examId: 7, scores: [{ studentNumber: "82048", recordIds: ["tok1"],
+                totalScore: 9, objectiveScore: 3, subjectiveScore: 6 }],
+            });
+            assert(url === "/api/scanner/upload/sessions/reuse/regrade", "重判必须使用上传回执中的服务器会话");
+            assert(JSON.parse(String(init?.body)).recordId === "tok1", "使用服务器原卷编号");
+            return jsonRes({ saved: true, totalScore: 8, objectiveScore: 3, subjectiveScore: 5 });
+          },
+        }));
+        const official = await reopened.regradeUploaded("card_1", "scan-reuse", "0", "82048", TEST_CARD_VERSION);
+        assert(official?.totalScore === 8 && official.subjectiveScore === 5, "重启后按上传回执取回服务器正式分数");
+        const preview = { groupId: "0", studentId: "82048", saved: false, totalScore: 0 } as import("../src/shared/scanPages").ScanBatchResult;
+        assert(await reopened.refreshUploadedScores("card_1", "scan-reuse", [preview], 8) === 1 && !preview.saved, "不能串用其他考试的成绩");
+        assert(await reopened.refreshUploadedScores("card_1", "scan-reuse", [preview], 7) === 0
+          && preview.saved && preview.totalScore === 9, "重新打开应读到服务器后续人工改分");
+        // 受损的本机回执必须被转换为可读业务报错，而不是抛出原始 JSON/Zod 异常。
+        globalThis.localStorage.setItem("projectx-upload-receipt/" + JSON.stringify(["card_1", "scan-reuse", "0"]), "{bad-json");
+        let corruptedMsg = "";
+        try {
+          await reopened.regradeUploaded("card_1", "scan-reuse", "0", "82048", TEST_CARD_VERSION);
+        } catch (err) {
+          corruptedMsg = err instanceof Error ? err.message : String(err);
+        }
+        assert(corruptedMsg.includes("回执已损坏"), `损坏回执应给出可读错误，实际=${corruptedMsg}`);
         assert(localCalls.some(u => u.includes("/upload-payload")), "扫描上传应先读取 upload-payload");
         assert(!localCalls.some(u => u.includes("/recognition")), "扫描上传不应再调用 /recognition");
       } finally {

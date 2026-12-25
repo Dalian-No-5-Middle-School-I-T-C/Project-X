@@ -40,6 +40,10 @@ interface TestQuestion {
   maxScore: number;
   minimumScore?: number;
   mode?: string;
+  optionCount?: number;
+  answerKey?: string[];
+  scoringRule?: Record<string, unknown> | null;
+  step?: number;
 }
 const questionState = new Map<number, TestQuestion>();
 const hits = [
@@ -60,10 +64,12 @@ function studentPayload(id: number) {
     max_score: state.maxScore,
     ...(state.minimumScore !== undefined ? { minimumScore: state.minimumScore } : {}),
     mode: state.mode ?? "multiple",
-    optionCount: 4,
-    answerKey: ["A", "B"],
-    scoringRule: { type: "per_selected_count", partialScores: { 1: 2 }, wrongOrExtraScore: -state.maxScore },
-    step: 1,
+    optionCount: state.optionCount ?? 4,
+    answerKey: state.answerKey ?? ["A", "B"],
+    ...(state.scoringRule !== null
+      ? { scoringRule: state.scoringRule ?? { type: "per_selected_count", partialScores: { 1: 2 }, wrongOrExtraScore: -state.maxScore } }
+      : {}),
+    step: state.step ?? 1,
     blockType: "objective",
     manually_modified: 0,
     modified_at: null,
@@ -84,9 +90,21 @@ const jsonResponse = (body: unknown) => ({
   json: async () => body, text: async () => JSON.stringify(body),
 });
 
+const answerRequests: Array<{ cardId: string; revision: number; previewOnly?: boolean; confirmedExamIds?: number[] }> = [];
+let revision = 7;
 install("fetch", async (input: unknown, init?: RequestInit) => {
   const url = typeof input === "string" ? input : String((input as { url?: string })?.url ?? input);
   const method = init?.method ?? "GET";
+  if (url.endsWith("/answers")) {
+    if (method === "GET") return jsonResponse({ examId: 1, cardId: "shared", revision, questions: [
+      { questionType: "objective", questionNumber: 1, mode: "single", optionCount: 4, score: 5, answerKey: [revision === 7 ? "A" : "B"] },
+    ] });
+    const request = JSON.parse(String(init?.body));
+    answerRequests.push(request);
+    if (request.previewOnly) return jsonResponse({ affected: [{ id: 1, name: "甲" }, { id: 2, name: "乙" }], revision });
+    revision++;
+    return jsonResponse({ ok: true, updatedCount: 4 });
+  }
   if (url.includes("/students/search")) return jsonResponse(hits);
   const scoreMatch = url.match(/\/api\/exams\/\d+\/student\/(\d+)\/scores$/);
   if (scoreMatch && method === "GET") {
@@ -197,6 +215,17 @@ async function loadQuestions() {
 
 try {
   await mount();
+  dom.window.confirm = () => true;
+  await act(async () => { buttonByText("修改答案").click(); });
+  for (const [option, expectedVersion] of [["B", 7], ["C", 8]] as const) {
+    await act(async () => { buttonByText(option).click(); });
+    await act(async () => { buttonByText("保存并重算").click(); });
+    const [preview, commit] = answerRequests.splice(0);
+    ok(preview?.previewOnly && preview.cardId === "shared" && preview.revision === expectedVersion &&
+      commit?.cardId === "shared" && commit.revision === expectedVersion && commit.confirmedExamIds?.join() === "1,2",
+      `预览、确认都使用加载到的卡和版本 ${expectedVersion}，保存后刷新版本`);
+  }
+  await mount();
   ok(!document.body.textContent?.includes("逐题操作"), "未选择学生时不显示逐题操作");
 
   // ── 1. 预览请求在途时增加学生：旧响应必须被丢弃 ──
@@ -277,6 +306,34 @@ try {
   await settle(40);
   ok(document.body.textContent?.includes("目标分非法"), "低于允许下限的存量仍判为非法");
   ok(buttonByText("提交批量修改").disabled, "非法行禁用整批提交");
+
+  // ── 4. 三选项一分多选题三位小数精度：0.667 + 0.33 = 0.997 不能四舍五入成 1 放行 ──
+  console.log("\n── 三位小数批量预览与后端同精度");
+  await mount();
+  questionState.set(1, {
+    score: 0.667,
+    maxScore: 1,
+    minimumScore: 0,
+    mode: "multiple",
+    optionCount: 3,
+    answerKey: ["A", "B", "C"],
+    scoringRule: null,
+    step: 1 / 3,
+  });
+  await searchStudents();
+  await toggleStudent(1);
+  await loadQuestions();
+  await chooseOption(document.querySelector('[aria-label="第 1 题批量操作"]')!, "加分");
+  await typeInto(inputByLabel("第 1 题加分值"), "0.33");
+  await act(async () => { buttonByText("生成目标分预览").click(); });
+  await settle(40);
+  ok(document.body.textContent?.includes("目标分非法"), "0.667 + 0.33 = 0.997 保持三位小数判非法，不误舍入成 1");
+  ok(buttonByText("提交批量修改").disabled, "0.997 非法预览禁用提交");
+  await typeInto(inputByLabel("第 1 题加分值"), "0.333");
+  await act(async () => { buttonByText("生成目标分预览").click(); });
+  await settle(40);
+  ok(!document.body.textContent?.includes("目标分非法"), "0.667 + 0.333 = 1 在 1/3 步进下合法");
+  ok(!buttonByText("提交批量修改").disabled, "合法 1 分允许提交");
 } finally {
   if (root) act(() => root!.unmount());
   if (host) host.remove();

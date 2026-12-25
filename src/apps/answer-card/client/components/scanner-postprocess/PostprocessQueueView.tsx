@@ -20,14 +20,16 @@ import { clearCorrectionDraft, draftMatchesDocument, readCorrectionDraft, writeC
 
 export interface ScanMeta { recordId: string; createdAt: string; scanQuality: number | null; }
 
-/** 远端图片不在本机落正式回执。重新识别后的刷新必须跟读结果一样走 preview。 */
-export function retryPreviewBody(): { previewOnly: true } | Record<string, never> {
-  return getScannerMode() === "remote" && isRemoteServerConfigured() ? { previewOnly: true } : {};
+/** 远端图片或远端来源考试不在本机落正式回执。重新识别后的刷新必须跟读结果一样走 preview。 */
+export function retryPreviewBody(forcePreviewOnly = false, localExam = false): { previewOnly: true } | Record<string, never> {
+  return forcePreviewOnly || getScannerMode(localExam) === "remote" ? { previewOnly: true } : {};
 }
 
 export interface PostprocessQueueViewProps {
   queue: PostprocessQueueItem[];
   channel: PostprocessChannel;
+  /** 审查 P1-1 / P1-2：选中远端考试时无论当前存储模式为何，订正/改考号/重识别一律只落本机草稿/预览。 */
+  forcePreviewOnly?: boolean;
   /** 按会话取考试。多场会话混在一页时，不能用第一场的 examId 查后面的花名册。 */
   examIdForSession: (sessionId: string) => number | null;
   scans: ScanMeta[];
@@ -68,7 +70,7 @@ function focusIndexOf(queue: PostprocessQueueItem[], focus: { sessionId: string;
   return queue.findIndex(item => item.sessionId === focus.sessionId && item.groupId === focus.groupId);
 }
 
-export function PostprocessQueueView({ queue, channel, examIdForSession, scans, layoutPageCountFor, focus, onCurrentChange, onResolved, onJumpToCorrection, onDelete, onPreviewDiscard }: PostprocessQueueViewProps) {
+export function PostprocessQueueView({ queue, channel, forcePreviewOnly = false, examIdForSession, scans, layoutPageCountFor, focus, onCurrentChange, onResolved, onJumpToCorrection, onDelete, onPreviewDiscard }: PostprocessQueueViewProps) {
   // 带着定位目标挂载时首帧就落到它：等 focus 的 effect 再跳，首帧上报的会是第 1 条，
   // 父页面按上报值写恢复标记，崩溃恢复的位置会被覆盖成队首。
   const [cursor, setCursor] = useState(() => {
@@ -173,17 +175,17 @@ export function PostprocessQueueView({ queue, channel, examIdForSession, scans, 
 
       <div className="min-w-0 flex-1 overflow-auto">
         {fixTarget
-          ? <StudentIdPanel key={`${fixTarget.sessionId}/${fixTarget.groupId}`} sessionId={fixTarget.sessionId} groupId={fixTarget.groupId} channel={channel} examId={examIdForSession(fixTarget.sessionId)}
+          ? <StudentIdPanel key={`${fixTarget.sessionId}/${fixTarget.groupId}`} sessionId={fixTarget.sessionId} groupId={fixTarget.groupId} channel={channel} examId={examIdForSession(fixTarget.sessionId)} draftOnly={forcePreviewOnly}
               onResolved={onResolved} onBack={() => setFixTarget(null)} />
           : current.kind === "student_id"
-            ? <StudentIdPanel key={`${current.sessionId}/${current.groupId}`} sessionId={current.sessionId} groupId={current.groupId} channel={channel} examId={examIdForSession(current.sessionId)} onResolved={onResolved} />
+            ? <StudentIdPanel key={`${current.sessionId}/${current.groupId}`} sessionId={current.sessionId} groupId={current.groupId} channel={channel} examId={examIdForSession(current.sessionId)} draftOnly={forcePreviewOnly} onResolved={onResolved} />
             : current.kind === "duplicate"
-              ? <DuplicatePanel item={current} channel={channel} scans={scans} onResolved={onResolved} onPreviewDiscard={onPreviewDiscard} onFixStudentId={target => setFixTarget(target)} />
+              ? <DuplicatePanel item={current} channel={channel} scans={scans} forcePreviewOnly={forcePreviewOnly} onResolved={onResolved} onPreviewDiscard={onPreviewDiscard} onFixStudentId={target => setFixTarget(target)} />
               : current.kind === "missing_page"
-                ? <MissingPagePanel item={current} channel={channel} layoutPageCount={layoutPageCountFor(current.sessionId)} onResolved={onResolved} onDelete={onDelete} />
+                ? <MissingPagePanel item={current} channel={channel} layoutPageCount={layoutPageCountFor(current.sessionId)} forcePreviewOnly={forcePreviewOnly} onResolved={onResolved} onDelete={onDelete} />
                 : current.kind === "low_confidence"
                   ? <LowConfidencePanel item={current} channel={channel} onJump={onJumpToCorrection} />
-                  : <OtherPanel item={current} channel={channel} onResolved={onResolved} />}
+                  : <OtherPanel item={current} channel={channel} forcePreviewOnly={forcePreviewOnly} onResolved={onResolved} />}
       </div>
     </div>
   );
@@ -291,6 +293,7 @@ interface StudentIdPanelProps {
   groupId: string;
   channel: PostprocessChannel;
   examId: number | null;
+  draftOnly?: boolean;
   onResolved: (sessionId: string, groupId: string) => void | Promise<void>;
   onBack?: () => void;
 }
@@ -298,7 +301,7 @@ interface StudentIdPanelProps {
 /** 考号修正（D10）：考号区裁图 + 花名册联想 + 确认写回 digit 格并重匹配。
  *  画布与输入框共用同一份真值——digit 格的选中集：打字会写格，点格会回写显示，
  *  确认提交的就是屏幕上看到的那个号。 */
-function StudentIdPanel({ sessionId, groupId, channel, examId, onResolved, onBack }: StudentIdPanelProps) {
+function StudentIdPanel({ sessionId, groupId, channel, examId, draftOnly = false, onResolved, onBack }: StudentIdPanelProps) {
   const url = channel.correctionUrl(sessionId, groupId);
   const { document, error, busy } = useCorrectionBundle(channel, url, false);
   const [edits, setEdits] = useState<CorrectionEdit[]>([]);
@@ -429,7 +432,11 @@ function StudentIdPanel({ sessionId, groupId, channel, examId, onResolved, onBac
     if (!document || !digitsFromCells || !inSync) return;
     setSaving(true);
     try {
-      const response = await channel.request(url, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pages: edits }) });
+      const response = await channel.request(url, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pages: edits, ...(draftOnly ? { draft: true } : {}) }),
+      });
       const result = await response.json();
       if (!response.ok) throw new Error(result.message || "保存考号失败");
       clearCorrectionDraft(document.card.id, sessionId, groupId);
@@ -498,10 +505,11 @@ function StudentIdPanel({ sessionId, groupId, channel, examId, onResolved, onBac
 }
 
 /** 重卡定性（D11）：并排看图 → 保留其一（作废另一份）或改考号。 */
-function DuplicatePanel({ item, channel, scans, onResolved, onPreviewDiscard, onFixStudentId }: {
+function DuplicatePanel({ item, channel, scans, forcePreviewOnly = false, onResolved, onPreviewDiscard, onFixStudentId }: {
   item: PostprocessQueueItem;
   channel: PostprocessChannel;
   scans: ScanMeta[];
+  forcePreviewOnly?: boolean;
   onResolved: (sessionId: string, groupId: string) => void | Promise<void>;
   onPreviewDiscard: (sessionId: string, groupId: string) => void;
   /** 改的是那一份副本的考号，跨会话时用副本自己的 session */
@@ -526,8 +534,8 @@ function DuplicatePanel({ item, channel, scans, onResolved, onPreviewDiscard, on
   async function keep(card: ScanConflictCard, other: ScanConflictCard) {
     setBusy(true);
     try {
-      const remote = getScannerMode() === "remote" && isRemoteServerConfigured();
-      if (remote) {
+      const previewMode = forcePreviewOnly || getScannerMode(channel.localExam) === "remote";
+      if (previewMode) {
         // 预览冲突没有 scanner_submissions。打本地作废会得到「没有可作废的回执」，
         // 整会话 validate 又会撤掉已有正式成绩。只记下本批不保留的那份。
         const owned = item.conflicts.some(copy => copy.sessionId === other.sessionId && copy.groupId === other.groupId);
@@ -600,10 +608,11 @@ function DuplicatePanel({ item, channel, scans, onResolved, onPreviewDiscard, on
 }
 
 /** 缺页 / 配对失败：期望页对照 + 重新识别 + 整卡改分 + 删除该组。 */
-function MissingPagePanel({ item, channel, layoutPageCount, onResolved, onDelete }: {
+function MissingPagePanel({ item, channel, layoutPageCount, forcePreviewOnly = false, onResolved, onDelete }: {
   item: PostprocessQueueItem;
   channel: PostprocessChannel;
   layoutPageCount: number;
+  forcePreviewOnly?: boolean;
   onResolved: (sessionId: string, groupId: string) => void | Promise<void>;
   onDelete: (targets: Array<{ sessionId: string; groupIds: string[] }>, force: boolean) => Promise<void>;
 }) {
@@ -616,7 +625,7 @@ function MissingPagePanel({ item, channel, layoutPageCount, onResolved, onDelete
     try {
       const response = await channel.request(channel.retryUrl(item.sessionId), {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ groupId: item.groupId, ...retryPreviewBody() }),
+        body: JSON.stringify({ groupId: item.groupId, ...retryPreviewBody(forcePreviewOnly, channel.localExam) }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data?.message || "重新识别失败");
@@ -657,7 +666,7 @@ function MissingPagePanel({ item, channel, layoutPageCount, onResolved, onDelete
         <p className="m-0 text-xs text-muted-foreground">缺页请先整理原卷后重新扫描该份答题卡；只缺背面且确认无需背面时可用整卡改分补录。</p>
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <Button variant="outline" size="sm" disabled={busy} loading={busy} onClick={() => void retry()}>重新识别此卡</Button>
-          <CardCorrectionButton url={correctionUrl} request={channel.request} disabled={busy} onSaved={() => onResolved(item.sessionId, item.groupId)} />
+          <CardCorrectionButton url={correctionUrl} request={channel.request} disabled={busy} draftOnly={forcePreviewOnly} onSaved={() => onResolved(item.sessionId, item.groupId)} />
           <Button variant="ghost" size="sm" className="text-destructive-fg" icon={<Trash2 />} disabled={busy} onClick={() => setConfirmDelete(true)}>删除该组</Button>
         </div>
       </div>
@@ -722,9 +731,10 @@ function LowConfidencePanel({ item, channel, onJump }: {
 }
 
 /** 兜底桶：只为不丢异常，展示失败原文并提供整卡改分与重新识别。 */
-function OtherPanel({ item, channel, onResolved }: {
+function OtherPanel({ item, channel, forcePreviewOnly = false, onResolved }: {
   item: PostprocessQueueItem;
   channel: PostprocessChannel;
+  forcePreviewOnly?: boolean;
   onResolved: (sessionId: string, groupId: string) => void | Promise<void>;
 }) {
   const [busy, setBusy] = useState(false);
@@ -734,7 +744,7 @@ function OtherPanel({ item, channel, onResolved }: {
     try {
       const response = await channel.request(channel.retryUrl(item.sessionId), {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ groupId: item.groupId, ...retryPreviewBody() }),
+        body: JSON.stringify({ groupId: item.groupId, ...retryPreviewBody(forcePreviewOnly, channel.localExam) }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data?.message || "重新识别失败");
@@ -755,7 +765,7 @@ function OtherPanel({ item, channel, onResolved }: {
       </div>
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <Button variant="outline" size="sm" disabled={busy} loading={busy} onClick={() => void retry()}>重新识别此卡</Button>
-        <CardCorrectionButton url={channel.correctionUrl(item.sessionId, item.groupId)} request={channel.request} disabled={busy}
+        <CardCorrectionButton url={channel.correctionUrl(item.sessionId, item.groupId)} request={channel.request} disabled={busy} draftOnly={forcePreviewOnly}
           onSaved={() => onResolved(item.sessionId, item.groupId)} />
       </div>
     </PanelShell>

@@ -77,9 +77,9 @@ export function StudentScores() {
       if (request !== scoreRequest.current) return;
       setData(scoreResult);
       const validExamIds = new Set(scoreResult.scores.map((exam) => exam.exam_id));
-      setExamDetails((previous) => Object.fromEntries(
-        Object.entries(previous).filter(([id]) => validExamIds.has(Number(id))),
-      ));
+      detailRequest.current += 1;
+      detailAbort.current?.abort();
+      setExamDetails({});
       setAiResults((previous) => Object.fromEntries(
         Object.entries(previous).filter(([id]) => validExamIds.has(Number(id))),
       ));
@@ -129,13 +129,24 @@ export function StudentScores() {
     };
   }, [loadScores]);
 
-  async function toggleExamDetail(examId: number) {
+  function toggleExamDetail(examId: number) {
     if (expandedExamId === examId) {
       setExpandedExamId(null);
       return;
     }
     setExpandedExamId(examId);
-    if (examDetails[examId]) return;
+  }
+
+  useEffect(() => {
+    if (expandedExamId === null || !data?.scores.some(exam => exam.exam_id === expandedExamId)) return;
+    void loadDetail(expandedExamId);
+    return () => {
+      detailRequest.current += 1;
+      detailAbort.current?.abort();
+    };
+  }, [expandedExamId, data]);
+
+  async function loadDetail(examId: number) {
     const request = ++detailRequest.current;
     detailAbort.current?.abort();
     const controller = new AbortController();

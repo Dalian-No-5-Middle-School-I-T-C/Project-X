@@ -83,6 +83,16 @@ export type ObjectiveBlock = {
   questions?: ObjectiveQuestionConfig[];
 };
 
+export type QuestionImage = {
+  assetId: string;
+  originalName?: string;
+  widthMm: number;
+  heightMm: number;
+  align: "left" | "center" | "right";
+  /** 旧卡缺省时保留原有留白。新图默认紧凑排版，拖动后按题框左上角定位。 */
+  placement?: { lockAspectRatio: boolean; legacyFlow?: boolean; offsetXmm?: number; offsetYmm?: number };
+};
+
 export type SubjectiveQuestion = {
   id: string;
   number: SubjectiveQuestionNumber;
@@ -95,13 +105,7 @@ export type SubjectiveQuestion = {
   lineGrid?: LineGridConfig;
   essayGrid?: EssayGridConfig;
   scoreGrid?: ScoreGridConfig;
-  images?: Array<{
-    assetId: string;
-    originalName?: string;
-    widthMm: number;
-    heightMm: number;
-    align: "left" | "center" | "right";
-  }>;
+  images?: QuestionImage[];
   minHeightMm: number;
 };
 
@@ -418,7 +422,7 @@ export type RecognitionBlockCrop = {
 
 export type AnswerBlockCropSourceType = "scan_record" | "twain_scan_record";
 
-export type ReviewImage = { id: string; imageUrl: string; pageNumber: number; segmentIndex: number; widthPx: number; heightPx: number };
+export type ReviewImage = { label?: string; id: string; imageUrl: string; pageNumber: number; segmentIndex: number; widthPx: number; heightPx: number };
 
 export type AnswerBlockCrop = {
   reviewImages?: ReviewImage[];

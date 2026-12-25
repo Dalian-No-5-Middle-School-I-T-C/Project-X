@@ -10,6 +10,17 @@ export type ReviewBlockQuestionContract = {
   maxScore: number;
 };
 
+/** 普通解答题常把同一题块分成多张图，队列和提交只能使用当前图上的题。 */
+export function contractForCrop(block: ReviewBlockQuestionContract | undefined, numbers: readonly (string | number)[]) {
+  const visible = new Set(numbers.map(String));
+  const questions = (block?.questions ?? []).filter(q => visible.has(String(q.questionNumber)));
+  return {
+    questions,
+    zeroQuestionNumbers: new Set([...block?.zeroQuestionNumbers ?? []].filter(n => visible.has(String(n)))),
+    maxScore: questions.reduce((sum, q) => sum + q.maxScore, 0),
+  };
+}
+
 /**
  * 生成网阅唯一的逐题满分契约。
  *

@@ -50,6 +50,10 @@ try {
   const score = (await db.get<{ total_score: number; manually_modified: number }>("SELECT total_score, manually_modified FROM student_scores WHERE student_id = ?", owner.id))!;
   assert.equal(Number(score.total_score), 3, "completion retry must preserve the teacher's score");
   assert.equal(Number(score.manually_modified), 1);
+  const remoteScores = await request(`/sessions/${sessionId}/saved-scores`);
+  assert.equal(remoteScores.status, 200);
+  assert.deepEqual((await remoteScores.json()).scores.map((r: any) => [r.studentNumber, r.totalScore]),
+    [[db.dialect === "mariadb" ? "abc001" : "ABC001", 3]], "远端回读按用户表排序规则核对学号，保留上传时的大小写");
   assert.equal(Number((await db.get<{ score: number }>("SELECT score FROM question_scores WHERE student_id = ?", owner.id))!.score), 3);
   if (db.dialect === "sqlite") {
     const wrongCase = await upload("abc001");
@@ -71,12 +75,12 @@ try {
     const answers = [{ questionNumber: 1, selectedOptions: ["B"], confidence: 1 }];
     const row = await tx.get<{ recognition_json: string }>(
       "SELECT recognition_json FROM scan_correction_pages WHERE source_type='twain_scan_record' AND source_id=?", recordId);
-    const recognition = { ...JSON.parse(row!.recognition_json), questions: answers, studentId: { status: "ok", value: "91002" } };
-    await tx.run("UPDATE twain_scan_records SET student_id='91002' WHERE id=?", recordId);
+    const recognition = { ...JSON.parse(row!.recognition_json), questions: answers, studentId: { status: "ok", value: "91009" } };
+    await tx.run("UPDATE twain_scan_records SET student_id='91009' WHERE id=?", recordId);
     await tx.run("UPDATE twain_recognition_results SET objective_json=? WHERE scan_record_id=?", JSON.stringify(answers), recordId);
     await tx.run("UPDATE scan_correction_pages SET recognition_json=?, revision=revision+1 WHERE source_type='twain_scan_record' AND source_id=?",
       JSON.stringify(recognition), recordId);
-    await tx.run("UPDATE scanner_submissions SET student_number='91002', state='pending', result_json=NULL WHERE session_id=?", sessionId);
+    await tx.run("UPDATE scanner_submissions SET student_number='91009', state='pending', result_json=NULL WHERE session_id=?", sessionId);
   };
   if (db.dialect === "mariadb") {
     // Commit on another connection after the route has read the card for grading.
@@ -88,8 +92,8 @@ try {
       return card;
     };
     try {
-      assert.deepEqual(await preview(), [oldStudent, 5, true]);
-      assert.deepEqual(await preview(), ["91002", 0, false]);
+      assert.deepEqual(await preview(), [oldStudent, 3, true]);
+      assert.deepEqual(await preview(), ["91009", 0, false]);
     } finally { CardRepository.prototype.findById = findCard; }
   } else {
     const dirty = Promise.withResolvers<void>();
@@ -107,18 +111,81 @@ try {
       await Promise.race([arrival, poll]);
       await Promise.race([poll, new Promise(resolve => setTimeout(resolve, 60))]);
       release.resolve();
-      assert.deepEqual(await poll, [oldStudent, 5, true]);
+      assert.deepEqual(await poll, [oldStudent, 3, true]);
     } finally { release.resolve(); await writer; }
   }
   // 学号复用后重判甲的原卷，不能按学号改写到乙名下：回执首次入库绑定了稳定学生 ID。
-  const { regradeScannerGroups } = await import("../src/server/services/scannerSubmissions");
+  const { regradeScannerGroups, processScannerSession } = await import("../src/server/services/scannerSubmissions");
   const card = (await new CardRepository().findById(info.cardId))!;
   const studentA = (await db.get<{ id: number }>("SELECT id FROM users WHERE student_number = '91002'"))!;
   const studentB = (await db.get<{ id: number }>("SELECT id FROM users WHERE student_number = '91003'"))!;
   const sessionA = await upload("91002", ["A"]);
-  assert.equal((await request(`/sessions/${sessionA}/complete`, json({ cardVersion: info.version }))).status, 200);
+  const savedA = await request(`/sessions/${sessionA}/complete`, json({ cardVersion: info.version }));
+  assert.equal(savedA.status, 200, await savedA.clone().text());
   const sessionB = await upload("91003", ["B"]);
   assert.equal((await request(`/sessions/${sessionB}/complete`, json({ cardVersion: info.version }))).status, 200);
+  const { gradingVersion } = await import("../src/shared/cardVersion");
+  const remoteRecord = (await db.get<{ id: string }>("SELECT id FROM twain_scan_records WHERE session_id=?", sessionA))!.id;
+  const regradeBody = { cardId: info.cardId, studentNumber: "91002", recordId: remoteRecord, version: gradingVersion(card) };
+  const endpoint = `/sessions/${sessionA}/regrade`;
+  assert.equal((await request(endpoint, json({ ...regradeBody, recordId: "other" }))).status, 409);
+  assert.equal((await request(endpoint, json({ ...regradeBody, version: "old" }))).status, 409);
+  assert.equal((await request(endpoint, json({ ...regradeBody, examId: 2147483647 }))).status, 409);
+  await db.run("UPDATE student_scores SET total_score=0,objective_score=0 WHERE student_id=?", studentA.id);
+  await db.run("UPDATE question_scores SET score=0 WHERE student_id=?", studentA.id);
+  const refreshed = await request(endpoint, json(regradeBody));
+  assert.equal(refreshed.status, 200, await refreshed.clone().text());
+  assert.equal((await refreshed.json()).totalScore, 5);
+  const reread = await request(`/sessions/${sessionA}/saved-scores`);
+  assert.equal(reread.status, 200, await reread.clone().text());
+  assert.deepEqual((await reread.json()).scores, [{
+    studentNumber: "91002", recordIds: [remoteRecord], totalScore: 5, objectiveScore: 5, subjectiveScore: 0,
+  }]);
+  assert.equal(Number((await db.get<{ total_score: number }>("SELECT total_score FROM student_scores WHERE student_id=?", studentA.id))?.total_score), 5);
+  async function teacherScore(value: number) {
+    await db.run("UPDATE student_scores SET total_score=?, objective_score=?, manually_modified=1 WHERE student_id=?", value, value, studentB.id);
+    await db.run("UPDATE question_scores SET score=?, selected_options=?, manually_modified=1 WHERE student_id=?", value, JSON.stringify(["C"]), studentB.id);
+  }
+  await teacherScore(5);
+  const manual = await processScannerSession(card, sessionB, "preview");
+  assert.deepEqual(manual.results.map(r => [r.saved, r.totalScore]), [[true, 5]], "首次改分后直接展示正式分");
+  assert.equal((await regradeScannerGroups(card, sessionB, ["0"])).results[0].totalScore, 5);
+  await teacherScore(3);
+  const retried = await processScannerSession(card, sessionB, "save");
+  assert.deepEqual(retried.results.map(r => [r.saved, r.totalScore, r.objectiveScore]), [[true, 3, 3]],
+    "重判后老师再次改分，重试保存不能恢复旧回执分或机器分");
+  await db.run("UPDATE objective_questions SET scoring_rule_json=? WHERE block_id=?",
+    JSON.stringify({ type: "fixed_partial", partialScore: 1, wrongOrExtraScore: -1 }), "flow_q");
+  const penaltyCard = (await new CardRepository().findById(info.cardId))!;
+  const changedRule = await processScannerSession(penaltyCard, sessionB, "preview");
+  assert.deepEqual(changedRule.results.map(r => [r.saved, r.totalScore]), [[false, -1]], "规则变化后预览新判分");
+  const staleRetry = await processScannerSession(penaltyCard, sessionB, "save");
+  assert.match(staleRetry.failures[0]?.message ?? "", /重判/);
+  assert.equal(Number((await db.get<{total_score:number}>("SELECT total_score FROM student_scores WHERE student_id=?", studentB.id))!.total_score), 3);
+  assert.equal((await regradeScannerGroups(penaltyCard, sessionB, ["0"])).results[0].totalScore, 3);
+  for (const mode of ["validate", "save", "preview"] as const) {
+    const refreshed = await processScannerSession(penaltyCard, sessionB, mode);
+    assert.deepEqual(refreshed.failures, []);
+    assert.deepEqual(refreshed.results.map(r => [r.saved, r.totalScore, r.objectiveScore, r.subjectiveScore]),
+      [[true, 3, 3, 0]], "重判后的人工分在刷新和整批重试时必须保持已入库");
+  }
+  const retained = (await db.get<{ total_score: number; score: number; selected_options: string; manually_modified: number }>(
+    `SELECT s.total_score,q.score,q.selected_options,q.manually_modified FROM student_scores s
+     JOIN question_scores q ON s.exam_id=q.exam_id AND s.student_id=q.student_id WHERE s.student_id=?`, studentB.id))!;
+  assert.deepEqual([Number(retained.total_score), Number(retained.score), JSON.parse(retained.selected_options), Number(retained.manually_modified)],
+    [3, 3, ["C"], 1]);
+  await db.run("UPDATE question_scores SET score=-1 WHERE student_id=?", studentB.id);
+  const penalty = await regradeScannerGroups(penaltyCard, sessionB, ["0"]);
+  assert.equal(penalty.results[0].totalScore, -1, JSON.stringify(penalty));
+  assert.equal(Number((await db.get<{ score: number }>("SELECT score FROM question_scores WHERE student_id=?", studentB.id))?.score), -1);
+  await db.run("UPDATE objective_questions SET scoring_rule_json=NULL WHERE block_id=?", "flow_q");
+  await db.run("UPDATE question_scores SET manually_modified=0 WHERE student_id=?", studentB.id);
+  assert.equal((await regradeScannerGroups(card, sessionB, ["0"])).results[0].totalScore, 0);
+  const stale = structuredClone(card);
+  const objective = stale.bodyBlocks.find(b => b.type === "objective")!;
+  objective.answerKey = { 1: ["C"] };
+  if (objective.questions?.length) objective.questions[0].answerKey = ["C"];
+  assert.match((await regradeScannerGroups(stale, sessionA, ["0"])).results[0].message ?? "", /变化|不匹配|版式/);
   await db.run("UPDATE users SET student_number = '92002' WHERE id = ?", studentA.id);
   await db.run("UPDATE users SET student_number = '91002' WHERE id = ?", studentB.id);
   const regrade = await regradeScannerGroups(card, sessionA, ["0"], null);

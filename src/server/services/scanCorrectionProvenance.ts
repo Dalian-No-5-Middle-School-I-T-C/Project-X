@@ -18,7 +18,7 @@ type VersionedSession = {
 };
 
 export function needsCorrectionProvenance(session: VersionedSession) {
-  // 没有版式指纹时，服务端原来记录的 card_version 仍按旧口径放行（与 v72 前一致）；
+  // 没有版式指纹时，服务端原来记录的 card_version 仍按旧口径放行（与 v74 前一致）；
   // 只有「完全没有版本」或「调用方自报后被升级」的会话才要求逐页重新核验。
   return (!session.layout_fingerprint && !session.card_version) || session.version_source === "legacy_verified";
 }
@@ -46,7 +46,7 @@ function inverseHomography(a: unknown, b: unknown): boolean {
 }
 
 /**
- * v72 前会话只有混合哈希，不能据此放行。逐页核对实际落库的 layout_json、
+ * v74 前会话只有混合哈希，不能据此放行。逐页核对实际落库的 layout_json、
  * 原图尺寸、二维码/兼容身份、识别矩阵和主识别 JSON；全部一致才允许显式升级。
  * 这只复用已有 OMR，不调用识别器，也不要求重新扫描。
  */
@@ -126,16 +126,22 @@ export async function verifySessionLayoutEvidence(
 }
 
 /** 显式升级只补写会话级的几何/判分版本；页面行留给识别与保存路径在人工核验后写。 */
-export async function upgradeSessionLayoutVersions(db: DbAdapter, card: AnswerCard, sessionId: string): Promise<void> {
+export async function upgradeSessionLayoutVersions(
+  db: DbAdapter,
+  card: AnswerCard,
+  sessionId: string,
+  options: { updateGradingVersion?: boolean } = {},
+): Promise<void> {
   const session = await db.get<VersionedSession>(
     "SELECT card_id,card_version,layout_fingerprint,grading_version,version_source FROM twain_scan_sessions WHERE id=?",
     sessionId,
   );
   if (!session || session.card_id !== card.id) throw new Error("原扫描会话与答题卡不匹配");
   const geometry = layoutFingerprint(card), grading = gradingVersion(card);
+  const advanceGrading = options.updateGradingVersion !== false;
   if (session.layout_fingerprint) {
     if (session.layout_fingerprint !== geometry) throw new Error("答题卡版式已变化，请重新识别，无需重新扫描");
-    if (session.grading_version !== grading) {
+    if (advanceGrading && session.grading_version !== grading) {
       await db.run("UPDATE twain_scan_sessions SET grading_version=? WHERE id=?", grading, sessionId);
     }
     return;
@@ -151,10 +157,17 @@ export async function upgradeSessionLayoutVersions(db: DbAdapter, card: AnswerCa
   const source = trustedUpload
     ? (session.version_source === "upload" ? "upload" : "layout_verified")
     : (["legacy", "legacy_verified"].includes(session.version_source) ? "legacy_verified" : "layout_verified");
-  await db.run(
-    "UPDATE twain_scan_sessions SET layout_fingerprint=?,grading_version=?,version_source=? WHERE id=?",
-    geometry, grading, source, sessionId,
-  );
+  if (advanceGrading) {
+    await db.run(
+      "UPDATE twain_scan_sessions SET layout_fingerprint=?,grading_version=?,version_source=? WHERE id=?",
+      geometry, grading, source, sessionId,
+    );
+  } else {
+    await db.run(
+      "UPDATE twain_scan_sessions SET layout_fingerprint=?,version_source=? WHERE id=?",
+      geometry, source, sessionId,
+    );
+  }
   // 这里刻意不碰 scan_correction_pages：恢复凭据的哈希覆盖了页面的版式列，补写这些列就得连带
   // 用「当前磁盘上的图片」重签凭据，而本函数只核对图片尺寸与原识别结果、不核对图片内容 ——
   // 换过原图的页会被洗成「已核验」。未补写的页面行由各读取处的 layout_json 逐页比对兜底；
@@ -225,7 +238,7 @@ export async function assertCorrectionGroupVersion(db: DbAdapter, card: AnswerCa
   const fingerprints: string[] = [];
   const required = requiresCorrectionPageProvenance(session);
   if (required && !sourceIds.length) throw new Error("原卷不存在，请刷新");
-  // v72 前的上传会话没有版面指纹，但仍带服务端记录的整卡哈希。哈希与当前卡全等
+  // v74 前的上传会话没有版面指纹，但仍带服务端记录的整卡哈希。哈希与当前卡全等
   // 说明卡面完全没变；对不上时就没有任何「这一页属于当前版式」的凭据，缺坐标行的
   // 页面必须拒绝入库，不能凭旧识别结果直接写正式成绩。
   const sessionLayoutTrusted = session.layout_fingerprint

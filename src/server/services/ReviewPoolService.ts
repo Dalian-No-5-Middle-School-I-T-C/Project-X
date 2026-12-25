@@ -516,7 +516,7 @@ export async function claimSpecificPaper(
       review_round: number | null;
       is_unit: number;
     } | undefined;
-    if (existing && !Number(existing.is_unit)) throw new ReviewPoolError("该切图不能领取，请从试卷池领取整篇作文");
+    if (existing && !Number(existing.is_unit)) throw new ReviewPoolError("该切图不能单独领取，请从试卷池领取整篇作文或完整题块");
     if (existing) {
       const essays = await loadEssayReviews(tx, examId, blockId, existing.student_id ?? undefined);
       const issue = essayReviewIssue(essays.get(cropId), cropId);

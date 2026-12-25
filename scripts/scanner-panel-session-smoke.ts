@@ -203,6 +203,8 @@ try {
     onScanSessionAbandoned: (_cardId: string, sid: string) => { abandonedSessions.push(sid); },
   }))); });
   await settle();
+  // Issue #321：版本更新检查卡要随扫描设置一起出现在扫描端（挂载被删掉时这条会红）。
+  assert(document.body.textContent?.includes("版本更新检查"), "Update check card is mounted in the scanner settings column");
   const checkbox = document.querySelector<HTMLButtonElement>('[role="checkbox"]');
   assert(checkbox, "Actual legacy-mode control is mounted");
   await act(async () => { checkbox.click(); });
@@ -258,8 +260,10 @@ try {
   await click("查看"); await settle();
   assert(document.querySelector('[role="dialog"] img[src*="page-1"]'), "View opens the retained page image");
   await act(async () => { document.querySelector<HTMLButtonElement>('[aria-label="关闭"]')!.click(); }); await settle();
+  failNextSnapshot = true;
   await click("重新识别此卡"); await settle();
-  assert.deepEqual(retryRequests, [{ groupId: "1" }]);
+  assert(document.body.textContent?.includes("页面详情刷新失败"), "详情临时不可用时单独提示，保留成功的重识别结果");
+  assert.deepEqual(retryRequests, [{ groupId: "1", previewOnly: true }]);
   assert(document.body.textContent?.includes("重识别告警：历史灰度卷需改用彩色"),
     "重新识别返回的告警要显示在扫描告警区");
   await click("刷新汇总"); await settle();

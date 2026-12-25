@@ -99,9 +99,19 @@ export class ExamRepository {
   }): Promise<ExamRecord[]> {
     // 考试日期语义与 listExamsForSelection 保持一致：取答题卡 exam_date，缺省回退创建日期
     // #246 auto_delete：按保留策略软删除（exam_archives.is_deleted=1）的考试不再出现在列表
-    let sql = `SELECT e.*, COALESCE(ac.exam_date, date(e.created_at)) as exam_date
+    // #392：补齐答题卡标题、年级/班级名与应考/已录统计，使扫描端本机与远端模式展示一致
+    let sql = `SELECT e.*,
+        ac.title as card_title,
+        ac.sided as card_sided,
+        g.name as grade_name,
+        c.name as class_name,
+        COALESCE(ac.exam_date, date(e.created_at)) as exam_date,
+        (SELECT COUNT(*) FROM exam_participants ep WHERE ep.exam_id = e.id) as participant_count,
+        (SELECT COUNT(*) FROM student_scores ss WHERE ss.exam_id = e.id) as graded_count
       FROM exams e
       LEFT JOIN answer_cards ac ON ac.id = e.card_id
+      LEFT JOIN grades g ON g.id = e.grade_id
+      LEFT JOIN classes c ON c.id = e.class_id
       WHERE 1=1
         AND NOT EXISTS (SELECT 1 FROM exam_archives ea WHERE ea.exam_id = e.id AND ea.is_deleted = 1)`;
     const params: unknown[] = [];

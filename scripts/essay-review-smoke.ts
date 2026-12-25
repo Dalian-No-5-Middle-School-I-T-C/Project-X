@@ -61,6 +61,12 @@ try {
       questions: test.maxima.map((score, i) => ({ id: test.id + i, number: test.first + i,
         score, style: "plain_subjective", kind: "plain_box", minHeightMm: 30 })) });
   }
+  const blankId = "continued-blank";
+  card.bodyBlocks.push({ id: blankId, type: "subjective", blockKind: "fill_blank", title: "填空题",
+    questions: Array.from({ length: 240 }, (_, i) => ({
+      id: "blank-" + i, number: 11 + i, score: i === 0 ? 15 : 0, kind: "blank", style: "plain_subjective", minHeightMm: 12,
+    })),
+  });
   const cards = new CardRepository(db);
   await cards.createCard(card);
   await cards.updateCard(card);
@@ -544,6 +550,112 @@ try {
     assert.equal(finalCrop.status, "reviewed", "第二位老师提交后完成第二评");
     assert.equal(Number(finalCrop.final_score), 8, "两票按 ceil 取整写入正式分");
   }
+  // 填空题仅首空有分值，跨页的零分小空随主图展示，整份只领一次。
+  const blankParts = buildLayout(card).pages.flatMap(page => page.blocks.flatMap((block, i) =>
+    block.blockId === blankId && block.type === "subjective"
+      ? [{ id: randomUUID(), page: page.pageNumber, segment: i + 1, numbers: block.questions.map(q => String(q.questionNumber)) }] : []));
+  assert.ok(blankParts.length > 1);
+  const blankSource = (page: number) => "blank-" + source(page);
+  const blankPages = [...new Set(blankParts.map(p => p.page))].map(page => ({ recordId: blankSource(page), pageNum: page, layoutPage: page, side: "front" }));
+  assert.ok(blankPages.length >= 2 && blankParts.length >= 3);
+  await db.run(`INSERT INTO twain_scan_sessions(id,card_id,name,status,page_count) VALUES ('blank-session',?,'填空题原卷','completed',?)`, card.id, blankPages.length);
+  const blankOriginal = (page: number) => path.join(originalDir, `blank-${page}.png`);
+  for (const page of blankPages) {
+    await sharp({ create: { width: 60 + page.pageNum, height: 40, channels: 3, background: "#ABCDEF" } }).png().toFile(blankOriginal(page.pageNum));
+    await db.run(`INSERT INTO twain_scan_records(id,session_id,card_id,student_id,image_path,page_num,side,ocr_status)
+      VALUES (?,'blank-session',?,'80002',?,?,?,'done')`, page.recordId, card.id, blankOriginal(page.pageNum), page.pageNum, page.side);
+  }
+  for (const teacher of [a, b]) {
+    await db.run("INSERT INTO review_assignments (exam_id,block_id,teacher_id) VALUES (?,?,?)", exam, blankId, teacher);
+  }
+  await db.run("INSERT INTO scanner_submissions(exam_id,session_id,group_id,student_number,state,pages_json) VALUES (?,'blank-session','blank','80002','saved',?)",
+    exam, JSON.stringify(blankPages));
+  for (const piece of blankParts) {
+    await insert(piece.id, piece.page, piece.segment, blankId, "twain_scan_record", blankSource(piece.page), other);
+    await db.run("UPDATE answer_block_crops SET question_numbers=? WHERE id=?", JSON.stringify(piece.numbers), piece.id);
+  }
+  await upsertBlockConfig(exam, blankId, { reviewMode: 2, disputeThreshold: 1, arbitratorId: arb, scoringMode: "per_question", hasHalfPoint: 0 }, db);
+  assert.equal((await getPoolSummary(exam, blankId, a, db)).totalCount, 1);
+  await assert.rejects(claimSpecificPaper(exam, blankId, blankParts[1].id, a, db), /不能单独领取/);
+  const blank = await claimNextPaper(exam, blankId, a, db);
+  assert.deepEqual(blank.reviewImages?.map(image => image.id), blankParts.map(piece => piece.id));
+  assert.deepEqual(blank.questionMaxScores, { 11: 15 });
+  const blankVote = (userId: number, score: number) => submitReviewCropScores({
+    examId: exam, cropId: blank.id, userId, status: "reviewed", scores: [{ questionNumber: 11, scoreType: "subjective", score }],
+  });
+  await blankVote(a, 12);
+  assert.equal((await claimNextPaper(exam, blankId, b, db)).id, blank.id);
+  assert.equal((await blankVote(b, 6)).disputed, true);
+  const blankDisputes = await (await request("arbitrator", disputesRoute + "?blockId=" + blankId)).json();
+  const [dispute] = blankDisputes.data;
+  assert.deepEqual(dispute.questionNumbers, [11]);
+  assert.deepEqual(dispute.questions, [{ number: 11, maxScore: 15, step: 1 }]);
+  assert.deepEqual(dispute.reviewImages.map((image: { id: string }) => image.id), blankParts.map(p => p.id));
+  assert.deepEqual(dispute.originalPages.map((p: {pageNumber: number}) => p.pageNumber), blankPages.map(p => p.pageNum));
+  for (const page of dispute.originalPages) {
+    const original = await request("arbitrator", page.imageUrl);
+    assert.equal(original.status, 200);
+    assert.deepEqual(Buffer.from(await original.arrayBuffer()), await readFile(blankOriginal(page.pageNumber)));
+    assert.equal((await request("first", page.imageUrl)).status, 403);
+  }
+  const resolveBlank = (questionScores: Record<string, number>) =>
+    request("arbitrator", `/api/review-arbitration/crops/${blank.id}/resolve`, { questionScores });
+  assert.equal((await resolveBlank({ 11: 10, 12: 0 })).status, 400, "拒绝给零分小空写仲裁分");
+  const resolvedBlank = await resolveBlank({ 11: 10 });
+  assert.equal(resolvedBlank.status, 200, await resolvedBlank.clone().text());
+  const marks = await db.all<{ question_number: number; score: number }>(
+    "SELECT question_number,score FROM question_scores WHERE exam_id=? AND student_id=? AND question_number BETWEEN 11 AND 250", exam, other);
+  assert.deepEqual(marks.map(q => [q.question_number, q.score]), [[11, 10]]);
+  assert.equal((await getPoolSummary(exam, blankId, a, db)).inPoolCount, 0);
+  await assert.rejects(claimNextPaper(exam, blankId, a, db), /暂无可用试卷/);
+  // 首张已裁决，末张也设为计分题。只有末张争议时，仲裁人需要查看同卷首图和中间的零分续图。
+  const tail = blankParts.at(-1)!;
+  const tailNumber = Number(tail.numbers[0]);
+  await db.run("UPDATE subjective_questions SET score=8 WHERE block_id=? AND number=?", blankId, tailNumber);
+  for (const image of dispute.reviewImages) assert.equal((await request("arbitrator", image.imageUrl)).status, 403);
+  for (const [teacher, score] of [[a, 8], [b, 3]] as const) {
+    await claimSpecificPaper(exam, blankId, tail.id, teacher, db);
+    await submitReviewCropScores({ examId: exam, cropId: tail.id, userId: teacher, status: "reviewed",
+      scores: [{ questionNumber: tailNumber, scoreType: "subjective", score }] });
+  }
+  const [tailDispute] = (await (await request("arbitrator", disputesRoute + "?blockId=" + blankId)).json()).data;
+  assert.equal(tailDispute.cropId, tail.id);
+  assert.deepEqual(tailDispute.reviewImages.map((image: {id:string}) => image.id), blankParts.map(p => p.id));
+  for (const image of tailDispute.reviewImages) {
+    const response = await request("arbitrator", image.imageUrl);
+    assert.equal(response.status, 200, "只有末张有争议时也要能读全组切图");
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), await readFile(file(image.id)));
+    assert.equal((await request("pupil", image.imageUrl)).status, 403);
+  }
+  assert.equal((await request("arbitrator", `/api/review-arbitration/crops/${tail.id}/resolve`,
+    { questionScores: { [tailNumber]: 6 } })).status, 200);
+  for (const image of tailDispute.reviewImages) assert.equal((await request("arbitrator", image.imageUrl)).status, 403);
+  // 另一份卷的首图还没人批，末图先进入二评。跨切片教师仅在持有末图期间能查看这份卷的配套图片。
+  const secondParts = blankParts.map(part => ({ ...part, id: randomUUID() }));
+  const secondPages = blankPages.map(page => ({ ...page, recordId: "second-" + page.recordId }));
+  await db.run("INSERT INTO scanner_submissions(exam_id,session_id,group_id,student_number,state,pages_json) VALUES (?,'second-blank','blank','80001','saved',?)",
+    exam, JSON.stringify(secondPages));
+  for (const piece of secondParts) {
+    await insert(piece.id, piece.page, piece.segment, blankId, "twain_scan_record", "second-" + blankSource(piece.page), student);
+    await db.run("UPDATE answer_block_crops SET question_numbers=? WHERE id=?", JSON.stringify(piece.numbers), piece.id);
+  }
+  await db.run("UPDATE review_assignments SET assigned_student_ids=? WHERE exam_id=? AND block_id=? AND teacher_id=?",
+    JSON.stringify([other]), exam, blankId, b);
+  const finalPart = secondParts.at(-1)!;
+  await claimSpecificPaper(exam, blankId, finalPart.id, a, db);
+  await submitReviewCropScores({ examId: exam, cropId: finalPart.id, userId: a, status: "reviewed",
+    scores: [{ questionNumber: tailNumber, scoreType: "subjective", score: 7 }] });
+  const checkCompanions = async (expected: number) => {
+    for (const piece of secondParts.slice(0, -1)) {
+      assert.equal((await request("second", `/api/answer-block-crops/${piece.id}/image`)).status, expected);
+    }
+  };
+  await checkCompanions(403);
+  await claimSpecificPaper(exam, blankId, finalPart.id, b, db);
+  await checkCompanions(200);
+  await releasePaper(exam, blankId, finalPart.id, b, db);
+  await checkCompanions(403);
+  console.log(`${db.dialect}: ${blankParts.length} fill-blank panels as one review`);
   console.log(`${db.dialect}: ${parts.length} ordered panels, incomplete receipt and files, late first page, legacy claim, student renumbering and reuse, ambiguous replay, inherited half-point vote 20.5, invalid draft rejected with claim and votes retained, ceil double review 5.5 + 1 = 6.5, block full mark 8.5, sparse double reviews 1.5 + 1.5 + 1 = 4, unreachable totals return 422 with claims and votes retained, arbitration 32, latest import 45, amendment identical keeps publish / disputed rejected / changed unpublishes, analysis cache invalidated on question swap, privileged quota exempt, ranking binding 1/2 pct 100/0`);
 } finally {
   server.close();

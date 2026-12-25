@@ -253,6 +253,7 @@ CREATE TABLE IF NOT EXISTS subjective_question_images (
     asset_id       TEXT NOT NULL,
     original_name  TEXT,
     width_mm       REAL,
+    placement_json TEXT,
     height_mm      REAL,
     align          TEXT DEFAULT 'left',         -- left / center / right
     sort_order     INTEGER DEFAULT 0
@@ -481,6 +482,8 @@ CREATE TABLE IF NOT EXISTS twain_scan_sessions (
     warnings_json TEXT,
     id          TEXT PRIMARY KEY,
     card_id     TEXT NOT NULL,
+    exam_id     INTEGER,
+    exam_origin TEXT,
     name        TEXT NOT NULL DEFAULT '',
     dpi         INTEGER NOT NULL DEFAULT 300,
     duplex      INTEGER NOT NULL DEFAULT 1,
@@ -535,6 +538,7 @@ CREATE TABLE IF NOT EXISTS twain_student_grading_results (
 );
 
 CREATE INDEX IF NOT EXISTS idx_twain_sessions_card ON twain_scan_sessions(card_id);
+-- v73 adds idx_twain_sessions_exam after upgrading existing session tables.
 CREATE INDEX IF NOT EXISTS idx_twain_records_session ON twain_scan_records(session_id);
 CREATE INDEX IF NOT EXISTS idx_twain_records_card ON twain_scan_records(card_id);
 CREATE INDEX IF NOT EXISTS idx_twain_records_student ON twain_scan_records(student_id);
@@ -791,6 +795,7 @@ INSERT OR IGNORE INTO data_retention_policies (id, name, retain_days, auto_archi
 CREATE TABLE IF NOT EXISTS scanner_submissions (
     exam_id INTEGER NOT NULL REFERENCES exams(id) ON DELETE CASCADE,
     session_id TEXT NOT NULL, group_id TEXT NOT NULL, student_number TEXT NOT NULL,
+    student_id INTEGER NULL,
     state VARCHAR(16) NOT NULL DEFAULT 'pending', previously_saved INTEGER NOT NULL DEFAULT 0,
     pages_json TEXT NOT NULL, result_json TEXT, score_snapshot TEXT,
     PRIMARY KEY (exam_id, session_id, group_id)

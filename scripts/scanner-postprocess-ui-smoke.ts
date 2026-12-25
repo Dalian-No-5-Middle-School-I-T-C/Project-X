@@ -104,6 +104,7 @@ const puts: Array<{ groupId: string; draft: boolean; pages: Array<{ sourceId: st
 const correctionGets: string[] = [];
 const deletes: Array<{ url: string; body: { groupIds: string[]; force?: boolean; previewOnly?: boolean } }> = [];
 const saveBodies: unknown[] = [];
+const regradeBodies: unknown[] = [];
 const saveCalls: string[] = [];
 const discards: Array<{ url: string; body: unknown }> = [];
 const participantUrls: string[] = [];
@@ -180,6 +181,10 @@ install("fetch", async (input: unknown, init?: RequestInit) => {
     busyCancelled = true;
     busyCancels += 1;
     return Response.json({ status: "cancelled", message: "扫描已取消" }, { status: busyCancelStatus });
+  }
+  if (method === "POST" && url.endsWith("/session/scan-1/regrade")) {
+    regradeBodies.push(JSON.parse(String(init?.body)));
+    return Response.json({ results: [{ groupId: "2", ok: true }] });
   }
   const sessionMatch = url.match(/\/api\/scanner\/session\/([^/]+)\/(validate|results)/);
   if (sessionMatch) {
@@ -277,7 +282,7 @@ install("fetch", async (input: unknown, init?: RequestInit) => {
 });
 
 const { createRoot } = await import("react-dom/client");
-const { ScannerPostprocessPage } = await import("../src/apps/answer-card/client/components/ScannerPostprocessPage");
+const { ScannerPostprocessPage, runGroupBatches } = await import("../src/apps/answer-card/client/components/ScannerPostprocessPage");
 const { TooltipProvider } = await import("../src/apps/answer-card/client/components/ui/v2");
 const { scannerUploadManager } = await import("../src/apps/answer-card/client/lib/scannerUploadManager");
 const uploads: StartUploadInput[] = [];
@@ -323,6 +328,20 @@ const digitCell = (index: number, digit: number) => layout.elements.find(
   element => element.type === "student_digit" && element.digitIndex === index && element.digit === digit)!.id;
 const optionCell = (question: number, option: string) => layout.elements.find(
   element => element.type === "objective_option" && element.questionNumber === question && element.option === option)!.id;
+
+for (const count of [100, 101, 200, 201]) {
+  const calls: number[] = [];
+  const groupIds = Array.from({ length: count }, (_, i) => String(i));
+  const outcome = await runGroupBatches([{ sessionId: "batch", groupIds }], async (_, ids) => {
+    calls.push(ids.length);
+    if (count === 201 && calls.length === 2) throw new Error("中间批失败");
+    return { results: ids.map(groupId => ({ groupId, ok: true })) };
+  });
+  assert.equal(calls.length, Math.ceil(count / 100));
+  assert.ok(calls.every(n => n <= 100));
+  assert.equal(outcome.ok, count === 201 ? 101 : count);
+  assert.deepEqual(outcome.failedKeys, count === 201 ? groupIds.slice(100, 200).map(id => "batch/" + id) : []);
+}
 
 let failure: unknown = null;
 try {
@@ -374,6 +393,12 @@ try {
   await clickText("全选当前结果（1）");
   assert.equal(document.querySelector('[aria-label="选择 10003"]')?.getAttribute("aria-pressed"), "true");
   assert.match(text(), /删除选中（1）/);
+  dom.window.confirm = () => true;
+  await clickText("按最新答案重判正常卷（1）");
+  await settle();
+  assert.deepEqual(regradeBodies, [{ groupIds: ["2"] }]);
+  assert.match(text(), /已重判 1 张/);
+  await clickText("全选当前结果（1）");
   await clickText("全部 3");
   await clickText("列表");
   const selectHeader = () => document.querySelector('thead [role="checkbox"][aria-label="全选当前结果"]');

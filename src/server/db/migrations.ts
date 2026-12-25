@@ -1426,10 +1426,25 @@ MIGRATIONS.push({ version: 71, name: "invalidate-unverified-crop-revisions", up(
   db.exec("UPDATE answer_block_crops SET correction_revision = NULL WHERE correction_revision IS NOT NULL");
 } });
 
-// v72: 几何与判分版本分离。历史混合 card_version 原样保留，新列不回填，
+MIGRATIONS.push({ version: 72, name: "question-image-placement", up(db) {
+  addColumnIfMissing(db, "subjective_question_images", "placement_json", "TEXT");
+} });
+
+// v73: 扫描会话显式绑定 exam_id 与 exam_origin（#392），支持扫描端按考试选择、消歧一卡多考并在服务端兜底隔离远端暂存会话。
+MIGRATIONS.push({ version: 73, name: "scanner-session-exam-id", up(db) {
+  addColumnIfMissing(db, "twain_scan_sessions", "exam_id", "INTEGER");
+  addColumnIfMissing(db, "twain_scan_sessions", "exam_origin", "TEXT");
+  if (hasTable(db, "twain_scan_sessions")) {
+    db.exec("CREATE INDEX IF NOT EXISTS idx_twain_sessions_exam ON twain_scan_sessions(exam_id)");
+  }
+} });
+
+// v74: 几何与判分版本分离。历史混合 card_version 原样保留，新列不回填，
 // 防止把答案也混入的旧哈希误认为可验证的版面哈希。
-MIGRATIONS.push({ version: 72, name: "scanner-layout-grading-versions", up(db) {
+MIGRATIONS.push({ version: 74, name: "scanner-layout-grading-versions", up(db) {
   db.transaction(() => {
+    // 早期重判分支也占用了 72、73，补齐可能被同号记录跳过的主线结构。
+    for (const migration of MIGRATIONS.filter(m => m.version === 72 || m.version === 73)) migration.up(db);
     addColumnIfMissing(db, "twain_scan_sessions", "layout_fingerprint", "VARCHAR(24)");
     addColumnIfMissing(db, "twain_scan_sessions", "grading_version", "VARCHAR(24)");
     addColumnIfMissing(db, "scan_correction_pages", "layout_fingerprint", "VARCHAR(24)");
@@ -1437,9 +1452,9 @@ MIGRATIONS.push({ version: 72, name: "scanner-layout-grading-versions", up(db) {
   })();
 } });
 
-// v73: 回执在学生首次入库时绑定稳定的学生 ID。学号可以被改给别人复用，
+// v75: 回执在学生首次入库时绑定稳定的学生 ID。学号可以被改给别人复用，
 // 重判若继续按学号查用户，会把甲的原卷成绩写到乙名下。
-MIGRATIONS.push({ version: 73, name: "scanner-submission-student-id", up(db) {
+MIGRATIONS.push({ version: 75, name: "scanner-submission-student-id", up(db) {
   addColumnIfMissing(db, "scanner_submissions", "student_id", "INTEGER");
 } });
 

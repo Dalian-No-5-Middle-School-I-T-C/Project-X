@@ -5,7 +5,7 @@ import { examClassJoin, examClassId, examClassJoinedAt } from "../services/examC
 import { ZipArchive } from "archiver";
 import XLSX from "xlsx";
 import { competitionRank } from "../../shared/ranking";
-import { buildExamGroupExportOverview, examGroupSubjectLabels, selectExamGroupExportMembers, type ExamGroupExportScore } from "../services/examGroupExport";
+import { buildExamGroupExportOverview, examGroupSubjectLabels, rankExportClasses, selectExamGroupExportMembers, type ExamGroupExportScore } from "../services/examGroupExport";
 import { AnalysisRepository } from "../repositories/AnalysisRepository";
 import { getAnalysisThresholds } from "../services/analysisConfig";
 import { decryptField } from "../lib/field-crypto";
@@ -631,17 +631,10 @@ router.post("/export", requireReadableGroup, requireGroupViewScores, async (req:
         WHERE ss.exam_id = ?
         ORDER BY ss.total_score DESC, (c.id IS NOT NULL AND c.archived_at IS NULL AND g.archived_at IS NULL) DESC, ${examClassJoinedAt()} DESC, c.id DESC
       `, m.exam_id) as Array<{ student_id: number; total_score: number; class_id: number | null; class_name: string | null }>;
-      const classRankMap = new Map<number, number>();
+      const classRankMap = rankExportClasses(classSorted);
       const studentClassName = new Map<number, string | null>();
-      const cGroups = new Map<string, Array<{ student_id: number; total_score: number }>>();
       for (const cs of classSorted) {
-        const key = cs.class_id == null ? "__unassigned__" : String(cs.class_id);
-        if (!cGroups.has(key)) cGroups.set(key, []);
-        cGroups.get(key)!.push({ student_id: cs.student_id, total_score: cs.total_score });
         if (!studentClassName.has(cs.student_id)) studentClassName.set(cs.student_id, cs.class_name);
-      }
-      for (const cg of cGroups.values()) {
-        competitionRank(cg, (r) => r.total_score, (r, rank) => { classRankMap.set(r.student_id, rank); });
       }
 
       // Per-student map of question scores and identity (班级/姓名/考号)

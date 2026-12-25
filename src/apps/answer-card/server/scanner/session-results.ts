@@ -1,8 +1,9 @@
+import { gradingVersion } from "../../../../shared/cardVersion";
 import { buildLayout } from "../../../../shared/layout";
-import { gradeCombinedRecognition, gradeSessionStudentResults, type CombinedStudentResult } from "../../../../shared/grading";
+import { pageGradingRow, gradeCombinedRecognition, gradeSessionStudentResults, type CombinedStudentResult } from "../../../../shared/grading";
 import { mapScanPageToLayout, type ScanBatchResponse, type ScanBatchPage } from "../../../../shared/scanPages";
 import type { AnswerCard, CombinedRecognitionResult } from "../../../../shared/types";
-import type { ScanRecordWithResult, StudentGradingResultRow } from "../database/scan-store";
+import type { ScanRecordWithResult } from "../database/scan-store";
 
 export function groupSessionPages(card: AnswerCard, records: ScanRecordWithResult[]) {
   const pageCount = buildLayout(card).pages.length;
@@ -149,15 +150,35 @@ export function legacySessionBlockReason(opts: {
   return null;
 }
 
+export type SavedSessionGrade = {
+  groupId: string;
+  result: CombinedStudentResult & { gradingVersion?: string };
+  scores: Pick<CombinedStudentResult, "objectiveScore" | "subjectiveScore" | "totalScore">;
+};
+
+function matchesSavedPaper(prior: SavedSessionGrade["result"], computed: CombinedStudentResult, version: string): boolean {
+  if (prior.pages?.length !== computed.pages.length ||
+      !computed.pages.every((page, index) => prior.pages[index].recordId === page.recordId)) return false;
+  if (prior.gradingVersion) return prior.gradingVersion === version;
+  // 旧回执没有逐卷判分版本。用机器判的逐页分核对扣分规则，避开可能被老师改过的整卷分和选项。
+  const rules = (result: CombinedStudentResult) => JSON.stringify([
+    result.pages.map(page => [page.objectiveScore, page.subjectiveScore]),
+    result.objectiveQuestions.map(q => [q.questionNumber, q.correctOptions, q.maxScore]),
+    result.subjectiveQuestions.map(q => [q.questionNumber, q.questionId, q.maxScore]),
+  ]);
+  return rules(prior) === rules(computed);
+}
+
 /** Recompute from authoritative records. A partial cache must never hide failed cards. */
 export async function collectSessionResults(
   card: AnswerCard,
   records: ScanRecordWithResult[],
-  cached: StudentGradingResultRow[],
+  cached: SavedSessionGrade[],
   save?: (result: CombinedStudentResult) => Promise<void | boolean>,
 ): Promise<ScanBatchResponse> {
   const { pageCount, groups } = groupSessionPages(card, records);
   const response: ScanBatchResponse = { results: [], failures: [] };
+  const version = cached.length ? gradingVersion(card) : "";
   // 安全 R34：兼容模式的页序可信度是**整批**属性，先算一次，再让每份卡各自失败闭合。
   const legacyBlock = legacySessionBlockReason({ pageCount, sided: card.sided, records, groups });
   const studentGroups = new Map<string, Set<string>>();
@@ -183,23 +204,25 @@ export async function collectSessionResults(
       if (!studentId) throw new Error("未识别到学号，请核对图片并填写正确学号后重试");
       if ((studentGroups.get(studentId)?.size ?? 0) > 1) throw new Error("同一学号出现多份答题卡，请核对后重新扫描");
       stage = "grading";
-      const combined = gradeSessionGroup(card, rows, studentId);
-      const prior = cached.find(r => r.student_id === studentId);
-      let saved = Boolean(prior && prior.objective_json === JSON.stringify(combined.objectiveQuestions)
-        && prior.subjective_json === JSON.stringify(combined.subjectiveQuestions)
-        && prior.total_score === combined.totalScore && prior.max_score === combined.totalMaxScore
-        && prior.page_count === combined.pageCount);
+      let combined = gradeSessionGroup(card, rows, studentId);
+      const prior = cached.find(r => r.groupId === groupId && r.result.studentId === studentId);
+      // 原卷和判分版本决定是否已入库，正式分从成绩表回读，避免老师改分后重试覆盖。
+      let saved = false;
+      if (prior && matchesSavedPaper(prior.result, combined, version)) {
+        combined = { ...combined, ...prior.scores };
+        saved = true;
+      }
       if (save && !saved) {
         stage = "saving";
         saved = (await save(combined)) !== false;
       }
       response.results.push({
         groupId, studentId, pages: pages.map((page, index) => ({ ...combined.pages[index], ...page,
-          grading: gradeCombinedRecognition(card, page.recordId, {
+          grading: pageGradingRow(gradeCombinedRecognition(card, page.recordId, {
             status: "ok", studentId: { status: "ok", value: studentId },
             questions: JSON.parse(rows[index].record.recognition!.objective_json ?? "[]"),
             subjectiveQuestions: JSON.parse(rows[index].record.recognition!.subjective_json ?? "[]"),
-          } as CombinedRecognitionResult),
+          } as CombinedRecognitionResult)),
         })),
         saved, totalScore: combined.totalScore, maxScore: combined.totalMaxScore,
         objectiveScore: combined.objectiveScore, objectiveMaxScore: combined.objectiveMaxScore,

@@ -242,7 +242,7 @@ try {
   assert.equal((await items()).length,0,"unselected ordinary papers stay out of exception list after partial save");
   const complete = await fetch(`${fixture.baseUrl}/api/scanner/upload/sessions/${session.id}/complete`,{method:"POST",headers:{"X-Api-Key":info.key,"Content-Type":"application/json"},body:"{}"});
   assert.equal(complete.status,409); assert.equal((await complete.json()).code,"SESSION_CARD_VERSION_UNKNOWN");
-  // v72 起版式指纹与判分版本分开：会话自带的旧混合哈希对不上当前卡时，直接判「版本已变化」，
+  // v74 起版式指纹与判分版本分开：会话自带的旧混合哈希对不上当前卡时，直接判「版本已变化」，
   // 不能靠订正打开动作把它当成新版；哈希与当前卡一致时按旧口径放行。打开订正不整会话扫库，
   // 版式指纹仍由 complete / 识别路径补写。
   await db.run("UPDATE twain_scan_sessions SET card_version=?,version_source='upload' WHERE id=?","0".repeat(24),session.id);

@@ -733,7 +733,7 @@ export function ScoreDetailPage({ examId, examName, subject, onBack }: Props) {
       </Tabs>
 
       {/* Modals */}
-      {showExport && <ExportModal examId={examId} examName={examName} classId={classId || undefined} onClose={() => setShowExport(false)} />}
+      {showExport && <ExportModal examId={examId} examName={examName} classId={classId || undefined} classes={classes} onClose={() => setShowExport(false)} />}
       <ThresholdSettingsDialog open={showThresholdSettings} onClose={() => setShowThresholdSettings(false)} />
       {showBorderline && (
         <BorderlineDialog examId={examId} examName={examName} classes={classes} onClose={() => setShowBorderline(false)} />

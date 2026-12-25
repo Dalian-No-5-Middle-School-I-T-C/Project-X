@@ -143,11 +143,18 @@ function scaledGcd(left: number, right: number): number {
  * 人工改分步进：按计分规则实际能产生的分值求最大公约数。
  * 多选规则常给出 2/4 这类分档，用「满分 ÷ 选项数」当步进会把合法分值判成非法。
  */
-/** 机改存量分的合法下限：配置了负向错选扣分时允许 [-maxScore, 0]，其余从 0 起。 */
+/** 机改存量分的合法下限：计分规则含任何负向得分项时允许 [-maxScore, 0]，其余从 0 起。 */
 export function objectiveMinimumScore(maxScore: number, scoringRule: ObjectiveScoringRule | undefined | null): number {
   const maximum = Number(maxScore);
   const bound = Number.isFinite(maximum) ? Math.abs(maximum) : 0;
-  return Number(scoringRule?.wrongOrExtraScore ?? 0) < 0 ? -bound : 0;
+  if (!scoringRule) return 0;
+  if (Number(scoringRule.wrongOrExtraScore ?? 0) < 0) return -bound;
+  const partialValues = scoringRule.type === "fixed_partial"
+    ? [scoringRule.partialScore]
+    : scoringRule.type === "per_selected_count"
+      ? Object.values(scoringRule.partialScores ?? {})
+      : Object.values(scoringRule.partialScoresByCorrectCount ?? {}).flatMap((row) => Object.values(row ?? {}));
+  return partialValues.some((value) => Number(value) < 0) ? -bound : 0;
 }
 
 export function objectiveScoringStep(
@@ -638,19 +645,20 @@ export function gradeSessionStudentResults(
       }
     }
 
+    const scoped = pageGradingRow(row, reportedNumbers);
     return {
       recordId: page.recordId,
       pageNum: page.pageNum,
       side: page.side,
       imagePath: page.imagePath,
-      objectiveScore: row.objectiveScore,
-      objectiveMaxScore: row.objectiveMaxScore,
-      subjectiveScore: row.subjectiveScore,
-      subjectiveMaxScore: row.subjectiveMaxScore,
-      totalScore: row.totalScore,
-      totalMaxScore: row.totalMaxScore,
+      objectiveScore: scoped.objectiveScore,
+      objectiveMaxScore: scoped.objectiveMaxScore,
+      subjectiveScore: scoped.subjectiveScore,
+      subjectiveMaxScore: scoped.subjectiveMaxScore,
+      totalScore: scoped.totalScore,
+      totalMaxScore: scoped.totalMaxScore,
       ocrStatus: page.ocrStatus,
-      needsReviewCount: row.needsReviewCount
+      needsReviewCount: scoped.needsReviewCount
     };
   });
 
@@ -681,4 +689,27 @@ export function gradeSessionStudentResults(
     objectiveQuestions: allObjectiveQuestions,
     subjectiveQuestions: allSubjectiveQuestions
   };
+}
+
+/** 整卡合并需要未识别题的占位项，单页明细和单页满分只统计本页实际上报的题。 */
+export function pageGradingRow(graded: CombinedGradingRow, reported = new Set(
+  graded.recognition.questions.map(item => Number(item.questionNumber))
+)): CombinedGradingRow {
+  const questions = graded.questions.filter(q => reported.has(Number(q.questionNumber)));
+  const score = roundScore(questions.reduce((sum, q) => sum + q.score, 0));
+  const maxScore = roundScore(questions.reduce((sum, q) => sum + q.maxScore, 0));
+  return {
+    ...graded, questions, score, maxScore, objectiveScore: score, objectiveMaxScore: maxScore,
+    totalScore: roundScore(score + graded.subjectiveScore),
+    totalMaxScore: roundScore(maxScore + graded.subjectiveMaxScore),
+    issueCount: questions.filter(q => q.status === "missing_key").length + (graded.recognition.status === "ok" ? 0 : 1),
+    needsReviewCount: questions.filter(q => q.needsReview).length + graded.subjectiveQuestions.filter(q => q.needsReview).length,
+  };
+}
+
+/** 流式首次识别、重识别、重判与整卡订正共用单页口径。 */
+export function computePageScopedGrade(card: AnswerCard, fileName: string, recognition: CombinedRecognitionResult) {
+  const { objectiveScore, objectiveMaxScore, subjectiveScore, subjectiveMaxScore, totalScore, totalMaxScore, needsReviewCount }
+    = pageGradingRow(gradeCombinedRecognition(card, fileName, recognition));
+  return { objectiveScore, objectiveMaxScore, subjectiveScore, subjectiveMaxScore, totalScore, maxScore: totalMaxScore, needsReviewCount };
 }

@@ -68,8 +68,7 @@ export function applyObjectiveAnswerPreview(block: ObjectiveBlock, preview: Obje
   for (const row of preview.rows) {
     const question = questions.find((item) => item.questionNumber === row.questionNumber);
     if (!question) return false;
-    if (row.options.length > 0) question.answerKey = [...row.options];
-    else delete question.answerKey;
+    question.answerKey = [...row.options];
   }
   block.questions = questions;
   block.answerKey = normalizeObjectiveAnswerKey(block);

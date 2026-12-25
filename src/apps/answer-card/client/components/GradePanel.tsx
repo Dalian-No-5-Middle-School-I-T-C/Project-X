@@ -16,7 +16,12 @@ interface Props {
   onBack: () => void;
 }
 
-export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
+export function GradePanel(props: Props) {
+  // 切换题块时隔离旧会话的在途回包、快捷键和改票状态。
+  return <GradeSession key={`${props.teacherId}:${props.examId}:${props.blockId}`} {...props} />;
+}
+
+function GradeSession({ examId, blockId, onBack }: Props) {
   const [queue, setQueue] = useState<ReviewBlockCropItem[]>([]);
   const [currentIndex, setCurrentIndex] = useState(0);
   const [zoom, setZoom] = useState(1);
@@ -33,18 +38,21 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
   const [claiming, setClaiming] = useState(false);
   /** 手动「领取下一份」与提交后的自动续领共用这把在途锁。 */
   const claimingRef = useRef(false);
-  const [sessionLoaded, setSessionLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [annotations, setAnnotations] = useState<ReviewAnnotation[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [errorTone, setErrorTone] = useState<"success" | "error">("error");
-  const [scoringMode, setScoringMode] = useState<string>("block_total");
+  const [scoringMode, setScoringMode] = useState<"block_total" | "per_question" | null>(null);
   const imageRef = useRef<HTMLDivElement>(null);
 
-  const current = queue[currentIndex];
+  // 改票临时覆盖工作区，已批卷始终不进入待评队列。
+  const current = amendTarget ?? queue[currentIndex];
+  const navigationLocked = Boolean(amendTarget) || saving;
   const [selectedPartId, setSelectedPartId] = useState<string | null>(null);
   const parts = current?.reviewImages;
   const part = parts?.find(image => image.id === selectedPartId) ?? parts?.[0] ?? current;
-  const partLabel = (index: number, page: number) => `作文第 ${index + 1} 段（第 ${page} 页）`;
+  const partLabel = (index: number, page: number) => `${parts?.[index]?.label ?? "作文"}第 ${index + 1} 段（第 ${page} 页）`;
   const supportsPerQuestion = Boolean(parts?.length && current.questionNumbers.length === 1);
   const currentScore = current ? (draftScores[current.id] ?? current.score ?? 0) : 0;
   const maxScore = current?.maxScore ?? 0;
@@ -55,17 +63,13 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
   const supportsPerQuestionList = scoringMode === "per_question" && perQuestionEntries.length > 0;
   const questionValue = (number: string): string => {
     if (!current) return "";
-    const draft = questionDrafts[current.id]?.[number];
-    if (draft !== undefined) return draft;
-    const saved = current.questionScores?.[number];
-    return saved != null ? String(saved) : "";
+    return questionDrafts[current.id]?.[number] ?? "";
   };
   const setQuestionValue = (number: string, value: string) => {
     if (!current) return;
-    setQuestionDrafts((prev) => ({
-      ...prev,
-      [current.id]: { ...(prev[current.id] ?? {}), [number]: value },
-    }));
+    const next = { ...questionDrafts, [current.id]: { ...questionDrafts[current.id], [number]: value } };
+    setQuestionDrafts(next);
+    saveSession(currentIndex, draftScores, amendTarget ? queue[currentIndex]?.id : current.id, next);
   };
   const perQuestionComplete = supportsPerQuestionList && perQuestionEntries.every(([number]) => {
     const raw = questionValue(number);
@@ -91,7 +95,7 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
 
   // Issue #174: 从试卷池领取下一份（题块总分模式同样走池，避免重复批阅）
   const claimNext = useCallback(async () => {
-    if (claimingRef.current) return;
+    if (claimingRef.current || navigationLocked) return;
     claimingRef.current = true;
     setClaiming(true);
     setError(null);
@@ -108,7 +112,7 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
       claimingRef.current = false;
       setClaiming(false);
     }
-  }, [examId, blockId, appendClaimedPaper]);
+  }, [examId, blockId, appendClaimedPaper, navigationLocked]);
 
   // 提交后队列清空时自动续领一份；池里没有卷只提示批完，不当作错误。
   // 与手动领取共用 claimingRef：并发两次领取会在服务端预留两份卷，后到的响应若直接
@@ -145,22 +149,12 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
   }, [examId, blockId, appendClaimedPaper]);
 
   // 选分、翻页和提交都写同一个会话，按操作顺序落库。
-  const saveSession = useCallback((idx: number, scores: Record<string, number>, cropId?: string) => {
-    const body = JSON.stringify({ currentIndex: idx, positionJson: { zoom, rotation, cropId }, draftScores: scores });
+  const saveSession = useCallback((idx: number, scores: Record<string, number>, cropId?: string, questions = questionDrafts) => {
+    const body = JSON.stringify({ currentIndex: idx, positionJson: { zoom, rotation, cropId }, draftScores: supportsPerQuestionList ? questions : scores });
     pendingSession.current = pendingSession.current
       .then(() => fetchJson<void>(sessionUrl, { method: "PUT", body }))
       .catch(() => { setError("阅卷进度未保存，请检查连接后重试。"); setErrorTone("error"); });
-  }, [sessionUrl, zoom, rotation]);
-
-  // 加载题块评分配置
-  const loadConfig = useCallback(async () => {
-    try {
-      const res = await fetchJson<{ ok: boolean; data?: { scoringMode?: string } }>(
-        `/api/block-grading-config/exams/${examId}/blocks/${encodeURIComponent(blockId)}`
-      );
-      if (res.ok && res.data?.scoringMode) setScoringMode(res.data.scoringMode);
-    } catch { /* 使用默认题块总分模式 */ }
-  }, [examId, blockId]);
+  }, [sessionUrl, zoom, rotation, supportsPerQuestionList, questionDrafts]);
 
   // 加载批注
   const activePartId = useRef<string | undefined>(undefined);
@@ -175,28 +169,37 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
 
   useEffect(() => {
     let active = true;
-    setSessionLoaded(false);
-    setQueue([]);
-    setDraftScores({});
+    // 队列、草稿与评分方式必须同时就绪。不能先按总分模式保存逐题草稿。
+    setLoadError(null);
     void Promise.all([
       fetchQueue(),
       fetchJson<{ data: ReviewSession | null }>(sessionUrl),
-    ]).then(([entries, { data }]) => {
+      fetchJson<{ ok: boolean; data?: { scoringMode?: string } }>(
+        `/api/block-grading-config/exams/${examId}/blocks/${encodeURIComponent(blockId)}`
+      ),
+    ]).then(([entries, { data }, config]) => {
       if (!active) return;
+      const mode = config.data?.scoringMode;
+      if (!config.ok || (mode !== "block_total" && mode !== "per_question")) {
+        throw new Error("无法确认本题块的评分方式");
+      }
       const savedIndex = entries.findIndex(entry => entry.id === data?.positionJson?.cropId);
       setQueue(entries);
       setCurrentIndex(savedIndex >= 0 ? savedIndex : Math.max(0, Math.min(data?.currentIndex ?? 0, entries.length - 1)));
       const loadedDrafts = data?.draftScores ?? {};
+      setQuestionDrafts(Object.fromEntries(Object.entries(loadedDrafts).filter(
+        (entry): entry is [string, Record<string, string>] => !!entry[1] && typeof entry[1] === "object"
+          && !Array.isArray(entry[1]) && Object.values(entry[1]).every(value => typeof value === "string")
+      )));
       setDraftScores(Object.fromEntries(
         Object.entries(loadedDrafts).filter((entry): entry is [string, number] => typeof entry[1] === "number")
       ));
-    }).catch((err: Error) => {
-      if (active) { setError(err.message); setErrorTone("error"); }
-    }).finally(() => { if (active) setSessionLoaded(true); });
+      setScoringMode(mode);
+    }).catch((err: unknown) => {
+      if (active) setLoadError(err instanceof Error ? err.message : "请检查网络连接");
+    });
     return () => { active = false; };
-  }, [fetchQueue, sessionUrl]);
-
-  useEffect(() => { void loadConfig(); }, [loadConfig]);
+  }, [fetchQueue, sessionUrl, examId, blockId, loadAttempt]);
 
   const loadRecentReviews = useCallback(async () => {
     try {
@@ -212,18 +215,13 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
   useEffect(() => { void loadRecentReviews(); }, [loadRecentReviews]);
 
   function startAmendment(item: RecentReviewedCrop) {
+    if (navigationLocked || claimingRef.current || queue.some(entry => entry.id === item.id)) return;
     setAmendTarget(item);
     setError(null);
     setRecentOpen(false);
-    const existingIndex = queue.findIndex((entry) => entry.id === item.id);
-    if (existingIndex >= 0) {
-      setCurrentIndex(existingIndex);
-    } else {
-      setQueue((prev) => [item, ...prev]);
-      setCurrentIndex(0);
-    }
-    setDraftScores((prev) => ({ ...prev, [item.id]: item.myLastVote.score }));
-    if (item.myLastVote.questionScores) {
+    if (scoringMode === "block_total") {
+      setDraftScores((prev) => ({ ...prev, [item.id]: item.myLastVote.score }));
+    } else if (item.myLastVote.questionScores) {
       setQuestionDrafts((prev) => ({
         ...prev,
         [item.id]: Object.fromEntries(
@@ -243,21 +241,39 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
 
   // 导航
   const goTo = useCallback((index: number) => {
+    if (navigationLocked) return;
     const clamped = Math.max(0, Math.min(queue.length - 1, index));
     setCurrentIndex(clamped);
     setZoom(1);
     setRotation(0);
     setAnnotateMode(false);
     saveSession(clamped, draftScores, queue[clamped]?.id);
-  }, [queue, draftScores, saveSession]);
+  }, [queue, draftScores, saveSession, navigationLocked]);
 
   // 分数变化
   const handleScoreChange = useCallback((score: number) => {
     if (!current) return;
     const newScores = { ...draftScores, [current.id]: score };
     setDraftScores(newScores);
-    saveSession(currentIndex, newScores, current.id);
-  }, [current, currentIndex, draftScores, saveSession]);
+    saveSession(currentIndex, newScores, amendTarget ? queue[currentIndex]?.id : current.id);
+  }, [current, amendTarget, queue, currentIndex, draftScores, saveSession]);
+
+  const finishCrop = useCallback((cropId: string) => {
+    const remainingDrafts = { ...questionDrafts };
+    delete remainingDrafts[cropId];
+    setQuestionDrafts(remainingDrafts);
+    const remainingScores = { ...draftScores };
+    delete remainingScores[cropId];
+    setDraftScores(remainingScores);
+    if (amendTarget) {
+      setAmendTarget(null);
+      saveSession(currentIndex, remainingScores, queue[currentIndex]?.id, remainingDrafts);
+      return;
+    }
+    setQueue((prev) => prev.filter((item) => item.id !== cropId));
+    setCurrentIndex(0);
+    saveSession(0, remainingScores, undefined, remainingDrafts);
+  }, [draftScores, questionDrafts, saveSession, amendTarget, currentIndex, queue]);
 
   // 保存并下一份
   const handleSubmit = useCallback(async (scoreOverride?: number) => {
@@ -305,19 +321,10 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
           setError(`该卷已标记为争议：${res.disputeReason}`);
           setErrorTone("error");
         }
-        if (isAmendment) setAmendTarget(null);
         void loadRecentReviews();
 
-        // 清除草稿
-        const newScores = { ...draftScores };
-        delete newScores[current.id];
-        setDraftScores(newScores);
-
-        // Issue #174: 提交后试卷离开已领队列（待复核会回到池中），刷新队列
-        setQueue((prev) => prev.filter((item) => item.id !== current.id));
-        setCurrentIndex(0);
-        saveSession(0, newScores);
-        void fetchQueue().then((entries) => {
+        finishCrop(current.id);
+        if (!isAmendment) void fetchQueue().then((entries) => {
           setQueue(entries);
           if (entries.length === 0) void autoClaimNext();
         }).catch((err: Error) => setError(err.message));
@@ -326,7 +333,7 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
       setError(err.message);
     }
     setSaving(false);
-  }, [current, saving, draftScores, examId, currentIndex, queue.length, maxScore, goTo, saveSession, scoringMode, supportsPerQuestion, fetchQueue, autoClaimNext, amendTarget, loadRecentReviews]);
+  }, [current, saving, draftScores, examId, currentIndex, queue.length, maxScore, goTo, saveSession, scoringMode, supportsPerQuestion, fetchQueue, autoClaimNext, amendTarget, loadRecentReviews, finishCrop]);
 
   // 逐题评分：按权威逐题满分逐项提交，全部填齐才能交卷。
   const handleSubmitPerQuestion = useCallback(async () => {
@@ -335,12 +342,7 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
       .filter(([, questionMax]) => Number(questionMax) > 0);
     if (entries.length === 0) return;
     const drafts = questionDrafts[current.id] ?? {};
-    const readValue = (number: string) => {
-      const draft = drafts[number];
-      if (draft !== undefined) return draft;
-      const saved = current.questionScores?.[number];
-      return saved != null ? String(saved) : "";
-    };
+    const readValue = (number: string) => drafts[number] ?? "";
     const missing = entries.filter(([number]) => {
       const raw = readValue(number);
       return raw.trim() === "" || !Number.isFinite(Number(raw));
@@ -379,17 +381,9 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
         setError(`该卷已标记为争议：${res.disputeReason ?? ""}`);
         setErrorTone("error");
       }
-      if (isAmendment) setAmendTarget(null);
       void loadRecentReviews();
-      setQuestionDrafts((prev) => {
-        const next = { ...prev };
-        delete next[current.id];
-        return next;
-      });
-      setQueue((prev) => prev.filter((item) => item.id !== current.id));
-      setCurrentIndex(0);
-      saveSession(0, draftScores);
-      void fetchQueue().then((remaining) => {
+      finishCrop(current.id);
+      if (!isAmendment) void fetchQueue().then((remaining) => {
         setQueue(remaining);
         if (remaining.length === 0) void autoClaimNext();
       }).catch((err: Error) => setError(err.message));
@@ -398,7 +392,7 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
       setErrorTone("error");
     }
     setSaving(false);
-  }, [current, saving, examId, questionDrafts, draftScores, saveSession, fetchQueue, autoClaimNext, amendTarget, loadRecentReviews]);
+  }, [current, saving, examId, questionDrafts, draftScores, saveSession, fetchQueue, autoClaimNext, amendTarget, loadRecentReviews, finishCrop]);
 
   // 缩放
   const zoomIn = () => setZoom((z) => Math.min(4, z + 0.25));
@@ -439,8 +433,9 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
 
   // 快捷键
   useEffect(() => {
+    if (!scoringMode) return;
     const handler = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.closest("input, textarea, select"))) return;
+      if (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.closest("input, textarea, select, [data-cancel-amendment]"))) return;
       if (e.key === "Enter" && !saving && current) {
         e.preventDefault();
         if (supportsPerQuestionList) void handleSubmitPerQuestion();
@@ -455,12 +450,23 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [currentIndex, queue.length, saving, current, handleSubmit, handleSubmitPerQuestion, supportsPerQuestionList, goTo]);
+  }, [scoringMode, currentIndex, queue.length, saving, current, handleSubmit, handleSubmitPerQuestion, supportsPerQuestionList, goTo]);
 
-  if (!sessionLoaded) return <div role="status" className="flex justify-center p-6"><Spinner size={20} /></div>;
+  if (loadError !== null) {
+    return (
+      <div className="flex flex-col items-center gap-4 p-6">
+        <p role="alert" className="text-sm text-destructive-fg">阅卷数据加载失败，草稿已保留。{loadError}</p>
+        <div className="flex gap-2">
+          <Button variant="outline" icon={<ArrowLeft />} onClick={onBack}>返回</Button>
+          <Button variant="primary" onClick={() => setLoadAttempt(n => n + 1)}>重新加载</Button>
+        </div>
+      </div>
+    );
+  }
+  if (!scoringMode) return <div role="status" className="flex justify-center p-6"><Spinner size={20} /></div>;
 
   // 批完最后一份卷子时队列为空，但这个入口仍要保留：手滑点错后得有地方改票。
-  const recentReviewsPanel = recentReviews.length > 0 ? (
+  const recentReviewsPanel = !amendTarget && recentReviews.length > 0 ? (
     <div className="mb-3 rounded-lg border border-border-subtle bg-secondary p-2.5">
       <button
         type="button"
@@ -477,6 +483,7 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
             <button
               key={item.id}
               type="button"
+              disabled={saving || claiming || queue.some(entry => entry.id === item.id)}
               onClick={() => startAmendment(item)}
               className="flex items-center justify-between gap-2 rounded-md border border-border-subtle bg-card px-2 py-1.5 text-left text-xs hover:border-border-strong"
             >
@@ -491,7 +498,7 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
     </div>
   ) : null;
 
-  if (queue.length === 0) {
+  if (!amendTarget && queue.length === 0) {
     return (
       <div className="p-6">
         <Button variant="outline" icon={<ArrowLeft />} onClick={onBack}>返回</Button>
@@ -514,17 +521,22 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
     <div className="flex h-screen flex-col overflow-hidden">
       {/* 顶部栏 */}
       <div className="flex min-h-13 items-center gap-3 border-b border-border-subtle px-4 py-2">
-        <Button variant="outline" icon={<ArrowLeft />} onClick={onBack}>返回</Button>
+        {amendTarget ? (
+          <Button variant="outline" data-cancel-amendment disabled={saving} onClick={() => {
+            setError(null);
+            finishCrop(amendTarget.id);
+          }}>取消改票</Button>
+        ) : <Button variant="outline" icon={<ArrowLeft />} onClick={onBack}>返回</Button>}
         <div className="min-w-0 flex-1 truncate text-base font-medium text-foreground">
           {current?.blockTitle || blockId}
         </div>
         <div className="text-sm font-medium text-muted-foreground tabular-nums">
-          {currentIndex + 1} / {queue.length}
+          {amendTarget ? "改票中" : `${currentIndex + 1} / ${queue.length}`}
         </div>
         <button
           type="button"
           onClick={() => void claimNext()}
-          disabled={claiming}
+          disabled={claiming || navigationLocked}
           className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border bg-secondary px-3 py-1.5 text-[13px] text-foreground disabled:cursor-default disabled:opacity-50"
         >
           {claiming ? "领取中..." : "领取下一份"}
@@ -586,10 +598,10 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
 
           {/* 工具栏 */}
           <div className="flex min-h-12 items-center gap-2 border-t border-border-subtle px-4 py-2">
-            <Button variant="ghost" size="icon" aria-label="上一份" onClick={() => goTo(currentIndex - 1)} disabled={currentIndex <= 0}>
+            <Button variant="ghost" size="icon" aria-label="上一份" onClick={() => goTo(currentIndex - 1)} disabled={navigationLocked || currentIndex <= 0}>
               <ChevronLeft />
             </Button>
-            <Button variant="ghost" size="icon" aria-label="下一份" onClick={() => goTo(currentIndex + 1)} disabled={currentIndex >= queue.length - 1}>
+            <Button variant="ghost" size="icon" aria-label="下一份" onClick={() => goTo(currentIndex + 1)} disabled={navigationLocked || currentIndex >= queue.length - 1}>
               <ChevronRight />
             </Button>
             <div className="h-5 w-px bg-border" aria-hidden />
@@ -695,11 +707,11 @@ export function GradePanel({ examId, blockId, teacherId, onBack }: Props) {
                 : (scoringMode === "per_question" && !supportsPerQuestion) || !hasEnteredScore)}
             onClick={() => { if (supportsPerQuestionList) void handleSubmitPerQuestion(); else void handleSubmit(); }}
           >
-            {saving ? "保存中..." : "保存并下一份"}
+            {saving ? "保存中..." : amendTarget ? "提交改票" : "保存并下一份"}
           </Button>
 
           <div className="flex flex-wrap items-center justify-center gap-1.5 text-xs text-muted-foreground">
-            <Kbd>Enter</Kbd> 保存并下一份 · <Kbd>←</Kbd> <Kbd>→</Kbd> 翻页 · 滚轮 缩放
+            <Kbd>Enter</Kbd> {amendTarget ? "提交改票" : <>保存并下一份 · <Kbd>←</Kbd> <Kbd>→</Kbd> 翻页</>} · 滚轮 缩放
           </div>
         </div>
       </div>

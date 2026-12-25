@@ -1,4 +1,4 @@
-import { essayReviewIssue, loadEssayReviews } from "../services/essayReview";
+import { essayReviewIssue, loadEssayReviews, lockReviewByCrop } from "../services/essayReview";
 import { databaseTimestamp } from "../db/timestamp";
 /**
  * 争议仲裁 API
@@ -9,6 +9,8 @@ import { requirePermission } from "../middleware/auth";
 import { PERMISSIONS } from "../auth/permissions";
 import { requireExamAccess, getVisibleExamIds, isExamSoftDeleted } from "../../apps/answer-card/server/middleware";
 import {
+  arbitrationMaxScores,
+  arbitrationQuestionNumbers,
   canArbitrate,
   getArbitrationOriginalPageFile,
   getDisputes,
@@ -19,9 +21,7 @@ import { recomputeExamRankings, roundScore } from "../services/rankingUpdate";
 import { getBlockConfig, loadHalfPointRule } from "../services/BlockGradingConfigService";
 import { markScoreMutated } from "../services/examPublishEvents";
 
-import { cropQuestionNumbers } from "../services/AnswerBlockCropService";
 import { CardRepository } from "../repositories/CardRepository";
-import { objectiveQuestionDefinitions } from "../../shared/grading";
 import { validateArbitrationScores } from "../../shared/arbitration";
 
 const router = Router();
@@ -125,11 +125,7 @@ router.post(
 
       // P0-3: 全部操作在事务内执行，含 CAS 并发保护
       const outcome = await db.transaction(async (tx) => {
-        // Acquire the same exam lock as scanner/correction before the first snapshot read.
-        await tx.run(`UPDATE exams SET id=id WHERE id=(
-          SELECT a.exam_id FROM answer_block_crops a JOIN subjective_blocks b
-          ON b.card_id=a.card_id AND b.id=a.block_id AND b.block_kind='essay' WHERE a.id=?
-        )`, cropId);
+        await lockReviewByCrop(tx, cropId);
         const crop = await tx.get(
           "SELECT * FROM answer_block_crops WHERE id = ?",
           cropId
@@ -151,21 +147,16 @@ router.post(
         // Resolve the terminal state before parsing a new ballot so retries remain a 409.
         if (crop.status !== "disputed") throw new ArbitrationError(409, "该切块已被其他仲裁人处理，请刷新后重试");
 
-        const questionNumbers = cropQuestionNumbers(crop.question_numbers);
         const card = await new CardRepository(tx).findById(crop.card_id);
         const block = card?.bodyBlocks.find(item => item.id === crop.block_id);
-        if (block?.type === "subjective" && block.blockKind === "essay") {
+        if (block?.type === "subjective" && (block.blockKind === "essay" || block.blockKind === "fill_blank")) {
           const essays = await loadEssayReviews(tx, crop.exam_id, crop.block_id, crop.student_id);
           const unit = essays.get(cropId);
-          const issue = unit ? essayReviewIssue(unit, cropId) : "作文切图归属已变更";
+          const issue = unit ? essayReviewIssue(unit, cropId) : block.blockKind === "fill_blank" ? undefined : "作文切图归属已变更";
           if (issue) throw new ArbitrationError(409, issue);
         }
-        const definitions = new Map<number, number>();
-        if (block?.type === "objective") {
-          for (const q of objectiveQuestionDefinitions(block)) definitions.set(q.questionNumber, q.score);
-        } else if (block?.type === "subjective") {
-          for (const q of block.questions) definitions.set(Number(q.number), q.score);
-        }
+        const definitions = arbitrationMaxScores(block);
+        const questionNumbers = arbitrationQuestionNumbers(crop.question_numbers, definitions);
         const halfPointRule = await loadHalfPointRule(Number(crop.exam_id), tx);
         const entries: Array<{ number: number; max: number; type: string; options: string | null; value: number }> = [];
         const rules = [];
@@ -280,8 +271,27 @@ router.post(
         return { examId: Number(crop.exam_id), total };
       });
 
-      await recomputeExamRankings(db, outcome.examId);
-      res.json({ ok: true, cropId, finalScore: outcome.total });
+      let rankingsRecalculated = true;
+      let rankingError: string | undefined;
+      let assignedScoresRecalculated = true;
+      let assignedScoreError: string | undefined;
+      try {
+        const recalc = await recomputeExamRankings(db, outcome.examId);
+        assignedScoresRecalculated = recalc.assignedScoresRecalculated;
+        assignedScoreError = recalc.assignedScoreError;
+      } catch (rankErr) {
+        rankingsRecalculated = false;
+        rankingError = rankErr instanceof Error ? rankErr.message : String(rankErr);
+        console.warn("[review-arbitration] 仲裁分数已落库，但排名重算失败:", rankingError);
+      }
+      res.json({
+        ok: true,
+        cropId,
+        finalScore: outcome.total,
+        rankingsRecalculated,
+        ...(rankingError ? { rankingError } : {}),
+        ...(assignedScoresRecalculated === false ? { assignedScoresRecalculated: false, assignedScoreError } : {}),
+      });
     } catch (err: any) {
       res.status(err instanceof ArbitrationError ? err.status : 500).json({ ok: false, error: err.message });
     }

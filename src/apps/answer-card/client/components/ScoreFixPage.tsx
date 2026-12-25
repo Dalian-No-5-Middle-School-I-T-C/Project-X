@@ -150,15 +150,15 @@ function sameOptions(left: string[], right: string[]): boolean {
   return a.length === b.length && a.every((option, index) => option === b[index]);
 }
 
-function parseScoreDraft(value: string): number | null {
+function parseScoreDraft(value: string, allowThousandths = false): number | null {
   const normalized = value.trim();
-  if (!/^\d+(?:\.\d{1,2})?$/.test(normalized)) return null;
+  if (!/^\d+(?:\.\d{1,3})?$/.test(normalized) || (!allowThousandths && /\.\d{3}$/.test(normalized))) return null;
   const score = Number(normalized);
   return Number.isFinite(score) ? score : null;
 }
 
 function roundClientScore(value: number): number {
-  return Math.round((value + Number.EPSILON) * 100) / 100;
+  return Math.round((value + Number.EPSILON) * 1000) / 1000;
 }
 
 /** 批量读取学生成绩时限制并发：几十名学生逐份拉取不能一次性打满浏览器连接槽。 */
@@ -192,7 +192,9 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
   const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
 
   // Answer mode
-  const [cardAnswers, setCardAnswers] = useState<CardAnswer[]>([]);
+  type AnswerSnapshot = { examId: number; cardId: string; revision: number; questions: CardAnswer[] };
+  const [answerSnapshot, setAnswerSnapshot] = useState<AnswerSnapshot | null>(null);
+  const cardAnswers = answerSnapshot?.examId === examId ? answerSnapshot.questions : [];
   const [answerEdits, setAnswerEdits] = useState<Record<string, string[]>>({});
   const [loadingAnswers, setLoadingAnswers] = useState(false);
 
@@ -231,11 +233,12 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
     if (fixMode !== "answer") return;
     let alive = true;
     setLoadingAnswers(true);
+    setAnswerSnapshot(null);
     setSaveState(EMPTY_SAVE_STATE);
-    fetchJson<{ questions: CardAnswer[]; cardId: string }>(`/api/exams/${examId}/answers`)
+    fetchJson<AnswerSnapshot>(`/api/exams/${examId}/answers`)
       .then((data) => {
         if (!alive) return;
-        setCardAnswers(data.questions);
+        setAnswerSnapshot(data);
         setAnswerEdits({});
       })
       .catch((err) => { if (alive) setSaveState({ status: "error", message: err instanceof Error ? err.message : "加载答案失败" }); })
@@ -383,9 +386,9 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
     for (const [key, draft] of Object.entries(scoreEdits)) {
       const [qNum, scoreType] = key.split("_");
       const question = student.questionScores.find((item) => `${item.question_number}_${item.score_type}` === key);
-      const score = parseScoreDraft(draft);
+      const score = parseScoreDraft(draft, true);
       if (!question || score == null) {
-        setSaveState({ status: "error", message: `第 ${qNum} 题请输入有效的 0 至两位小数` });
+        setSaveState({ status: "error", message: `第 ${qNum} 题请输入非负分数，最多三位小数` });
         return;
       }
       if (score < 0 || score > question.max_score) {
@@ -456,11 +459,17 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
   }
 
   async function saveAnswerEdits() {
+    if (!answerSnapshot || answerSnapshot.examId !== examId) return;
+    const { cardId, revision } = answerSnapshot;
     const changedAnswers: Record<string, string[]> = {};
     for (const question of cardAnswers) {
       if (question.questionType !== "objective") continue;
       const draft = answerEdits[String(question.questionNumber)];
       if (draft != null && !sameOptions(draft, question.answerKey ?? [])) {
+        if (!draft.length) {
+          setSaveState({ status: "error", message: `请先填写第 ${question.questionNumber} 题的答案` });
+          return;
+        }
         changedAnswers[String(question.questionNumber)] = draft;
       }
     }
@@ -471,13 +480,19 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
     setSaving(true);
     setSaveState(EMPTY_SAVE_STATE);
     try {
+      const preview = await fetchJson<{ affected?: { id: number; name: string }[]; revision: number }>(`/api/exams/${examId}/answers`, {
+        method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ answers: changedAnswers, cardId, revision, previewOnly: true }),
+      });
+      if (!preview.affected) { setSaveState({ status: "success", message: "答案没有变化" }); return; }
+      if (preview.affected.length > 1 && !window.confirm(`以下考试共用这张卡，将一起更新答案并重算成绩，可能撤回已公布的成绩：\n${preview.affected.map(e => e.name + " (#" + e.id + ")").join("\n")}\n确认保存？`)) return;
       const resp = await fetchJson<{ ok: boolean; updatedCount: number }>(`/api/exams/${examId}/answers`, {
         method: "PUT", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ answers: changedAnswers })
+        body: JSON.stringify({ answers: changedAnswers, cardId, revision, confirmedExamIds: preview.affected.map(e => e.id) })
       });
-      let refreshed: { questions: CardAnswer[]; cardId: string };
+      let refreshed: AnswerSnapshot;
       try {
-        refreshed = await fetchJson<{ questions: CardAnswer[]; cardId: string }>(`/api/exams/${examId}/answers`);
+        refreshed = await fetchJson<AnswerSnapshot>(`/api/exams/${examId}/answers`);
       } catch (refreshError) {
         setSaveState({
           status: "error",
@@ -485,7 +500,7 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
         });
         return;
       }
-      setCardAnswers(refreshed.questions);
+      setAnswerSnapshot(refreshed);
       setAnswerEdits({});
       setSaveState({ status: "success", message: `答案已保存，已重算 ${resp.updatedCount} 名学生并刷新` });
     } catch (err) {
@@ -528,9 +543,10 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
       const [questionNumberRaw, scoreTypeRaw] = key.split("_");
       if (scoreTypeRaw !== "objective" && scoreTypeRaw !== "subjective") return null;
       if (draft.operation === "add") {
-        const amount = parseScoreDraft(draft.amount);
+        const allowThousandths = scoreTypeRaw === "objective";
+        const amount = parseScoreDraft(draft.amount, allowThousandths);
         if (amount == null || amount <= 0) {
-          setSaveState({ status: "error", message: `第 ${questionNumberRaw} 题加分值必须为正数且最多两位小数` });
+          setSaveState({ status: "error", message: `第 ${questionNumberRaw} 题加分值必须为正数且最多${allowThousandths ? "三" : "两"}位小数` });
           return null;
         }
         operations.push({ questionNumber: Number(questionNumberRaw), scoreType: scoreTypeRaw, operation: "add", amount });
@@ -1254,6 +1270,7 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
                               <button
                                 key={opt}
                                 type="button"
+                                disabled={saving}
                                 aria-pressed={sel}
                                 onClick={() => {
                                   if (!(String(q.questionNumber) in answerEdits)) initFromCard(q.questionNumber, q.answerKey ?? []);

@@ -266,6 +266,7 @@ CREATE TABLE IF NOT EXISTS subjective_question_images (
     asset_id       VARCHAR(255) NOT NULL,
     original_name  VARCHAR(255),
     width_mm       DOUBLE,
+    placement_json TEXT,
     height_mm      DOUBLE,
     align          VARCHAR(20) DEFAULT 'left',
     sort_order     INT DEFAULT 0,
@@ -508,6 +509,8 @@ CREATE TABLE IF NOT EXISTS twain_scan_sessions (
     warnings_json TEXT,
     id          VARCHAR(36) PRIMARY KEY,
     card_id     VARCHAR(20) NOT NULL,
+    exam_id     INT NULL,
+    exam_origin VARCHAR(16) NULL,
     name        VARCHAR(255) NOT NULL DEFAULT '',
     dpi         INT NOT NULL DEFAULT 300,
     duplex      TINYINT NOT NULL DEFAULT 1,
@@ -828,6 +831,7 @@ CREATE INDEX IF NOT EXISTS idx_answer_overrides_exam ON answer_overrides(exam_id
 CREATE INDEX IF NOT EXISTS idx_export_templates_user ON export_templates(user_id, slot);
 CREATE INDEX IF NOT EXISTS idx_ai_providers_user ON ai_providers(user_id, provider_type);
 CREATE INDEX IF NOT EXISTS idx_twain_sessions_card ON twain_scan_sessions(card_id);
+-- v73 adds idx_twain_sessions_exam after upgrading existing session tables.
 CREATE INDEX IF NOT EXISTS idx_twain_records_session ON twain_scan_records(session_id);
 CREATE INDEX IF NOT EXISTS idx_twain_records_card ON twain_scan_records(card_id);
 CREATE INDEX IF NOT EXISTS idx_twain_records_student ON twain_scan_records(student_id);
@@ -919,6 +923,7 @@ CREATE TABLE IF NOT EXISTS entity_lifecycle_events (
 CREATE TABLE IF NOT EXISTS scanner_submissions (
     exam_id INT NOT NULL,
     session_id VARCHAR(128) NOT NULL, group_id VARCHAR(128) NOT NULL, student_number VARCHAR(128) NOT NULL,
+    student_id INT NULL,
     state VARCHAR(16) NOT NULL DEFAULT 'pending', previously_saved INT NOT NULL DEFAULT 0,
     pages_json TEXT NOT NULL, result_json LONGTEXT, score_snapshot LONGTEXT,
     PRIMARY KEY (exam_id, session_id, group_id),

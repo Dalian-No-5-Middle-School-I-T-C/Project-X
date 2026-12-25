@@ -85,6 +85,7 @@ async function main(): Promise<void> {
     const app = express();
     app.use(express.json({ limit: "1mb" }));
     app.use("/api/exams", dualAuth, scoreEditingRouter);
+    app.use("/api/scores", (await import("../src/server/routes/scores")).default);
     server = app.listen(0, "127.0.0.1");
     await new Promise<void>((resolve) => server!.once("listening", resolve));
     const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -191,6 +192,115 @@ async function main(): Promise<void> {
       };
     }
 
+    createCard("shared386");
+    const shared = ["甲", "乙"].map(name => createExam("shared386", name, 1));
+    for (const id of shared) {
+      setPublication(id, 1, true);
+      for (const [studentId, selected, score] of [[studentA.id, "A", 5], [studentB.id, "B", 0]] as const) {
+        seedStudentScore(id, studentId, score, 0);
+        seedQuestionScore({ examId: id, studentId, questionNumber: 1, scoreType: "objective", score, maxScore: 5, selectedOptions: [selected] });
+      }
+    }
+    const sharedUrl = `/api/exams/${shared[0]}/answers`;
+    const answers = { 1: ["B"] };
+    const before = JSON.stringify(shared.map(snapshotExam));
+    const refused = await api(adminToken, sharedUrl, "PUT", { answers });
+    const readVersion = async () => {
+      const { cardId, revision } = (await api(adminToken, sharedUrl)).body;
+      return { cardId, revision };
+    };
+    const opened = await readVersion();
+    const preview = await api(adminToken, sharedUrl, "PUT", { answers, ...opened, previewOnly: true });
+    check(refused.status === 409 && preview.body.affected.length === 2 && JSON.stringify(shared.map(snapshotExam)) === before,
+      "共享卡未确认、预览都不改分");
+    const confirm = { answers, ...opened, confirmedExamIds: shared };
+    const missingRevision = await api(adminToken, sharedUrl, "PUT", { ...confirm, revision: undefined });
+    const differentCard = await api(adminToken, sharedUrl, "PUT", { ...confirm, cardId: "different" });
+    check(missingRevision.status === 409 && differentCard.status === 409, "共用卡提交必须匹配打开时的卡和版本");
+
+    db.prepare("INSERT INTO exam_archives (exam_id,is_deleted) VALUES (?,1)").run(shared[1]);
+    const hiddenPreview = await api(adminToken, sharedUrl, "PUT", { answers, ...opened, previewOnly: true });
+    const hiddenSave = await api(adminToken, sharedUrl, "PUT", { answers, ...opened, confirmedExamIds: [shared[0]] });
+    const { restoreSoftDeletedExam } = await import("../src/server/db/cleanup");
+    const recovered = await restoreSoftDeletedExam(shared[1], admin.id);
+    const recoveredAnswers = (await api(adminToken, `/api/exams/${shared[1]}/answers`)).body;
+    check(hiddenPreview.status === 409 && hiddenSave.status === 409 && recovered &&
+      recoveredAnswers.revision === opened.revision && recoveredAnswers.questions[0].answerKey.join() === "A" &&
+      JSON.stringify(shared.map(snapshotExam)) === before, "软删除期间拒绝改共享卡，恢复后答案、成绩、排名和审计不变");
+
+    const applied = await api(adminToken, sharedUrl, "PUT", confirm);
+    check(applied.status === 200 && applied.body.updatedCount === 4 && shared.every(id => {
+      const rows = db.prepare("SELECT student_id,total_score,`rank` FROM student_scores WHERE exam_id=? ORDER BY `rank`").all(id) as any[];
+      return rows[0].student_id === studentB.id && rows[0].total_score === 5 && rows[0].rank === 1 &&
+        rows[1].total_score === 0 && rows[1].rank === 2 &&
+        db.prepare("SELECT score_published FROM exams WHERE id=?").get(id)?.score_published === 0;
+    }), "确认后两场同时重算总分、排名，并按策略撤回公布");
+
+    for (const id of shared) {
+      check((await api(studentAToken, `/api/scores/me/exams/${id}`)).status === 404, "共享改分撤回后学生不可见");
+      setPublication(id, 1, false);
+    }
+    const latest = await readVersion();
+    const afterFirstEdit = JSON.stringify(shared.map(snapshotExam));
+    const stale = { ...confirm, answers: { 1: ["C"] } };
+    const stalePreview = await api(adminToken, sharedUrl, "PUT", { ...stale, previewOnly: true });
+    const staleSave = await api(adminToken, sharedUrl, "PUT", stale);
+    check(stalePreview.status === 409 && staleSave.status === 409 && latest.revision > opened.revision &&
+      (await readVersion()).revision === latest.revision && JSON.stringify(shared.map(snapshotExam)) === afterFirstEdit,
+      "另一位教师从旧页面预览或保存都被拒绝，不覆盖已重算的两场成绩");
+    const restored = await api(adminToken, sharedUrl, "PUT", { answers: { 1: ["A"] }, ...latest, confirmedExamIds: shared });
+    check(restored.status === 200, "默认策略下再次重算两场");
+    for (const id of shared) {
+      const details = await api(studentAToken, `/api/scores/me/exams/${id}`);
+      check(details.status === 200 && details.body.questions[0].score === 5, "保持公布时学生读到本场最新逐题分");
+    }
+
+    const { CardRepository } = await import("../src/server/repositories/CardRepository");
+    const { applyObjectiveAnswerPreview } = await import("../src/shared/objectiveAnswerInput");
+    const { canonicalRecognitionLayout } = await import("../src/shared/cardVersion");
+    const repository = new CardRepository();
+    const cleared = (await repository.findById("shared386"))!;
+    const objective = cleared.bodyBlocks.find(b => b.type === "objective")!;
+    check(applyObjectiveAnswerPreview(objective, { errors: [], rows: [1, 2].map(questionNumber => ({ questionNumber, options: [] })) }),
+      "制卡允许清空全部答案");
+    await repository.updateCard(cleared);
+    const afterClear = (await repository.findById("shared386"))!.bodyBlocks.find(b => b.type === "objective")!;
+    check(!Object.keys(afterClear.answerKey ?? {}).length && afterClear.questions?.every(q => !q.answerKey?.length),
+      "清空后保存重读不会恢复旧答案");
+    const page = (score: number, x: number) => canonicalRecognitionLayout({ blocks: [{ type: "subjective", questions: [{ score, x }] }] });
+    check(JSON.stringify(page(3, 4)) === JSON.stringify(page(5, 4)) && JSON.stringify(page(3, 4)) !== JSON.stringify(page(3, 6)),
+      "单页版式忽略主观题满分变化，保留坐标变化");
+
+    section("历史识别按缺项回退，保留学生明确空选");
+    createCard("mixed386");
+    const mixed = createExam("mixed386", "混合识别");
+    const batch = db.prepare("INSERT INTO scan_batches(exam_id) VALUES (?)").run(mixed).lastInsertRowid;
+    for (const studentId of [studentA.id, studentB.id]) {
+      seedStudentScore(mixed, studentId, 5, 0);
+      seedQuestionScore({ examId: mixed, studentId, questionNumber: 1, scoreType: "objective", score: 5, maxScore: 5, selectedOptions: ["A"] });
+      seedQuestionScore({ examId: mixed, studentId, questionNumber: 2, scoreType: "objective", score: 0, maxScore: 5,
+        selectedOptions: studentId === studentA.id ? undefined : [] });
+      const record = db.prepare("INSERT INTO scan_records(batch_id,student_id) VALUES (?,?)").run(batch, studentId).lastInsertRowid;
+      db.prepare("INSERT INTO objective_recognitions(record_id,block_id,question_number,selected_options,confidence) VALUES (?,?,2,?,1)")
+        .run(record, "obj-mixed386", JSON.stringify(["B"]));
+      db.prepare("INSERT INTO objective_recognitions(record_id,block_id,question_number,selected_options,confidence) VALUES (?,?,2,NULL,1)")
+        .run(record, "obj-mixed386");
+      const detail = await api(adminToken, `/api/exams/${mixed}/student/${studentId}/scores`);
+      check(detail.body.recognition[2].selectedOptions.join() === (studentId === studentA.id ? "B" : ""),
+        "第 2 题的历史选项只在主表缺值时展示");
+    }
+    const mixedResult = await api(adminToken, `/api/exams/${mixed}/answers`, "PUT", { answers: { 2: ["B"] } });
+    const mixedScores = db.prepare("SELECT student_id,total_score FROM student_scores WHERE exam_id=? ORDER BY total_score DESC").all(mixed) as any[];
+    check(mixedResult.status === 200 && mixedScores[0].student_id === studentA.id && mixedScores[0].total_score === 10 &&
+      mixedScores[1].student_id === studentB.id && mixedScores[1].total_score === 5, "重算按题取历史 B，明确空选保持 0 分");
+
+    db.prepare("DELETE FROM objective_recognitions WHERE record_id IN (SELECT id FROM scan_records WHERE batch_id=?)").run(batch);
+    for (const studentId of [studentA.id, studentB.id]) {
+      const detail = await api(adminToken, `/api/exams/${mixed}/student/${studentId}/scores`);
+      check(detail.body.recognition[2]?.selectedOptions.join() === (studentId === studentA.id ? "B" : ""),
+        "清理历史识别后，重算用过的选项和明确空选都保留");
+    }
+
     section("共享合法分值与后端逐题校验");
     check(JSON.stringify(objectiveScoreCandidates(5, 3, "multiple")) === JSON.stringify([0, 3, 5]),
       "多选 max=5/step=3 候选为 0、3、5，包含满分且不越界");
@@ -221,6 +331,15 @@ async function main(): Promise<void> {
       .run(answerExam, studentA.id);
     const preservedQ2 = db.prepare("SELECT * FROM question_scores WHERE exam_id = ? AND question_number = 2").get(answerExam);
     const preservedQ3 = db.prepare("SELECT * FROM question_scores WHERE exam_id = ? AND question_number = 3").get(answerExam);
+
+    const original = JSON.stringify(snapshotExam(answerExam));
+    const revision = db.prepare("SELECT revision FROM answer_cards WHERE id=?").get("score-answer-card")?.revision;
+    for (const answers of [{ 2: [] }, { 1: ["Z"] }, { 1: ["A", "B"] }, { 1: ["B"], 2: ["A", "Z"] }]) {
+      const denied = await api(adminToken, `/api/exams/${answerExam}/answers`, "PUT", { answers });
+      check(denied.status === 400 && JSON.stringify(snapshotExam(answerExam)) === original &&
+        db.prepare("SELECT revision FROM answer_cards WHERE id=?").get("score-answer-card")?.revision === revision,
+        `无效答案整批拒绝，保留人工分与卡版本 ${JSON.stringify(answers)}`);
+    }
 
     const answerResult = await api(adminToken, `/api/exams/${answerExam}/answers`, "PUT", { answers: { "1": ["b"] } });
     check(answerResult.status === 200 && answerResult.body.updatedCount === 1 && answerResult.body.modifiedAnswers === 1,

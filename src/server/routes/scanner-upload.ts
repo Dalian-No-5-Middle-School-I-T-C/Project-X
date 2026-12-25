@@ -1,6 +1,6 @@
 import { scanCorrectionRouter } from "./scan-correction";
 import { correctionPageRevision, storeCorrectionPage } from "../services/scanCorrection";
-import { gradeCombinedRecognition, gradeSessionStudentResults } from "../../shared/grading";
+import { pageGradingRow, gradeCombinedRecognition, gradeSessionStudentResults } from "../../shared/grading";
 /**
  * v1.6.0 — 扫描上传端点
  * 供扫描端 Electron 通过 HTTP 上传扫描结果到服务端
@@ -34,7 +34,7 @@ import { rm, unlink } from "node:fs/promises";
 import crypto from "node:crypto";
 import { dualAuth } from "../middleware/scanner-auth";
 import { hasViewPermission } from "../../apps/answer-card/server/middleware";
-import { requireScannerExamScope, requireScannerRecordScope, enforceScannerCardScope } from "../middleware/scanner-scope";
+import { requireScannerExamScope, requireScannerRecordScope, enforceScannerCardScope, parseOptionalPositiveExamId } from "../middleware/scanner-scope";
 import { resolveScannerExam } from "../services/scannerExam";
 import { getMysqlDb } from "../db";
 import { persistAnswerBlockCrops, relocateUploadedCropsToStorage, isInsideDir, retireSupersededCropImages, type CropPersistenceStats } from "../services/AnswerBlockCropService";
@@ -45,7 +45,7 @@ import { assertScanImageDimensions, ScanImageBudgetError } from "../lib/scanImag
 import { CardRepository } from "../repositories/CardRepository";
 import { ExamRepository } from "../repositories/ExamRepository";
 import { ensureExamParticipants, listMissingParticipants, searchExamParticipantRoster } from "../services/examParticipants";
-import { processScannerSession, processScannerSessionInQueue, runScannerCommittedRead, enqueueScannerSubmission, writeScannerSession, runScannerSessionTransaction, invalidateScanRecognition, invalidateScanRecognitionInTransaction, savedReceiptOwnerOfPage, discardScannerGroup } from "../services/scannerSubmissions";
+import { readSavedGroupScores, regradeScannerGroups, processScannerSession, processScannerSessionInQueue, runScannerCommittedRead, enqueueScannerSubmission, writeScannerSession, runScannerSessionTransaction, invalidateScanRecognition, invalidateScanRecognitionInTransaction, savedReceiptOwnerOfPage, discardScannerGroup } from "../services/scannerSubmissions";
 import { scannerPageImageStaging } from "../services/scannerPageImageStaging";
 import { scannerCropStaging } from "../services/scannerCropStaging";
 import type { DbAdapter } from "../db/mysql";
@@ -348,11 +348,17 @@ function assertUploadedCropLayout(
 
 router.post("/sessions", dualAuth, async (req: Request, res: Response) => {
   try {
-    const { cardId, name, dpi, paperSize } = req.body ?? {};
+    const { cardId, name, dpi, paperSize, examId: rawExamId } = req.body ?? {};
     if (!cardId) {
       res.status(400).json({ message: "cardId 必填" });
       return;
     }
+    const parsedExam = parseOptionalPositiveExamId(rawExamId);
+    if (!parsedExam.ok) {
+      res.status(400).json({ message: parsedExam.message });
+      return;
+    }
+    const explicitExamId = parsedExam.examId;
     // 安全（R22）：页数先夹紧再落库，避免一次请求插入任意多条记录/令牌
     const requestedPages = parseScanSessionPageCount(req.body?.pageCount);
     if (requestedPages === null) {
@@ -364,9 +370,9 @@ router.post("/sessions", dualAuth, async (req: Request, res: Response) => {
     // 只证明「这张卡是真的」。于是原先一个读得到答题卡、却不在该考试范围内的教师（例如只被分配
     // 了另一场考试的阅卷人），可以对着这张卡反复建会话：每个会话落 1 行 session 与最多
     // MAX_SCAN_SESSION_PAGES 行待上传记录 + 令牌，后续页上传虽被 403 挡住，垃圾行已经写进去了。
-    // 这里复用列表端点同一份判断（enforceScannerCardScope），API Key 扫描端凭据按设计继续直连。
+    // 这里复用列表端点同一份判断（enforceScannerCardScope），同时校验卡片/显式考试归属、软删除状态与教师权限。
     // 放在版本核验之前还有第二层作用：越权调用方不会从 409 文案里读到服务器侧的版本指纹。
-    if (!(await enforceScannerCardScope(req, res, String(cardId)))) return;
+    if (!(await enforceScannerCardScope(req, res, String(cardId), { examId: explicitExamId }))) return;
     // 安全 R35：会话都不给建，旧版本的页自然一张也传不上来
     const versionProblem = await cardVersionProblem(String(cardId), req.body?.cardVersion, req.body?.layoutFingerprint);
     if (versionProblem) {
@@ -396,10 +402,11 @@ router.post("/sessions", dualAuth, async (req: Request, res: Response) => {
     // 客户端后续 complete 会因页数为 0 而卡死。
     await enqueueScannerSubmission(() => db.transaction(async (tx) => {
       await tx.run(
-        `INSERT INTO twain_scan_sessions (id, card_id, name, dpi, duplex, color_mode, paper_size, page_count, identity_mode, card_version, layout_fingerprint, grading_version, version_source, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'uploading')`,
+        `INSERT INTO twain_scan_sessions (id, card_id, exam_id, name, dpi, duplex, color_mode, paper_size, page_count, identity_mode, card_version, layout_fingerprint, grading_version, version_source, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'uploading')`,
         sessionId,
         String(cardId),
+        explicitExamId,
         name || `扫描_${new Date().toISOString().slice(0, 10)}`,
         // 安全（#24）：远端扫描端上报的 DPI 同样夹紧后再落库。
         parseRecognitionDpi(dpi),
@@ -751,6 +758,68 @@ router.get("/sessions/:sessionId/participant-search", dualAuth, async (req, res,
   }
 });
 
+// 远端分组编号可能与本机不同，按上传页的原始回执定位。沿用会话鉴权与整卷权限。
+// 按远端会话批量回读，客户端还要按原卷页和学号核对本地上传回执。
+router.get("/sessions/:sessionId/saved-scores", async (req, res, next) => {
+  try {
+    const sessionId = String(req.params.sessionId);
+    const scores = await runScannerCommittedRead(async db => {
+      const session = await db.get<{ card_id: string }>("SELECT card_id FROM twain_scan_sessions WHERE id=?", sessionId);
+      if (!session) return null;
+      const { exam } = await resolveScannerExam(session.card_id, sessionId, db);
+      if (!exam) return null;
+      const rows = await db.all<{
+        group_id: string; pages_json: string; student_number: string; student_id: number;
+      }>(`SELECT group_id,pages_json,student_number,student_id FROM scanner_submissions
+          WHERE session_id=? AND exam_id=? AND state='saved' AND student_id IS NOT NULL`, sessionId, exam.id);
+      const saved = await readSavedGroupScores(db, exam.id, rows);
+      return { cardId: session.card_id, examId: exam.id, scores: rows.filter(r => saved.has(r.group_id)).map(r => ({
+        studentNumber: r.student_number,
+        recordIds: JSON.parse(r.pages_json).map((p: { recordId: string }) => p.recordId),
+        ...saved.get(r.group_id),
+      })) };
+    });
+    if (!scores) { res.status(409).json({ message: "无法核对原卷考试" }); return; }
+    res.json(scores);
+  } catch (error) { next(error); }
+});
+
+router.post("/sessions/:sessionId/regrade", async (req, res, next) => {
+  try {
+    const sessionId = String(req.params.sessionId);
+    const { recordId, cardId, studentNumber, version } = req.body ?? {};
+    if (![recordId, cardId, studentNumber, version].every(value => typeof value === "string" && value.length > 0)) {
+      res.status(400).json({ message: "缺少原卷、学号或判分版本" }); return;
+    }
+    const db = getMysqlDb();
+    const session = await db.get<{ card_id: string }>("SELECT card_id FROM twain_scan_sessions WHERE id=?", sessionId);
+    if (!session || session.card_id !== cardId) { res.status(409).json({ message: "原卷与答题卡不匹配" }); return; }
+    const card = await new CardRepository(db).findById(cardId);
+    if (!card || gradingVersion(card) !== version) { res.status(409).json({ message: "判分规则已更新，请同步后重判" }); return; }
+    const expected = parseOptionalPositiveExamId(req.body.examId);
+    if (!expected.ok) { res.status(400).json({ message: expected.message }); return; }
+    if (expected.examId !== null && (await resolveScannerExam(cardId, sessionId, db)).exam?.id !== expected.examId) {
+      res.status(409).json({ message: "原卷与所选考试不匹配，请核对上传记录" }); return;
+    }
+    const receipts = await db.all<{ group_id: string; pages_json: string }>(
+      "SELECT group_id, pages_json FROM scanner_submissions WHERE session_id=? AND student_number=? AND state='saved'",
+      sessionId, studentNumber);
+    const matches = receipts.filter(row => JSON.parse(row.pages_json).some((page: { recordId: string }) => page.recordId === recordId));
+    if (matches.length !== 1) { res.status(409).json({ message: "无法核对唯一的已入库原卷，请刷新" }); return; }
+    const groupId = matches[0].group_id;
+    const outcome = await regradeScannerGroups(card, sessionId, [groupId], req.user?.id ?? null, { recordId, studentNumber });
+    if (!outcome.ok) { res.status(409).json({ message: outcome.results[0]?.message }); return; }
+    const score = await runScannerCommittedRead(tx => tx.get<{ total_score: number; objective_score: number; subjective_score: number }>(
+      `SELECT s.total_score, s.objective_score, s.subjective_score FROM student_scores s
+       JOIN scanner_submissions r ON s.exam_id=r.exam_id AND s.student_id=r.student_id
+       WHERE r.session_id=? AND r.group_id=? AND r.student_number=? AND r.state='saved'`,
+      sessionId, groupId, studentNumber));
+    if (!score) { res.status(409).json({ message: "正式成绩已变化，请重新核对" }); return; }
+    res.json({ saved: true, totalScore: Number(score.total_score), objectiveScore: Number(score.objective_score),
+      subjectiveScore: Number(score.subjective_score) });
+  } catch (error) { next(error); }
+});
+
 router.get("/sessions/:sessionId/results", dualAuth, async (req, res, next) => {
   try {
     const sessionId = String(req.params.sessionId);
@@ -778,15 +847,17 @@ router.get("/sessions/:sessionId/results", dualAuth, async (req, res, next) => {
           const recognition = raw ? { ...JSON.parse(raw) as CombinedRecognitionResult, studentId: { status: "ok", value: result.studentId } }
             : page.grading?.recognition;
           if (!recognition) return null;
-          const grading = gradeCombinedRecognition(card, page.recordId, recognition);
+          const grading = pageGradingRow(gradeCombinedRecognition(card, page.recordId, recognition));
           Object.assign(page, { grading, objectiveScore: grading.objectiveScore, subjectiveScore: grading.subjectiveScore,
             totalScore: grading.totalScore, totalMaxScore: grading.totalMaxScore });
           return { ...page, imagePath: page.recordId, ocrStatus: "completed", recognition };
         });
         if (currentPages.every(page => page !== null)) {
           const combined = gradeSessionStudentResults(card, currentPages);
-          Object.assign(result, { totalScore: combined.totalScore, maxScore: combined.totalMaxScore,
-            objectiveScore: combined.objectiveScore, subjectiveScore: combined.subjectiveScore,
+          // 订正快照提供填涂信息，正式分还包括人工改分和网阅结果。
+          if (!result.saved) Object.assign(result, { totalScore: combined.totalScore,
+            objectiveScore: combined.objectiveScore, subjectiveScore: combined.subjectiveScore });
+          Object.assign(result, { maxScore: combined.totalMaxScore,
             objectiveMaxScore: combined.objectiveMaxScore, subjectiveMaxScore: combined.subjectiveMaxScore,
             needsReviewCount: combined.needsReviewCount });
         }

@@ -13,7 +13,7 @@ type DeleteBlock = { blocked?: string[]; uploadBlocked?: number };
 
 export interface DeleteTarget { sessionId: string; groupIds: string[] }
 
-export interface PostprocessRetryResult { ok: number; failed: number; messages: string[] }
+export interface PostprocessRetryResult { ok: number; failed: number; messages: string[]; failedKeys?: string[] }
 
 export interface PostprocessResultsViewProps {
   groups: PostprocessGroup[];
@@ -27,6 +27,7 @@ export interface PostprocessResultsViewProps {
   /** 删除没有扫描卡的会话行；只做清理，不动仍然有卷的批次。 */
   onDeleteSession: (sessionId: string) => Promise<void>;
   /** 批量重新识别选中的异常卷；返回每组结果，界面据此汇总。 */
+  onRegradeGroups?: (targets: DeleteTarget[]) => Promise<PostprocessRetryResult>;
   onRetryGroups?: (targets: DeleteTarget[]) => Promise<PostprocessRetryResult>;
   onOpen: (group: PostprocessGroup) => void;
   /** 本地写入正式成绩；远端只用于老师主动上传取消批次中保留的正常卷。 */
@@ -59,7 +60,7 @@ function statusOf(group: PostprocessGroup, remote: boolean): { tone: "success" |
 const groupKey = (group: PostprocessGroup) => `${group.sessionId}/${group.groupId}`;
 
 export function PostprocessResultsView({
-  groups, channel, sessions, remote = false, onDelete, onDeleteSession, onRetryGroups, onOpen,
+  groups, channel, sessions, remote = false, onDelete, onDeleteSession, onRetryGroups, onRegradeGroups, onOpen,
   onSaveAll, saveAllBusy = false, saveAllLabel = "保存成绩入库", saveAllTip, saveAllCount,
 }: PostprocessResultsViewProps) {
   const [query, setQuery] = useState("");
@@ -119,6 +120,7 @@ export function PostprocessResultsView({
   const emptySessions = sessions.filter(session => !groups.some(group => group.sessionId === session.sessionId));
   const groupKey = (group: PostprocessGroup) => `${group.sessionId}/${group.groupId}`;
   const selectedGroups = groups.filter(group => selected.has(groupKey(group)));
+  const selectedNormal = selectedGroups.filter(group => !group.issues.length);
   const selectedIssueGroups = selectedGroups.filter(group => group.issues.length > 0);
   const stopSelecting = () => { setSelecting(false); setSelected(new Set()); anchorRef.current = null; };
   const visibleSelectedCount = visible.filter(group => selected.has(groupKey(group))).length;
@@ -185,9 +187,9 @@ export function PostprocessResultsView({
   }
 
   /** 选中的组按所属会话归组下发，避免第二批的同名组被误删 */
-  function selectedTargets(): DeleteTarget[] {
+  function selectedTargets(items = groups): DeleteTarget[] {
     const bySession = new Map<string, string[]>();
-    for (const group of groups) {
+    for (const group of items) {
       if (!selected.has(groupKey(group))) continue;
       const ids = bySession.get(group.sessionId);
       if (ids) ids.push(group.groupId);
@@ -257,25 +259,26 @@ export function PostprocessResultsView({
     }
   }
 
-  async function retrySelected() {
-    if (!onRetryGroups || !selectedIssueGroups.length) return;
+  async function retrySelected(regrade = false) {
+    const action = regrade ? onRegradeGroups : onRetryGroups;
+    const targets = regrade ? selectedNormal : selectedIssueGroups;
+    if (!action || !targets.length) return;
+    if (regrade && !window.confirm(`按最新答案重判 ${targets.length} 张正常卷？已入库的成绩会同步更新，并按设置处理公布状态。`)) return;
+    const verb = regrade ? "重判" : "重新识别";
     setRetrying(true);
     setRetryNotice(null);
     setDeleteError(null);
-    const bySession = new Map<string, string[]>();
-    for (const group of selectedIssueGroups) {
-      bySession.set(group.sessionId, [...(bySession.get(group.sessionId) ?? []), group.groupId]);
-    }
     try {
-      const outcome = await onRetryGroups([...bySession].map(([sessionId, groupIds]) => ({ sessionId, groupIds })));
+      const outcome = await action(selectedTargets(targets));
+      if (outcome.failedKeys) setSelected(new Set(outcome.failedKeys));
       const detail = [
-        outcome.ok ? `已重新识别 ${outcome.ok} 张` : "",
-        outcome.failed ? `另有 ${outcome.failed} 张未能识别` : "",
+        outcome.ok ? `已${verb} ${outcome.ok} 张` : "",
+        outcome.failed ? `另有 ${outcome.failed} 张未能${verb}` : "",
         ...outcome.messages,
       ].filter(Boolean).join("；");
-      setRetryNotice(detail || "没有可重新识别的卷");
+      setRetryNotice(detail || `没有可${verb}的卷`);
     } catch (error) {
-      setRetryNotice(error instanceof Error ? error.message : "批量重新识别失败");
+      setRetryNotice(error instanceof Error ? error.message : `批量${verb}失败`);
     } finally {
       setRetrying(false);
     }
@@ -481,6 +484,12 @@ export function PostprocessResultsView({
           <Button variant="ghost" size="sm" disabled={!selected.size} onClick={() => { setSelected(new Set()); anchorRef.current = null; }}>取消全选</Button>
           <Button variant="ghost" size="sm" disabled={visible.length === 0} onClick={invertVisible}>反选</Button>
           <span className="text-xs text-muted-foreground">按住 Shift 点击可连选一段；筛选或搜索变化会清掉看不见的勾选</span>
+          {onRegradeGroups && (
+            <Button variant="outline" size="sm" disabled={!selectedNormal.length || retrying}
+              loading={retrying} onClick={() => void retrySelected(true)}>
+              按最新答案重判正常卷（{selectedNormal.length}）
+            </Button>
+          )}
           {onRetryGroups && (
             <Tip label="对选中的失败 / 存疑卷重新识别；已保存的卷只在服务端证据校验通过后重算成绩">
               <Button variant="outline" size="sm" icon={<RefreshCw size={13} />} disabled={!selectedIssueGroups.length || retrying}

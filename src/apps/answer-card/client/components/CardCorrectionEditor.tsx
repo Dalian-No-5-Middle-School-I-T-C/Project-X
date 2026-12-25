@@ -7,16 +7,16 @@ import { CorrectionCanvas } from "./scanner-postprocess/CorrectionCanvas";
 import { RotationButtons, type ImageRotation } from "./RotatedCardImage";
 
 type Request = (url: string, init?: RequestInit) => Promise<Response>;
-export function CardCorrectionButton({ url, request = authFetch, onSaved, disabled = false, disabledReason, allowUnchangedSave = false }: {
-  url: string; request?: Request; onSaved?: () => void | Promise<void>; disabled?: boolean; disabledReason?: string; allowUnchangedSave?: boolean;
+export function CardCorrectionButton({ url, request = authFetch, onSaved, disabled = false, disabledReason, allowUnchangedSave = false, draftOnly = false }: {
+  url: string; request?: Request; onSaved?: () => void | Promise<void>; disabled?: boolean; disabledReason?: string; allowUnchangedSave?: boolean; draftOnly?: boolean;
 }) {
   const [open,setOpen] = useState(false);
   const trigger = <Button size="sm" variant="outline" disabled={disabled} onClick={() => setOpen(true)}>整卡改分</Button>;
   return <>{disabled && disabledReason ? <Tip label={disabledReason}>{trigger}</Tip> : trigger}
-    {open && <CardCorrectionEditor url={url} request={request} onClose={() => setOpen(false)} onSaved={onSaved} allowUnchangedSave={allowUnchangedSave} />}</>;
+    {open && <CardCorrectionEditor url={url} request={request} onClose={() => setOpen(false)} onSaved={onSaved} allowUnchangedSave={allowUnchangedSave} draftOnly={draftOnly} />}</>;
 }
-export function CardCorrectionEditor({url,request = authFetch,onClose,onSaved,allowUnchangedSave=false}: {
-  url:string; request?:Request; onClose:()=>void; onSaved?:()=>void|Promise<void>; allowUnchangedSave?:boolean;
+export function CardCorrectionEditor({url,request = authFetch,onClose,onSaved,allowUnchangedSave=false,draftOnly=false}: {
+  url:string; request?:Request; onClose:()=>void; onSaved?:()=>void|Promise<void>; allowUnchangedSave?:boolean; draftOnly?:boolean;
 }) {
   const [send] = useState(() => request);
   const [document,setDocument] = useState<CorrectionDocument|null>(null);
@@ -80,7 +80,7 @@ export function CardCorrectionEditor({url,request = authFetch,onClose,onSaved,al
   async function save() {
     setBusy(true); setMessage("");
     try {
-      const response = await send(url,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({pages:edits})});
+      const response = await send(url,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({pages:edits,...(draftOnly ? {draft:true} : {})})});
       const result = await response.json();
       if (!response.ok) throw new Error(result.message || "保存失败");
       setEdits([]); setDocument(null);

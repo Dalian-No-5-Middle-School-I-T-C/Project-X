@@ -35,7 +35,7 @@ import path from "node:path";
 import { gradeCombinedRecognition, gradeObjectiveQuestion, gradeObjectiveRecognition, gradeSessionStudentResults, gradeSubjectiveRecognition, isLegalObjectiveScore, normalizeObjectiveQuestions, objectiveBlockTotalScore, objectiveQuestionDefinitions, objectiveScoreCandidates, objectiveScoringStep } from "../src/shared/grading";
 import { applyScorePerQuestion } from "../src/apps/answer-card/client/cardModel";
 import { findQuestionNumberConflicts, nextFreeQuestionNumber, parseObjectiveAnswerBlock } from "../src/shared/objectiveAnswerInput";
-import { buildExamGroupExportOverview } from "../src/server/services/examGroupExport";
+import { buildExamGroupExportOverview, rankExportClasses } from "../src/server/services/examGroupExport";
 import { createDefaultCard } from "../src/shared/defaultCard";
 import { gradingVersion, layoutFingerprint } from "../src/shared/cardVersion";
 import { applySubjectTemplate } from "../src/shared/cardTemplates";
@@ -673,6 +673,30 @@ section("16. 大考导出总览 —— 同科目多场考试各自成列");
   check("同科目两场考试的原始分分别保留", row["数学（期中）原始分"] === 80 && row["数学（期末）原始分"] === 90);
   check("无重名的科目仍用裸科目名作列键", headers.includes("语文原始分") && row["语文原始分"] === 70);
   check("总分为参与考试分数之和", row["原始总分"] === 240);
+}
+
+section("16.1 大考导出按科目快照算班排，多班学生计入每个班");
+{
+  const members = [
+    { exam_id: 1, exam_name: "甲卷", subject: "数学", sort_order: 1 },
+    { exam_id: 2, exam_name: "乙卷", subject: "语文", sort_order: 2 },
+  ];
+  const score = (student: number, exam: number, cls: number, total: number) => ({
+    student_id: student, student_number: String(student), name: String(student), exam_id: exam,
+    class_id: cls, class_name: "同名班", total_score: total, assigned_score: null,
+  });
+  const math = [score(2, 1, 1, 100), score(1, 1, 1, 90), score(1, 1, 2, 90), score(3, 1, 2, 80)];
+  const chinese = [score(3, 2, 2, 90), score(1, 2, 2, 80), score(2, 2, 1, 70)];
+  const subjectRanks = rankExportClasses(math);
+  check("单科表展示一班第 2 名，二班其他学生也计入这名多班同学", subjectRanks.get(1) === 2 && subjectRanks.get(3) === 2);
+  const { rows } = buildExamGroupExportOverview(members, [...math, ...chinese], "raw");
+  const first = rows.find(row => row["考号"] === "1")!;
+  const third = rows.find(row => row["考号"] === "3")!;
+  check("数学只计一次分，多班学生不挤占年排", rows.length === 3 && first["原始总分"] === 170 && third["数学年排"] === 3);
+  check("数学总览与单科表班排一致，语文用本场班级快照", first["数学班排"] === 2 && third["数学班排"] === 2 && first["语文班排"] === 2);
+  const partial = buildExamGroupExportOverview(members, [...math, chinese[1]], "raw").rows;
+  check("缺考者科目留空，首场第二个班也按全体成员计算总分班排",
+    partial.find(row => row["考号"] === "3")?.["总分班排"] === 2 && partial.find(row => row["考号"] === "3")?.["语文班排"] === "");
 }
 
 section("17. 客观题人工改分步进 —— 按计分规则的实际分值取公约数");

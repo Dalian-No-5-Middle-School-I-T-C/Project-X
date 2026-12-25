@@ -1,3 +1,4 @@
+import { imageBounds, positionImage } from "./questionImage";
 import type {
   AnswerCard,
   BodyBlock,
@@ -876,7 +877,9 @@ function layoutFillBlankCell(
         : image.align === "right"
           ? cellRect.x + cellRect.width - imageWidth - 2
           : cellRect.x + 2;
-    const imageRect = rect(imageX, imageY, imageWidth, imageHeight);
+    const box = positionImage(image, cellRect, imageBounds(cellRect, cellRect, true, true, activeLayoutVersion >= 2),
+      rect(imageX, imageY, imageWidth, imageHeight));
+    const imageRect = rect(box.x, box.y, box.width, box.height);
     images.push({ assetId: image.assetId, originalName: image.originalName, rect: imageRect });
     if (pushImageElement) pushImageElement({ assetId: image.assetId, originalName: image.originalName, rect: imageRect });
     imageY += imageHeight + BLANK_IMAGE_GAP_Y;
@@ -952,12 +955,17 @@ function answerBlankLinesHeight(question: SubjectiveQuestion): number {
 function subjectiveQuestionHeight(question: SubjectiveQuestion): number {
   const scoreHeader = activeLayoutVersion === 1 && question.style === "manual_score_grid" ? 11 : 0;
   const blanksHeight = question.kind === "blank" ? answerBlankLinesHeight(question) : 0;
-  const imageHeight = (question.images ?? []).reduce((sum, image) => sum + image.heightMm + 3, 0);
+  const compact = question.images?.length && question.images.every(image => image.placement && !image.placement.legacyFlow);
+  const imageHeight = (question.images ?? []).reduce((sum, image) => {
+    const scale = image.placement && !image.placement.legacyFlow ? Math.min(1, (BODY_WIDTH - 12) / image.widthMm) : 1;
+    return sum + image.heightMm * scale + 3;
+  }, 0);
+  const baseHeight = compact && activeLayoutVersion >= 2 && !question.annotation?.trim() ? 7 : 18;
   const annotationHeight = answerAnnotationHeight(question);
   const fixedLinesHeight = fixedAnswerLinesHeight(question);
   return Math.max(
     question.minHeightMm,
-    18 + scoreHeader + blanksHeight + imageHeight + annotationHeight,
+    baseHeight + scoreHeader + blanksHeight + imageHeight + annotationHeight,
     fixedLinesHeight > 0 ? fixedLinesHeight + annotationHeight : 0
   );
 }
@@ -1081,7 +1089,11 @@ function addSubjectiveQuestion(
     blankRightAnnotations.push(...placedBlanks.map((item) => item.rightAnnotation || ""));
   }
 
-  let imageY = contentRect.y + 12 + annotationOffset;
+  const area = imageBounds(questionRect, contentRect, false, question.kind === "blank", activeLayoutVersion >= 2);
+  const flowTop = Math.max(area.y, ...annotationLines.map(line => line.rect.y + line.rect.height + 1),
+    ...blanks.map(blank => blank.y + blank.height + 2));
+  // 手动定位仍保留原来的流式槽位，拖动时题高和后面的图片不会跳动。
+  let imageY = question.images?.[0]?.placement && !question.images[0].placement.legacyFlow ? flowTop : contentRect.y + 12 + annotationOffset;
   for (const image of question.images ?? []) {
     const maxImageWidth = Math.max(10, BODY_WIDTH - 12);
     const scale = image.widthMm > maxImageWidth ? maxImageWidth / image.widthMm : 1;
@@ -1096,7 +1108,8 @@ function addSubjectiveQuestion(
         : image.align === "right"
           ? MARGIN_X + BODY_WIDTH - imageWidth - 4
           : MARGIN_X + 6;
-    const imageRect = rect(x, imageY, imageWidth, imageHeight);
+    const box = positionImage(image, questionRect, area, rect(x, imageY, imageWidth, imageHeight));
+    const imageRect = rect(box.x, box.y, box.width, box.height);
     images.push({ assetId: image.assetId, originalName: image.originalName, rect: imageRect });
     page.elements.push({
       id: `p${page.pageNumber}_image_${block.id}_${question.id}_${image.assetId}`,
@@ -1448,6 +1461,34 @@ function layoutEssayBlock(
   }
 }
 
+// 单题不能跨栏切开。只在插图编辑导致整题放不进空栏时缩图，原始尺寸留在卡配置中。
+function fitQuestionImages(question: SubjectiveQuestion, measure: (q: SubjectiveQuestion) => number): SubjectiveQuestion {
+  const images = question.images;
+  if (!images?.some(image => image.placement)) return question;
+  const limit = availableHeight(nextPageY()) - 1;
+  if (measure(question) <= limit) return question;
+  const scaled = (factor: number) => ({
+    ...question,
+    images: images.map(image => ({
+      ...image, widthMm: image.widthMm * factor, heightMm: image.heightMm * factor
+    }))
+  });
+  // 按实际排版测高，兼顾多图、按栏宽缩放、注记、横线与最小题高。
+  let low = 0.001;
+  let high = 1;
+  if (measure(scaled(low)) > limit) {
+    ACTIVE_WARNINGS.push(`第 ${question.number} 题超过整栏高度，请减少内容或调低题高。`);
+    return question;
+  }
+  for (let i = 0; i < 14; i++) {
+    const mid = (low + high) / 2;
+    if (measure(scaled(mid)) <= limit) low = mid;
+    else high = mid;
+  }
+  ACTIVE_WARNINGS.push(`第 ${question.number} 题的图片超过整栏高度，已按比例缩小。`);
+  return scaled(low);
+}
+
 function layoutSubjectiveBlock(
   block: SubjectiveBlock,
   ensureSpace: (height: number) => void,
@@ -1484,7 +1525,8 @@ function layoutSubjectiveBlock(
       block.questions.every((question) => question.kind === "blank"));
 
   if (isFillBlankBlock) {
-    let remaining = [...block.questions];
+    let remaining = block.questions.map(q => fitQuestionImages(q,
+      item => blankSubjectiveSegmentHeight([item], block.title || "续", true)));
     let firstSegment = true;
 
     while (remaining.length > 0) {
@@ -1492,7 +1534,7 @@ function layoutSubjectiveBlock(
       const firstHeight = blankSubjectiveSegmentHeight([remaining[0]], title, firstSegment);
 
       ensureSpace(firstHeight);
-      if (firstHeight > availableHeight(getY()) && getPage().blocks.length > 0) {
+      if (firstHeight > availableHeight(getY()) && (getPage().blocks.length > 0 || remaining[0].images?.some(img => img.placement))) {
         nextPanel();
       }
 
@@ -1521,12 +1563,13 @@ function layoutSubjectiveBlock(
 
   let firstQuestion = true;
 
-  for (const question of block.questions) {
+  for (const source of block.questions) {
     const title = firstQuestion ? block.title : "";
+    const question = fitQuestionImages(source, q => subjectiveQuestionHeight(q) + (title ? titleHeight() : 0));
     const height = subjectiveQuestionHeight(question) + (title ? titleHeight() : 0);
 
     ensureSpace(height);
-    if (height > availableHeight(getY()) && getPage().blocks.length > 0) {
+    if (height > availableHeight(getY()) && (getPage().blocks.length > 0 || question.images?.some(img => img.placement))) {
       nextPanel();
     }
 

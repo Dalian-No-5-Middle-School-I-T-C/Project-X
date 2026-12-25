@@ -88,27 +88,27 @@ export function cardFingerprint(card: AnswerCard): string {
 export function canonicalRecognitionLayout(layout: unknown): unknown {
   if (!layout || typeof layout !== "object") return layout;
   const document = layout as { pages?: unknown };
-  if (!Array.isArray(document.pages)) return layout;
+  return Array.isArray(document.pages)
+    ? { ...document, pages: document.pages.map(canonicalRecognitionPage) }
+    : canonicalRecognitionPage(layout);
+}
+
+function canonicalRecognitionPage(page: unknown): unknown {
+  if (!page || typeof page !== "object") return page;
+  const pageRecord = page as Record<string, unknown>;
+  if (!Array.isArray(pageRecord.blocks)) return page;
   return {
-    ...(layout as Record<string, unknown>),
-    pages: document.pages.map((page) => {
-      if (!page || typeof page !== "object") return page;
-      const pageRecord = page as Record<string, unknown>;
-      if (!Array.isArray(pageRecord.blocks)) return page;
+    ...pageRecord,
+    blocks: pageRecord.blocks.map((block) => {
+      if (!block || typeof block !== "object") return block;
+      const blockRecord = block as Record<string, unknown>;
+      if (blockRecord.type !== "subjective" || !Array.isArray(blockRecord.questions)) return block;
       return {
-        ...pageRecord,
-        blocks: pageRecord.blocks.map((block) => {
-          if (!block || typeof block !== "object") return block;
-          const blockRecord = block as Record<string, unknown>;
-          if (blockRecord.type !== "subjective" || !Array.isArray(blockRecord.questions)) return block;
-          return {
-            ...blockRecord,
-            questions: blockRecord.questions.map((question) => {
-              if (!question || typeof question !== "object") return question;
-              const { score: _score, ...geometry } = question as Record<string, unknown>;
-              return geometry;
-            }),
-          };
+        ...blockRecord,
+        questions: blockRecord.questions.map((question) => {
+          if (!question || typeof question !== "object") return question;
+          const { score: _score, ...geometry } = question as Record<string, unknown>;
+          return geometry;
         }),
       };
     }),

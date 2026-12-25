@@ -247,8 +247,8 @@ export function DisputeManagePage({ examId }: Props) {
 
               {selectedDispute.reviewImages?.map((image, index) => (
                 <figure key={image.id}>
-                  <figcaption className="mb-1 text-xs text-muted-foreground">作文第 {index + 1} 段（第 {image.pageNumber} 页）</figcaption>
-                  <img src={mediaUrl(image.imageUrl)} alt={`作文第 ${index + 1} 段（第 ${image.pageNumber} 页）`} className="max-w-full" onError={event => retryMediaTicketImage(event.currentTarget)} />
+                  <figcaption className="mb-1 text-xs text-muted-foreground">{image.label ?? "作文"}第 {index + 1} 段（第 {image.pageNumber} 页）</figcaption>
+                  <img src={mediaUrl(image.imageUrl)} alt={`${image.label ?? "作文"}第 ${index + 1} 段（第 ${image.pageNumber} 页）`} className="max-w-full" onError={event => retryMediaTicketImage(event.currentTarget)} />
                 </figure>
               ))}
               {!selectedDispute.reviewImages?.length && (
