@@ -849,6 +849,11 @@ process.stdout.write(JSON.stringify({ status: "ok", page_count: 1, pages: [p1] }
   const rsStatusBody = (await rsStatusRes.json()) as { examId: number | null };
   assert.equal(rsStatusBody.examId, null, "远端暂存会话不得反查并返回本机考试 ID");
 
+  const remoteRoster = await fetch(`${fixture.baseUrl}/api/scanner/upload/sessions/${remoteStageSid}/participant-search?q=91001`, {
+    headers: { "X-Api-Key": info.key },
+  });
+  assert.equal(remoteRoster.status, 409, "远端暂存会话不能借同卡考试查询本机名单");
+
   // 12b) previewOnly=1 不被本机考试 L 已有 91001 成绩误判成重复卷冲突，也不带入本机 reviewCards
   const rsPreviewRes = await fetch(`${baseApi}/api/scanner/session/${remoteStageSid}/results?previewOnly=1`, { headers: { "X-Api-Key": info.key } });
   assert.equal(rsPreviewRes.status, 200);
@@ -1027,6 +1032,17 @@ process.stdout.write(JSON.stringify({ status: "ok", page_count: 1, pages: [p1] }
   assert.equal(batchPreview.failures.length, 0);
   assert.equal((batchPreview.reviewCards ?? []).length, 0);
 
+  // 重试资格检查必须只读，哪怕本批与已入库卷撞学号。
+  const invalidRetry = await fetch(`${baseApi}/api/scanner/session/${localUploadSid}/retry`, {
+    method: "POST", headers: { "X-Api-Key": info.key, "Content-Type": "application/json" },
+    body: JSON.stringify({ groupId: "missing" }),
+  });
+  assert.equal(invalidRetry.status, 409);
+  assert.equal(await db.get("SELECT group_id FROM scanner_submissions WHERE session_id=?", localUploadSid), null);
+  assert.equal(Number((await db.get<{total_score: number}>(
+    "SELECT total_score FROM student_scores WHERE exam_id=? AND student_id=?", localOnlyExamId, localStudent.id
+  ))?.total_score), 5);
+
   // 14b) 对已关联本机已保存/有快照回执的会话：previewOnly=true 的 /retry 返回 409 且绝不撤分；draft=true 订正被拒且不改 score_snapshot
   const localUploadRecords = await listScanRecords(localUploadSid);
   const savedSnapshotJson = JSON.stringify({
@@ -1101,6 +1117,24 @@ process.stdout.write(JSON.stringify({ status: "ok", page_count: 1, pages: [p1] }
   });
   assert.ok(pendingDraftBlocked.status >= 400, `pending 本机回执同样必须拒绝 draft=true 订正（实际 HTTP ${pendingDraftBlocked.status}）`);
   console.log(`PASS [14/14] batch_preview isolates local historical receipts and previewOnly /retry + draft correction protect existing local receipts (${info.dialect})`);
+  // 在本脚本独占的临时库还原 v72 会话结构，用正式启动入口升级并再次启动。
+  const { initializeDatabase, initMariadbSchema } = await import("../src/server/db");
+  await db.run(info.dialect === "sqlite" ? "DROP INDEX idx_twain_sessions_exam"
+    : "DROP INDEX idx_twain_sessions_exam ON twain_scan_sessions");
+  await db.run("ALTER TABLE twain_scan_sessions DROP COLUMN exam_id");
+  await db.run("ALTER TABLE twain_scan_sessions DROP COLUMN exam_origin");
+  await db.run("DELETE FROM schema_migrations WHERE version=73");
+  for (let boot = 0; boot < 2; boot++) {
+    initializeDatabase();
+    await initMariadbSchema();
+    const previous = await db.get("SELECT exam_id, exam_origin FROM twain_scan_sessions WHERE id=?", localUploadSid);
+    assert.deepEqual(previous, { exam_id: null, exam_origin: null });
+    const index = await db.get(info.dialect === "sqlite"
+      ? "SELECT name FROM pragma_index_info('idx_twain_sessions_exam') WHERE name='exam_id'"
+      : "SELECT COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='twain_scan_sessions' AND INDEX_NAME='idx_twain_sessions_exam' AND COLUMN_NAME='exam_id'");
+    assert.ok(index, "升级后应能按 exam_id 索引扫描会话");
+  }
+  console.log(`PASS v72 scanner session upgrade and restart (${info.dialect})`);
 } finally {
   for (const sid of activeBridgeSids) {
     try { cancelScanCleanup?.(sid); } catch { /* ignore */ }

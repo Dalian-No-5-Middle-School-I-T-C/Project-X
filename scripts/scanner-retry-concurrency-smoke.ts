@@ -86,16 +86,18 @@ try {
       return { sourceId: page.sourceId, revision: page.revision, selected };
     };
 
-    // Pause once in the native call, then after the new snapshot is written but
-    // before OCR metadata/answers are persisted. Both are real asynchronous gaps.
+    // Pause after the OCR transaction commits, while the retry still owns the queue.
+    // A separate MariaDB connection can only read the new draft after commit.
     const nativeEntered = gate(), releaseNative = gate(), snapshotWritten = gate(), releaseWrite = gate();
-    const run = db.run.bind(db);
+    const ocrTransaction = db.transaction.bind(db);
     let pauseWrite = true, staleSettled = false, freshSettled = false;
-    db.run = async (sql, ...params) => {
-      if (pauseWrite && sql.includes("SET student_id = ?, student_conf = ?") && params.at(-1) === record.id) {
+    db.transaction = async (work, mode) => {
+      const result = await ocrTransaction(work, mode);
+      const revision = pauseWrite ? await correctionPageRevision("twain_scan_record", record.id, db) : null;
+      if (revision != null && revision !== storedRevision) {
         pauseWrite = false; snapshotWritten.open(); await releaseWrite.promise;
       }
-      return run(sql, ...params);
+      return result;
     };
     let nativeCalls = 0;
     const retry = runOcrOnSession(session.id, card.id, () => {}, { recordIds: new Set([record.id]) }, async request => {
@@ -115,8 +117,9 @@ try {
       await delay(150);
       assert.equal(staleSettled, false, "human save must wait while native recognition is in flight");
       releaseNative.open();
-      await reached(snapshotWritten.promise, "snapshot written before OCR answers");
+      await reached(snapshotWritten.promise, "OCR snapshot committed before queue release");
       const freshPage = (await sessionCorrection(current, session.id, "0", false)).pages[0];
+      assert.notEqual(freshPage.revision, oldPage.revision);
       fresh = saveSessionCorrection(current, session.id, "0", [edit(freshPage)], student.id)
         .then(value => { freshSettled = true; return value; }, error => { freshSettled = true; throw error; });
       await delay(150);
@@ -128,7 +131,7 @@ try {
     } finally {
       releaseNative.open(); releaseWrite.open();
       await Promise.allSettled([retry, stale, fresh].filter(Boolean));
-      db.run = run;
+      db.transaction = ocrTransaction;
     }
     assert.equal(nativeCalls, 1);
     const corrected = (await studentCorrection(current, exam.id, student.id)).pages[0];

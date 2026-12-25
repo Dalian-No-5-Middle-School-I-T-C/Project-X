@@ -829,7 +829,7 @@ CREATE INDEX IF NOT EXISTS idx_answer_overrides_exam ON answer_overrides(exam_id
 CREATE INDEX IF NOT EXISTS idx_export_templates_user ON export_templates(user_id, slot);
 CREATE INDEX IF NOT EXISTS idx_ai_providers_user ON ai_providers(user_id, provider_type);
 CREATE INDEX IF NOT EXISTS idx_twain_sessions_card ON twain_scan_sessions(card_id);
-CREATE INDEX IF NOT EXISTS idx_twain_sessions_exam ON twain_scan_sessions(exam_id);
+-- v73 adds idx_twain_sessions_exam after upgrading existing session tables.
 CREATE INDEX IF NOT EXISTS idx_twain_records_session ON twain_scan_records(session_id);
 CREATE INDEX IF NOT EXISTS idx_twain_records_card ON twain_scan_records(card_id);
 CREATE INDEX IF NOT EXISTS idx_twain_records_student ON twain_scan_records(student_id);

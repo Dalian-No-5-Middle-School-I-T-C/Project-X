@@ -21,8 +21,8 @@ import { clearCorrectionDraft, draftMatchesDocument, readCorrectionDraft, writeC
 export interface ScanMeta { recordId: string; createdAt: string; scanQuality: number | null; }
 
 /** 远端图片或远端来源考试不在本机落正式回执。重新识别后的刷新必须跟读结果一样走 preview。 */
-export function retryPreviewBody(forcePreviewOnly = false): { previewOnly: true } | Record<string, never> {
-  return forcePreviewOnly || getScannerMode() === "remote" ? { previewOnly: true } : {};
+export function retryPreviewBody(forcePreviewOnly = false, localExam = false): { previewOnly: true } | Record<string, never> {
+  return forcePreviewOnly || getScannerMode(localExam) === "remote" ? { previewOnly: true } : {};
 }
 
 export interface PostprocessQueueViewProps {
@@ -534,7 +534,7 @@ function DuplicatePanel({ item, channel, scans, forcePreviewOnly = false, onReso
   async function keep(card: ScanConflictCard, other: ScanConflictCard) {
     setBusy(true);
     try {
-      const previewMode = forcePreviewOnly || getScannerMode() === "remote";
+      const previewMode = forcePreviewOnly || getScannerMode(channel.localExam) === "remote";
       if (previewMode) {
         // 预览冲突没有 scanner_submissions。打本地作废会得到「没有可作废的回执」，
         // 整会话 validate 又会撤掉已有正式成绩。只记下本批不保留的那份。
@@ -625,7 +625,7 @@ function MissingPagePanel({ item, channel, layoutPageCount, forcePreviewOnly = f
     try {
       const response = await channel.request(channel.retryUrl(item.sessionId), {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ groupId: item.groupId, ...retryPreviewBody(forcePreviewOnly) }),
+        body: JSON.stringify({ groupId: item.groupId, ...retryPreviewBody(forcePreviewOnly, channel.localExam) }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data?.message || "重新识别失败");
@@ -744,7 +744,7 @@ function OtherPanel({ item, channel, forcePreviewOnly = false, onResolved }: {
     try {
       const response = await channel.request(channel.retryUrl(item.sessionId), {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ groupId: item.groupId, ...retryPreviewBody(forcePreviewOnly) }),
+        body: JSON.stringify({ groupId: item.groupId, ...retryPreviewBody(forcePreviewOnly, channel.localExam) }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data?.message || "重新识别失败");

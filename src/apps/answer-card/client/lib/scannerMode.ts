@@ -128,8 +128,9 @@ function readStoredMode(): ScannerMode {
   }
 }
 
-export function getScannerMode(): ScannerMode {
-  return readStoredMode();
+// 本机选定的考试在服务器上没有对应关系，禁止上传后由服务器按卡猜考试。
+export function getScannerMode(localExam = false): ScannerMode {
+  return localExam ? "local" : readStoredMode();
 }
 
 export function setScannerMode(m: ScannerMode): void {
@@ -157,7 +158,7 @@ export function isRemoteServerConfigured(): boolean {
 }
 
 /** React 绑定：本地 state + localStorage 双写 + 跨实例同步 */
-export function useScannerMode(): [ScannerMode, (m: ScannerMode) => void] {
+export function useScannerMode(localExam = false): [ScannerMode, (m: ScannerMode) => void] {
   const [mode, setModeState] = useState<ScannerMode>(readStoredMode);
   useEffect(() => {
     const l = (m: ScannerMode) => setModeState(m);
@@ -167,5 +168,5 @@ export function useScannerMode(): [ScannerMode, (m: ScannerMode) => void] {
     };
   }, []);
   const update = useCallback((m: ScannerMode) => setScannerMode(m), []);
-  return [mode, update];
+  return [localExam ? "local" : mode, update];
 }

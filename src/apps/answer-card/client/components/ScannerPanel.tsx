@@ -437,6 +437,7 @@ export function ScannerPanel({ cardId, examId = null, examSource = null, examSer
     remoteExamId: number | null; remoteExamServerUrl: string;
     identityMode: "strict" | "legacy"; cardVersion: string; dpi: number; paperSize: string } | null>(null);
   const scanAttemptRef = useRef(0);
+  const detailRevisionRef = useRef(0);
   const uploadState = useSyncExternalStore(scannerUploadManager.subscribe, scannerUploadManager.getState);
   const [activeStudent, setActiveStudent] = useState<StudentResult | null>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
@@ -471,7 +472,7 @@ export function ScannerPanel({ cardId, examId = null, examSource = null, examSer
   const autoStartedRef = useRef(false);
 
   // v2.5.1: 扫描存储模式共享 hook（与导入阅卷卡片共用同一记忆）
-  const [scannerMode, setScannerMode] = useScannerMode();
+  const [scannerMode, setScannerMode] = useScannerMode(localBoundExamId !== null);
 
   // 保持 ref 与 state 同步
   useEffect(() => {
@@ -690,6 +691,7 @@ export function ScannerPanel({ cardId, examId = null, examSource = null, examSer
     const hydrateLiveRecords = async () => {
       if (hydrateInFlight) return;
       hydrateInFlight = true;
+      const revision = detailRevisionRef.current;
       const attempt = scanAttemptRef.current;
       try {
         const res = await authFetch(`/api/scanner/scan/${encodeURIComponent(sid)}`);
@@ -712,7 +714,7 @@ export function ScannerPanel({ cardId, examId = null, examSource = null, examSer
             objectiveAnswers?: LiveObjectiveAnswer[];
           }>;
         };
-        if (sid !== sessionIdRef.current || attempt !== scanAttemptRef.current || !Array.isArray(snapshot.records)) return;
+        if (revision !== detailRevisionRef.current || sid !== sessionIdRef.current || attempt !== scanAttemptRef.current || !Array.isArray(snapshot.records)) return;
         const hydrated: ScanPage[] = snapshot.records.map((r) => ({
           recordId: r.id,
           pageNum: r.pageNum,
@@ -941,28 +943,43 @@ export function ScannerPanel({ cardId, examId = null, examSource = null, examSer
     }
   }
 
-  async function readSessionExamId(sid: string, signal?: AbortSignal): Promise<number | null> {
-    try {
-      const metaResponse = await authFetch(`/api/scanner/scan/${sid}`, signal ? { signal } : undefined);
-      if (!metaResponse.ok) return null;
-      const meta = await metaResponse.json();
-      return typeof meta.examId === "number" ? meta.examId : null;
-    } catch {
-      return null;
-    }
-  }
-
   async function readResults(sid: string, save = false): Promise<ScanBatchResponse> {
     // 审查 P1-2：选中远端考试时无论当前存储模式为何，汇总预览一律走 previewOnly=1，
     // 绝不调用本机 /validate 自动推断本机考试、写回执或触发本机重复卷撤分。
-    const remotePreview = !save && (getScannerMode() === "remote" || isRemoteSelectedExam);
+    const remotePreview = !save && (getScannerMode(localBoundExamId !== null) === "remote" || isRemoteSelectedExam);
     const res = await authFetch(`/api/scanner/session/${sid}/${remotePreview ? "results?previewOnly=1" : save ? "results" : "validate"}`, { method: remotePreview ? "GET" : "POST" });
     const data = await res.json();
     if (!res.ok) throw new Error(data.message || `汇总失败（HTTP ${res.status}）`);
     return data as ScanBatchResponse;
   }
 
-  async function fetchCombinedResults(sid: string) {
+  async function refreshPageDetails(sid: string, refreshRecords = true) {
+    const attempt = scanAttemptRef.current;
+    const revision = refreshRecords ? ++detailRevisionRef.current : detailRevisionRef.current;
+    const current = () => revision === detailRevisionRef.current && sid === sessionIdRef.current && attempt === scanAttemptRef.current;
+    try {
+      const response = await authFetch(`/api/scanner/scan/${sid}`, { signal: AbortSignal.timeout(3000) });
+      if (!response.ok) throw new Error(`刷新页面识别结果失败（HTTP ${response.status}）`);
+      const { records, examId } = await response.json() as { examId?: number; records: Array<Omit<ScanPage, "recordId"> & { id: string }> };
+      if (!current()) return;
+      if (normalizedExamSource === null && typeof examId === "number") {
+        scannerUploadManager.assignLocalSessionExamId(sid, examId);
+        assignSessionExamId(examId);
+      }
+      if (!refreshRecords || !Array.isArray(records)) return;
+      const previous = new Map(pagesRef.current.map(page => [page.recordId, page]));
+      const updated = records.map(({ id, ...page }) => {
+        const old = previous.get(id);
+        return { ...page, recordId: id, width: old?.width, height: old?.height, dpiX: old?.dpiX, dpiY: old?.dpiY };
+      });
+      pagesRef.current = updated;
+      setPages(updated);
+    } catch {
+      if (current() && refreshRecords) setErrorMessage("页面详情刷新失败，请重新刷新汇总");
+    }
+  }
+
+  async function fetchCombinedResults(sid: string, refreshDetails = false) {
     if (resultsBusyRef.current) return;
     // SSE 回调及订正后的刷新都必须沿用本会话的失败状态，避免刷新触发自动上传。
     const partial = partialSessionRef.current;
@@ -974,6 +991,7 @@ export function ScannerPanel({ cardId, examId = null, examSource = null, examSer
     try {
       let examFromSnapshot: number | null | undefined;
       if (partial) {
+        detailRevisionRef.current++;
         const response = await authFetch(`/api/scanner/scan/${sid}`);
         const snapshot = await response.json();
         if (!current()) return;
@@ -996,7 +1014,7 @@ export function ScannerPanel({ cardId, examId = null, examSource = null, examSer
         // 整理这一班时老师可能已经点结束、关闭面板或离开答题卡。界面不再写回，
         // 但这班成功卷仍要入队；下一轮开扫会清掉上传快照，快照对不上就交给后处理补传。
         // 审查 P1-1 / P1-5：远端上传目标考试固定从 sessionUploadRef.remoteExamId 读取，卸载晚到不丢也不串用本机 ID。
-        if (!partial && getScannerMode() === "remote" && isRemoteServerConfigured()
+        if (!partial && getScannerMode(localBoundExamId !== null) === "remote" && isRemoteServerConfigured()
             && sessionUploadRef.current?.sessionId === sid) {
           const queuedLocalExamId = sessionUploadRef.current.examId
             ?? (examFromSnapshot !== undefined
@@ -1022,15 +1040,12 @@ export function ScannerPanel({ cardId, examId = null, examSource = null, examSer
       }
       if (!current()) return;
       // 远端模式：成绩汇总一完成即自动后台上传。考试元数据晚到或失败都不能挡住这一步。
-      if (!partial && getScannerMode() === "remote" && isRemoteServerConfigured()) {
+      if (!partial && getScannerMode(localBoundExamId !== null) === "remote" && isRemoteServerConfigured()) {
         queueSuccessfulUploads(data, sid, queuedLocalExamId);
       }
-      if (normalizedExamSource !== "remote" && localBoundExamId == null && examFromSnapshot === undefined) {
-        void (async () => {
-          const id = await readSessionExamId(sid, AbortSignal.timeout(3000));
-          if (id != null) scannerUploadManager.assignLocalSessionExamId(sid, id);
-          if (current()) assignSessionExamId(id);
-        })();
+      if (!partial && (refreshDetails || normalizedExamSource === null)) {
+        // 详情慢或失败时不阻塞成绩汇总与上传。
+        void refreshPageDetails(sid, refreshDetails);
       }
     }
     catch (err) {
@@ -1097,7 +1112,7 @@ export function ScannerPanel({ cardId, examId = null, examSource = null, examSer
 
   async function saveSuccessful() {
     if (resultsBusyRef.current) return;
-    const remote = getScannerMode() === "remote";
+    const remote = getScannerMode(localBoundExamId !== null) === "remote";
     if (!remote && isRemoteSelectedExam) {
       setErrorMessage("当前选中远端考试，本地暂存模式不写入本机考试成绩；请切换为上传服务器或返回选择本机考试");
       return;
@@ -1127,7 +1142,7 @@ export function ScannerPanel({ cardId, examId = null, examSource = null, examSer
       if (failure.stage === "saving") {
         applyResults(await readResults(sessionId));
       } else {
-        const previewOnly = isRemoteSelectedExam || getScannerMode() === "remote";
+        const previewOnly = isRemoteSelectedExam || getScannerMode(localBoundExamId !== null) === "remote";
         const res = await authFetch(`/api/scanner/session/${sessionId}/retry`, {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -1138,7 +1153,9 @@ export function ScannerPanel({ cardId, examId = null, examSource = null, examSer
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.message || "重新识别失败");
+        if (sessionId !== sessionIdRef.current) return;
         applyResults(data as ScanBatchResponse);
+        void refreshPageDetails(sessionId);
       }
       setResultMessage("已重新汇总，请核对后保存成功部分。");
     } catch (err) { setErrorMessage(err instanceof Error ? err.message : "重试失败"); }
@@ -1854,11 +1871,15 @@ export function ScannerPanel({ cardId, examId = null, examSource = null, examSer
                   {
                     value: "remote",
                     label: "上传服务器",
+                    disabled: localBoundExamId !== null,
                     icon: <Upload size={14} />,
                     tip: "扫描结果上传到远端服务器",
                   },
                 ]}
               />
+              {localBoundExamId !== null && (
+                <p className="m-0 text-xs text-muted-foreground">本机考试仅保存在本机。要上传，请返回选择服务器上的考试。</p>
+              )}
               {scannerMode === "remote" && !isRemoteServerConfigured() && (
                 <p className="m-0 rounded-md border border-warning-border bg-warning-soft px-3 py-2 text-xs text-warning-foreground">
                   未配置远端服务器：扫描结果无法上传。请先在页面右上角「服务器连接」中填写服务器地址与 API Key。
@@ -2040,7 +2061,7 @@ export function ScannerPanel({ cardId, examId = null, examSource = null, examSer
                 进入后处理{postprocessBatchCount > 0 ? ` (${postprocessBatchCount})` : ""}
               </Button>
             )}
-            <Button variant="outline" disabled={resultsBusy} onClick={() => void fetchCombinedResults(sessionId)}>刷新汇总</Button>
+            <Button variant="outline" disabled={resultsBusy} onClick={() => void fetchCombinedResults(sessionId, true)}>刷新汇总</Button>
             <Button variant="ghost" disabled={resultsBusy} icon={<RefreshCw size={14} />} onClick={reset}>
               开始新扫描
             </Button>
@@ -2056,7 +2077,7 @@ export function ScannerPanel({ cardId, examId = null, examSource = null, examSer
             cards={uniqueScanConflictCards([...reviewCards, ...failures.flatMap(f => f.conflicts ?? [])])}
             previewOnly={isRemoteSelectedExam || scannerMode === "remote"}
             examId={sessionExamId}
-            onChanged={() => fetchCombinedResults(sessionId)} />}
+            onChanged={() => fetchCombinedResults(sessionId, true)} />}
           {failures.length > 0 && (
             <div className="flex flex-col gap-3 rounded-md border border-warning-border bg-warning-soft p-3">
               <strong>以下答题卡未保存</strong>
@@ -2066,7 +2087,7 @@ export function ScannerPanel({ cardId, examId = null, examSource = null, examSer
                   <span className="text-sm">{failure.studentId || "未识别学号"} · {failure.pages.map(p => `第 ${p.pageNum} 张${p.side === "front" ? "正面" : "背面"}`).join("、")}：{failure.message}</span>
                   {!failure.conflicts?.length && <div className="flex flex-wrap items-center gap-2">
                     <Button variant="outline" size="sm" onClick={() => setActiveFailure(failure)}>查看失败卡</Button>
-                    <CardCorrectionButton disabled={resultsBusy} draftOnly={isRemoteSelectedExam || scannerMode === "remote"} url={`/api/scanner/session/${sessionId}/groups/${failure.groupId}/correction`} onSaved={() => fetchCombinedResults(sessionId)} />
+                    <CardCorrectionButton disabled={resultsBusy} draftOnly={isRemoteSelectedExam || scannerMode === "remote"} url={`/api/scanner/session/${sessionId}/groups/${failure.groupId}/correction`} onSaved={() => fetchCombinedResults(sessionId, true)} />
                     {failure.stage !== "saving" && <Input aria-label={`第 ${Number(failure.groupId) + 1} 份答题卡订正学号`} placeholder="订正学号（可选）" value={corrections[failure.groupId] ?? ""} onChange={e => setCorrections(current => ({ ...current, [failure.groupId]: e.target.value }))} disabled={resultsBusy} />}
                     <Button variant="outline" size="sm" disabled={resultsBusy} onClick={() => void retryCard(failure)}>{failure.stage === "saving" ? "重新汇总" : "重新识别此卡"}</Button>
                   </div>}
@@ -2140,7 +2161,7 @@ export function ScannerPanel({ cardId, examId = null, examSource = null, examSer
                                     if (scannerMode === "remote" && uploadJobs[sr.groupId]) {
                                       setResultMessage("该卷已随本批上传，本机改动不再重复上传；服务器成绩请走 Web 成绩修改。");
                                     }
-                                    void fetchCombinedResults(sessionId);
+                                    void fetchCombinedResults(sessionId, true);
                                   }}
                                   />
                                   {resumable && currentCardId && (

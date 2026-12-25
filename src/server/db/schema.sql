@@ -536,7 +536,7 @@ CREATE TABLE IF NOT EXISTS twain_student_grading_results (
 );
 
 CREATE INDEX IF NOT EXISTS idx_twain_sessions_card ON twain_scan_sessions(card_id);
-CREATE INDEX IF NOT EXISTS idx_twain_sessions_exam ON twain_scan_sessions(exam_id);
+-- v73 adds idx_twain_sessions_exam after upgrading existing session tables.
 CREATE INDEX IF NOT EXISTS idx_twain_records_session ON twain_scan_records(session_id);
 CREATE INDEX IF NOT EXISTS idx_twain_records_card ON twain_scan_records(card_id);
 CREATE INDEX IF NOT EXISTS idx_twain_records_student ON twain_scan_records(student_id);

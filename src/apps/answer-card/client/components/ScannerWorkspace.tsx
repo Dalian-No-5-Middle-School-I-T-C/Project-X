@@ -122,7 +122,8 @@ export function ScannerWorkspace({ cardId, cardTitle, examId = null, examSource 
   const [lastLegacyIdentity, setLastLegacyIdentity] = useState(false);
   // v2.5.1: 导入阅卷的图片去向档位（与直扫面板共用同一记忆，hook 内置跨实例同步）
   // v2.5.6: 提升为工作台级常驻选择器（见侧栏「图片去向」卡），直扫与导入共用同一份状态
-  const [imageMode, setImageMode] = useScannerMode();
+  const localExam = examSource === "local" && examId != null;
+  const [imageMode, setImageMode] = useScannerMode(localExam);
 
   // 从后处理页点「继续扫描」回工作台时，直接把扫描面板挂出来并自动开扫；
   // 否则工作台仍停在落地页，autoStartScan 根本传不到未挂载的 ScannerPanel。
@@ -160,8 +161,8 @@ export function ScannerWorkspace({ cardId, cardTitle, examId = null, examSource 
     let uploadQueued = false;
     let serverUnconfigured = false;
     try {
-      const prepareUpload = getScannerMode() === "remote" && isRemoteServerConfigured();
-      serverUnconfigured = getScannerMode() === "remote" && !isRemoteServerConfigured();
+      const prepareUpload = getScannerMode(localExam) === "remote" && isRemoteServerConfigured();
+      serverUnconfigured = getScannerMode(localExam) === "remote" && !isRemoteServerConfigured();
       const uploadCard = prepareUpload ? await fetchJson<AnswerCard>(`/api/cards/${encodeURIComponent(cardId)}`) : null;
       setStatus("正在识别答题卡...");
       const form = new FormData();
@@ -323,7 +324,7 @@ export function ScannerWorkspace({ cardId, cardTitle, examId = null, examSource 
                   block
                   items={[
                     { value: "local", label: "仅本地", icon: <Database size={14} />, tip: "图片与成绩只留在本机" },
-                    { value: "remote", label: "本地判分+上传服务器", icon: <UploadIcon size={14} />, tip: "本地照常判分，图片与识别结果同时上传到远端服务器" },
+                    { value: "remote", disabled: localExam, label: "本地判分+上传服务器", icon: <UploadIcon size={14} />, tip: "本地照常判分，图片与识别结果同时上传到远端服务器" },
                   ]}
                 />
                 {imageMode === "remote" ? (

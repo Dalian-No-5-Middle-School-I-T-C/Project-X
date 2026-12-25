@@ -14,6 +14,7 @@ import type { CorrectionDocument } from "../../../../../shared/scanCorrection";
  * （startUpload 自建 remote session），与 ScannerPanel 现状同构。
  */
 export interface PostprocessChannel {
+  localExam?: boolean;
   request(url: string, init?: RequestInit): Promise<Response>;
   results(sessionId: string): Promise<ScanBatchResponse>;
   /** 仅本地模式的入库通道（= 原 ScannerPanel「保存成绩」按钮的 POST results）。groupIds 只保存点名的正常组。 */
@@ -42,13 +43,14 @@ async function readJson(res: Response): Promise<any> {
   return data;
 }
 
-export function localChannel(opts?: { forcePreviewOnly?: boolean }): PostprocessChannel {
+export function localChannel(opts?: { forcePreviewOnly?: boolean; localExam?: boolean }): PostprocessChannel {
   return {
+    localExam: opts?.localExam,
     request: (url, init) => authFetch(url, init),
     // 与 ScannerPanel.readResults 同口径：图片去向为远端、或当前选中远端考试（P1-2）时一律走 previewOnly 只演算不落库，
     // 绝不在本机自动推断本机考试或写入本机 pending 回执 / 触发撤分。
     results: async sessionId => {
-      const previewOnly = Boolean(opts?.forcePreviewOnly) || getScannerMode() === "remote";
+      const previewOnly = Boolean(opts?.forcePreviewOnly) || getScannerMode(opts?.localExam) === "remote";
       const res = previewOnly
         ? await authFetch(`/api/scanner/session/${sessionId}/results?previewOnly=1`)
         : await authFetch(`/api/scanner/session/${sessionId}/validate`, { method: "POST" });

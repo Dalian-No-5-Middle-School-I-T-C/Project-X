@@ -880,7 +880,7 @@ export function createScannerRouter(twainEnabled = true): Router {
         if (!card) { res.status(404).json({ message: "答题卡不存在" }); return; }
         const previewOnly = (req.body ?? {}).previewOnly === true || session.exam_origin === "remote";
         const records = (await listScanRecordsGroupedByStudent(sessionId)).flatMap(g => g.records);
-        const preview = await processScannerSession(card, sessionId, previewOnly ? "batch_preview" : "validate");
+        const preview = await processScannerSession(card, sessionId, previewOnly ? "batch_preview" : "preview");
         const groupId = String(req.body?.groupId ?? "");
         if (!preview.failures.some(f => f.groupId === groupId)
           && !preview.reviewCards?.some(c => c.sessionId === sessionId && c.groupId === groupId)) {

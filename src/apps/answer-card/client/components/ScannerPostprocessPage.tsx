@@ -97,15 +97,16 @@ export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examS
 
   // 通道唯一为本地（spec §5 通道裁定）：远端语义只经 queueGroupUpload 补传承担；
   // 审查 P1-2：选中远端考试时无论当前存储模式为何，本机一律走 previewOnly，禁止推断或改写本机考试。
+  const localExam = localBoundExamId !== null;
   const isRemoteSelectedExam = normalizedExamSource === "remote";
   const channel: PostprocessChannel = useMemo(
-    () => localChannel({ forcePreviewOnly: isRemoteSelectedExam }),
-    [isRemoteSelectedExam]
+    () => localChannel({ forcePreviewOnly: isRemoteSelectedExam, localExam }),
+    [isRemoteSelectedExam, localExam]
   );
   // 图片去向按调用时读取：区分「用户选了远端模式」和「服务器地址当前可用」；
   // 远端模式下地址被清空或非法时只能阻断上传并提示配置，绝不能退回写入本机考试成绩。
-  const isRemoteModeSelected = useCallback(() => getScannerMode() === "remote", []);
-  const isRemoteUploadOn = useCallback(() => getScannerMode() === "remote" && isRemoteServerConfigured(), []);
+  const isRemoteModeSelected = useCallback(() => getScannerMode(localExam) === "remote", [localExam]);
+  const isRemoteUploadOn = useCallback(() => isRemoteModeSelected() && isRemoteServerConfigured(), [isRemoteModeSelected]);
 
   /** 返回本轮拉到的快照：补传判定必须用重拉后的数据，闭包里的旧 batches 会漏掉刚处理好的组 */
   const reload = useCallback(async (skipSessions?: ReadonlySet<string>): Promise<{
@@ -120,7 +121,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examS
     setLoading(true);
     setError("");
     try {
-      const loaded = await loadPostprocessCards(cardId);
+      const loaded = await loadPostprocessCards(cardId, localExam);
       const display = loaded.local ?? loaded.remote;
       if (!display) throw new Error("答题卡不存在");
       const discarded = readPreviewDiscards(cardId);
@@ -188,7 +189,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examS
     } finally {
       if (revision === reloadRevision.current) setLoading(false);
     }
-  }, [cardId, sessions, channel, abnormalKey, isRemoteUploadOn, enrichSessionMeta]);
+  }, [cardId, sessions, channel, abnormalKey, isRemoteUploadOn, enrichSessionMeta, localExam]);
 
   useEffect(() => { if (sessions.length) void reload(); }, [reload, sessions.length]);
 
@@ -711,11 +712,11 @@ function isRemoteNotFound(error: unknown): boolean {
 }
 
 /** 远端 404 不再挡住本机批次；其它远端错误仍交给页面上的返回和重试。 */
-async function loadPostprocessCards(cardId: string): Promise<{ local: AnswerCard | null; remote: AnswerCard | null }> {
+async function loadPostprocessCards(cardId: string, localExam: boolean): Promise<{ local: AnswerCard | null; remote: AnswerCard | null }> {
   let remote: AnswerCard | null = null;
   let local: AnswerCard | null = null;
   try {
-    const synced = await fetchCardDetailSynced(cardId);
+    const synced = await fetchCardDetailSynced(cardId, localExam);
     if (synced.source === "remote") remote = synced.card as AnswerCard;
     else local = synced.card as AnswerCard;
   } catch (error) {

@@ -21,10 +21,10 @@ function toRemotePath(localPath: string): string {
   return `${REMOTE_SYNC_PREFIX}${localPath}`;
 }
 
-async function fetchSynced<T>(localPath: string): Promise<{ data: T; source: SyncSource; serverUrl: string }> {
+async function fetchSynced<T>(localPath: string, pinnedBase?: string): Promise<{ data: T; source: SyncSource; serverUrl: string }> {
   // 审查 P1-3：在请求发起瞬间固定目标服务器地址并发往该地址，响应携带发起时的 serverUrl，
   // 杜绝切服瞬间晚到响应被贴上新服务器来源。
-  const base = getRemoteBase();
+  const base = pinnedBase ?? getRemoteBase();
   if (base) {
     const remotePath = toRemotePath(localPath);
     const remoteUrl = `${base}${remotePath.startsWith("/") ? remotePath : `/${remotePath}`}`;
@@ -49,6 +49,7 @@ async function fetchSynced<T>(localPath: string): Promise<{ data: T; source: Syn
       // 安全（R32）：跨机明文被闸门拦下是**配置错误**，不是网络抖动。
       // 静默回退本机会让老师看到「卡列表出来了」而以为同步正常，比直接报错更难查。
       if (e?.code === "INSECURE_REMOTE_TRANSPORT_BLOCKED" || e?.code === "SERVER_URL_UNPARSABLE") throw e;
+      if (pinnedBase !== undefined) throw e;
       // 网络错误 / 5xx / 超时 -> 静默回退本地
     }
   }
@@ -72,8 +73,8 @@ export interface SyncedCardDetail {
  * 选择页照旧进入工作区、按旧布局和旧答案判分——服务器改了卡也没人知道。
  * 现在调用方必须自己决定：stale 时要么停下，要么让老师显式确认离线继续。
  */
-export async function fetchCardDetailSynced(id: string): Promise<SyncedCardDetail> {
-  const { data, source, serverUrl } = await fetchSynced<any>(`/api/cards/${encodeURIComponent(id)}`);
+export async function fetchCardDetailSynced(id: string, localExam = false): Promise<SyncedCardDetail> {
+  const { data, source, serverUrl } = await fetchSynced<any>(`/api/cards/${encodeURIComponent(id)}`, localExam ? "" : undefined);
   return { card: data, source, serverUrl, stale: source === "offline-cache" };
 }
 
@@ -115,7 +116,8 @@ export interface SyncedExam {
   created_at?: string;
 }
 
-export const fetchExamGroupsSynced = () => fetchSynced<any[]>("/api/exam-groups").then((r) => r.data);
+export const fetchExamGroupsSyncedWithSource = () => fetchSynced<any[]>("/api/exam-groups");
+export const fetchExamGroupsSynced = () => fetchExamGroupsSyncedWithSource().then((r) => r.data);
 export const fetchExamsSyncedWithSource = () => fetchSynced<SyncedExam[]>("/api/exams?limit=200");
 export const fetchExamsSynced = () => fetchExamsSyncedWithSource().then((r) => r.data);
 export const fetchGradesSynced = async () => {
@@ -131,8 +133,8 @@ export const fetchGradesSynced = async () => {
   }
 };
 
-export const fetchExamGroupDetailSyncedWithSource = (id: number | string) =>
-  fetchSynced<any>(`/api/exam-groups/${encodeURIComponent(String(id))}`);
+export const fetchExamGroupDetailSyncedWithSource = (id: number | string, pinnedBase?: string) =>
+  fetchSynced<any>(`/api/exam-groups/${encodeURIComponent(String(id))}`, pinnedBase);
 
 export const fetchExamGroupDetailSynced = (id: number | string) =>
   fetchExamGroupDetailSyncedWithSource(id).then((r) => r.data);

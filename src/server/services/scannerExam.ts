@@ -21,12 +21,14 @@ export async function resolveScannerExam(cardId: string, sessionId: string, db =
 
   // #392: 会话创建时若显式指定了 exam_id（扫描端按考试发起），将其纳入会话绑定集合，
   // 从而在一张答题卡复用到多场活跃考试时精确指向目标考试，无需事后猜。
+  let remoteStaging = false;
   if (sessionId) {
     try {
-      const sessionRow = await db.get<{ exam_id: number | null }>(
-        "SELECT exam_id FROM twain_scan_sessions WHERE id = ?",
+      const sessionRow = await db.get<{ exam_id: number | null; exam_origin: string | null }>(
+        "SELECT exam_id, exam_origin FROM twain_scan_sessions WHERE id = ?",
         sessionId
       );
+      remoteStaging = sessionRow?.exam_origin === "remote";
       const explicitExamId = Number(sessionRow?.exam_id ?? 0);
       if (Number.isSafeInteger(explicitExamId) && explicitExamId > 0) {
         boundSet.add(explicitExamId);
@@ -45,7 +47,7 @@ export async function resolveScannerExam(cardId: string, sessionId: string, db =
 
   const boundExamIds = Array.from(boundSet);
   const active = exams.filter(e => e.status !== "closed");
-  const exam = boundExamIds.length > 0
+  const exam = remoteStaging ? undefined : boundExamIds.length > 0
     ? boundExamIds.length === 1 ? exams.find(e => e.id === boundExamIds[0]) : undefined
     : active.length === 1 ? active[0] : active.length === 0 && exams.length === 1 ? exams[0] : undefined;
   return { exams, exam, allExamIds: rows.map(e => Number(e.id)), boundExamIds };

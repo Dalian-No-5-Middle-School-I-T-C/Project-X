@@ -257,7 +257,9 @@ try {
   await click("查看"); await settle();
   assert(document.querySelector('[role="dialog"] img[src*="page-1"]'), "View opens the retained page image");
   await act(async () => { document.querySelector<HTMLButtonElement>('[aria-label="关闭"]')!.click(); }); await settle();
+  failNextSnapshot = true;
   await click("重新识别此卡"); await settle();
+  assert(document.body.textContent?.includes("页面详情刷新失败"), "详情临时不可用时单独提示，保留成功的重识别结果");
   assert.deepEqual(retryRequests, [{ groupId: "1", previewOnly: true }]);
   assert(document.body.textContent?.includes("重识别告警：历史灰度卷需改用彩色"),
     "重新识别返回的告警要显示在扫描告警区");

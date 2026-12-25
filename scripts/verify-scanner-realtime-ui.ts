@@ -59,6 +59,8 @@ const scanBodies: Array<Record<string, unknown>> = [];
 const uploads: StartUploadInput[] = [];
 const requestLog: Array<{ method: string; url: string; headers?: Record<string, string>; body?: string }> = [];
 let multiSheetSnapshotMode = false;
+let failRemoteGroup = false;
+let correctedSnapshot = false;
 
 install("fetch", async (input: unknown, init?: RequestInit) => {
   const url = String(input);
@@ -107,6 +109,9 @@ install("fetch", async (input: unknown, init?: RequestInit) => {
       },
     ]);
   }
+  if (failRemoteGroup && url.includes("/api/scanner/sync/exam-groups/9")) {
+    return Response.json({ message: "offline" }, { status: 503 });
+  }
   if (url.includes("/api/scanner/sync/exam-groups/9") || url.includes("/api/exam-groups/9")) {
     return Response.json({
       id: 9,
@@ -129,7 +134,7 @@ install("fetch", async (input: unknown, init?: RequestInit) => {
     scanBodies.push(JSON.parse(String(init?.body)));
     return Response.json({ sessionId: "sess-live-1" });
   }
-  if (url.includes("/api/scanner/session/sess-live-1/results")) {
+  if (url.includes("/api/scanner/session/sess-live-1/results") || url.endsWith("/sess-live-1/validate")) {
     return Response.json({
       results: [
         {
@@ -152,6 +157,10 @@ install("fetch", async (input: unknown, init?: RequestInit) => {
     });
   }
   if (url.endsWith("/api/scanner/scan/sess-live-1")) {
+    if (correctedSnapshot) return Response.json({
+      session: { status: "completed" }, records: [{ id: "rec-live-1", pageNum: 1, side: "front",
+        studentId: "2026001", ocrStatus: "review", objectiveAnswers: [{ q: 1, a: "B" }, { q: 2, a: "D" }] }],
+    });
     if (multiSheetSnapshotMode) {
       return Response.json({
         session: { status: "scanning" },
@@ -233,6 +242,14 @@ try {
   assert.equal(selections[1].target?.examId, 42);
   assert.equal(selections[1].target?.examSource, "remote");
   assert.equal(selections[1].target?.examServerUrl, "https://remote.test");
+  const collapse = [...document.querySelectorAll("button")].find(b => b.textContent?.trim() === "收起")!;
+  await act(async () => collapse.click());
+  failRemoteGroup = true;
+  await act(async () => [...document.querySelectorAll("button")].find(b => b.textContent?.trim() === "展开")!.click());
+  await settle();
+  assert.ok(document.body.textContent?.includes("大考成员加载失败"));
+  assert.ok(!document.body.textContent?.includes("高一上期中数学"), "远端详情失败不能混入同号本机组");
+  failRemoteGroup = false;
   console.log("PASS [UI 1/6] CardSelectPage defaults to exams, blocks unbound exams, and threads examId + origin from single/group views");
 
   // ── 2. ScannerPanel：远端来源隔离（含切回本地存储不串本机考试）+ 实时缩略图 + 实时识别表格 + 完成后停留监控页 ──
@@ -319,6 +336,13 @@ try {
     document.querySelector('img[src*="/api/scanner/scan-image/rec-live-1?thumb=1"]'),
     "扫描完成后仍保留右侧实时图像预览"
   );
+  correctedSnapshot = true;
+  const refresh = [...document.querySelectorAll("button")].find(b => b.textContent?.trim() === "刷新汇总")!;
+  await act(async () => refresh.click());
+  await settle();
+  assert.ok(document.body.textContent?.includes("1:B 2:D"), "刷新时更新已有实时页的答案");
+  assert.ok(!document.body.textContent?.includes("1:A 2:C"));
+  correctedSnapshot = false;
   console.log("PASS [UI 2/6] ScannerPanel remote-origin exam binding, live thumbnails, real-time OCR table, and done-state monitor");
 
   // ── 3. 审查 P1-1：本机回退来源的考试即使后续处于远端上传模式，也不得把本机 examId 当 remoteExamId 发给远端 ──
@@ -342,8 +366,14 @@ try {
     streams.at(-1)!.emit({ sessionId: "sess-live-1", type: "done", message: "扫描完成" });
   });
   await settle();
-  assert.equal(uploads.length, 2);
-  assert.equal(uploads[1].remoteExamId, null, "本机来源考试绝不能把本机 examId=42 作为 remoteExamId 传给远端");
+  assert.equal(uploads.length, 1, "本机考试不能创建让远端按卡猜考试的上传任务");
+  assert.ok(requestLog.some(r => r.url.endsWith("/sess-live-1/validate") && r.method === "POST"));
+
+  const { fetchCardDetailSynced } = await import("../src/apps/answer-card/client/lib/scannerSync");
+  const beforeLocalCard = requestLog.length;
+  const localDetail = await fetchCardDetailSynced(card.id, true);
+  assert.equal(localDetail.source, "local");
+  assert.deepEqual(requestLog.slice(beforeLocalCard).map(r => r.url), [`/api/cards/${card.id}`]);
 
   // 审查 P1-1 + P2-9：同卡不同考试、同号不同来源/不同服务器的后处理恢复槽位互相隔离
   const { readPostprocessSessions, writePostprocessSessions } = await import("../src/apps/answer-card/client/lib/postprocessResume");

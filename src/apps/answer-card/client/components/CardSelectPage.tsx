@@ -11,7 +11,7 @@ import { fetchJson } from "../auth/api";
 import { readServerUrl } from "../lib/scannerMode";
 import {
   fetchCardsSynced,
-  fetchExamGroupsSynced,
+  fetchExamGroupsSyncedWithSource,
   fetchExamGroupDetailSyncedWithSource,
   fetchExamsSyncedWithSource,
   fetchGradesSynced,
@@ -108,6 +108,7 @@ export function CardSelectPage({ onSelectCard, skin, onSkinChange }: Props) {
   const groupDetailReqRef = useRef(0);
   const [groupMembers, setGroupMembers] = useState<GroupMember[]>([]);
   const [groupMembersOrigin, setGroupMembersOrigin] = useState<{ source: ExamOriginSource; serverUrl: string }>({ source: "local", serverUrl: "" });
+  const [membersFailed, setMembersFailed] = useState(false);
   const [membersLoading, setMembersLoading] = useState(false);
   // 审查 P1-3 + P2-2：为单场考试、答题卡、大考与年级列表增加请求代次校验，防止切服后旧请求晚到污染列表与来源。
   const examsReqRef = useRef(0);
@@ -187,14 +188,27 @@ export function CardSelectPage({ onSelectCard, skin, onSkinChange }: Props) {
     }
   };
 
+  // 组 ID 只在各自数据库内唯一。列表换源时，旧详情和在途请求一起失效。
+  const groupBaseRef = useRef("");
+  function replaceGroups(data: ExamGroupFilterItem[], base: string) {
+    if (base !== groupBaseRef.current || !data.some(group => group.id === expandedGroupIdRef.current)) {
+      groupDetailReqRef.current++;
+      setExpandedGroupId(null);
+      setGroupMembers([]);
+      setMembersLoading(false);
+    }
+    groupBaseRef.current = base;
+    setGroups(data);
+  }
+
   const loadGroups = async (opts?: { silent?: boolean }) => {
     const reqId = ++groupsReqRef.current;
     const silent = !!opts?.silent;
     if (!silent) setGroupLoading(true);
     try {
-      const data = await fetchExamGroupsSynced();
+      const { data, serverUrl } = await fetchExamGroupsSyncedWithSource();
       if (reqId !== groupsReqRef.current) return;
-      setGroups(Array.isArray(data as unknown as ExamGroupFilterItem[]) ? (data as unknown as ExamGroupFilterItem[]) : []);
+      replaceGroups(Array.isArray(data) ? data : [], serverUrl);
       if (!silent) setSyncError(null);
     } catch (e: any) {
       if (reqId !== groupsReqRef.current) return;
@@ -204,8 +218,8 @@ export function CardSelectPage({ onSelectCard, skin, onSkinChange }: Props) {
         setSyncError("远端服务器未启用扫描客户端同步接口，仅显示本机数据");
         const localData = await fetchJson<any[]>("/api/exam-groups");
         if (reqId !== groupsReqRef.current) return;
-        setGroups(Array.isArray(localData) ? localData : []);
-      } else if (!silent) setGroups([]);
+        replaceGroups(Array.isArray(localData) ? localData : [], "");
+      } else if (!silent) replaceGroups([], "");
     } finally {
       if (reqId === groupsReqRef.current) setGroupLoading(false);
     }
@@ -229,11 +243,12 @@ export function CardSelectPage({ onSelectCard, skin, onSkinChange }: Props) {
   const loadExpandedGroup = async (groupId: number, opts?: { silent?: boolean }) => {
     const reqId = ++groupDetailReqRef.current;
     if (!opts?.silent) {
+      setMembersFailed(false);
       setMembersLoading(true);
       setGroupMembers([]);
     }
     try {
-      const { data, source, serverUrl } = await fetchExamGroupDetailSyncedWithSource(groupId);
+      const { data, source, serverUrl } = await fetchExamGroupDetailSyncedWithSource(groupId, groupBaseRef.current);
       // 审查 P2-11 + P1-3：快速切换展开的大考组或切服后晚到响应，只接受当前展开组且最新一次请求的数据，并使用发起时的 serverUrl。
       if (reqId !== groupDetailReqRef.current || expandedGroupIdRef.current !== groupId) return;
       const members: GroupMember[] = (data.members || []).map((m: any) => ({
@@ -249,10 +264,14 @@ export function CardSelectPage({ onSelectCard, skin, onSkinChange }: Props) {
         source: source === "remote" ? "remote" : "local",
         serverUrl: source === "remote" ? serverUrl : "",
       });
+      setMembersFailed(false);
       setGroupMembers(members);
     } catch {
       if (reqId !== groupDetailReqRef.current || expandedGroupIdRef.current !== groupId) return;
-      if (!opts?.silent) setGroupMembers([]);
+      if (!opts?.silent) {
+        setGroupMembers([]);
+        setMembersFailed(true);
+      }
     } finally {
       // 审查 P2-7：静默刷新抢占为最新请求并结束时同样要清掉 loading，避免首次非静默请求的加载态永久卡住。
       if (reqId === groupDetailReqRef.current) setMembersLoading(false);
@@ -631,6 +650,7 @@ export function CardSelectPage({ onSelectCard, skin, onSkinChange }: Props) {
                 onToggleExpand={(id) => setExpandedGroupId(expandedGroupId === id ? null : id)}
                 groupMembers={groupMembers}
                 membersLoading={membersLoading}
+                membersFailed={membersFailed}
                 onSelectMember={(m) => {
                   if (!m.cardId) return;
                   onSelectCard(m.cardId, {
@@ -921,6 +941,7 @@ function GroupCardList({
   onToggleExpand,
   groupMembers,
   membersLoading,
+  membersFailed,
   onSelectMember,
 }: {
   groups: ExamGroupFilterItem[];
@@ -928,6 +949,7 @@ function GroupCardList({
   onToggleExpand: (id: number) => void;
   groupMembers: GroupMember[];
   membersLoading: boolean;
+  membersFailed: boolean;
   onSelectMember: (member: GroupMember) => void;
 }) {
   return (
@@ -966,6 +988,8 @@ function GroupCardList({
                   <TableCell colSpan={4} className="bg-secondary py-2">
                     {membersLoading ? (
                       <p className="m-0 py-2 text-sm text-muted-foreground">加载中...</p>
+                    ) : membersFailed ? (
+                      <p className="m-0 py-2 text-sm text-destructive">大考成员加载失败，请收起后重新展开</p>
                     ) : groupMembers.length === 0 ? (
                       <p className="m-0 py-2 text-sm text-muted-foreground">该大考组暂无关联考试</p>
                     ) : (

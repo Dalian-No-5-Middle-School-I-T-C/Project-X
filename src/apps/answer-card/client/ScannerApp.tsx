@@ -491,7 +491,7 @@ function ScannerAppInner({ onUploadRegion }: { onUploadRegion: (node: HTMLDivEle
               setListRefreshKey((k) => k + 1);
               return;
             }
-            const { card, stale, source: cardSource, serverUrl: cardServerUrl } = await fetchCardDetailSynced(cardId);
+            const { card, stale, source: cardSource, serverUrl: cardServerUrl } = await fetchCardDetailSynced(cardId, nextExamSource === "local");
             if (selectReqId !== selectCardReqRef.current) return;
             if (!serverMatchesTarget() || (nextExamSource === "remote" && cardSource === "remote" && cardServerUrl !== nextExamServerUrl)) {
               notify.error("校验答题卡期间服务器已变更，已刷新考试列表，请重新选择考试");
@@ -527,7 +527,7 @@ function ScannerAppInner({ onUploadRegion }: { onUploadRegion: (node: HTMLDivEle
               return;
             }
             // 远端新建的卡不在本机库：直扫/阅卷只读本机服务，先进本机库（幂等 upsert）
-            if (card && typeof (card as { id?: string }).id === "string") {
+            if (cardSource === "remote" && card && typeof (card as { id?: string }).id === "string") {
               await importCardLocally(card as { id: string });
             }
             if (selectReqId !== selectCardReqRef.current || !serverMatchesTarget()) {
