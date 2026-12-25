@@ -878,6 +878,27 @@ export function SubjectiveEditor({
                         if (draft.kind === "blank") {
                           draft.style = "manual_score_grid";
                           if (draft.score <= 0) draft.score = 12;
+                          if (draft.lineGrid?.enabled) draft.lineGrid = { ...draft.lineGrid, enabled: false };
+                        } else if (draft.kind === "lined_answer") {
+                          const spacing = draft.lineGrid?.lineSpacingMm ?? 7;
+                          const count = typeof draft.lineGrid?.fixedLineCount === "number"
+                            && Number.isFinite(draft.lineGrid.fixedLineCount)
+                            && draft.lineGrid.fixedLineCount > 0
+                            ? Math.max(1, Math.min(30, Math.round(draft.lineGrid.fixedLineCount)))
+                            : answerLineCount(draft);
+                          draft.lineGrid = {
+                            lineSpacingMm: spacing,
+                            lineColor: draft.lineGrid?.lineColor ?? "#222",
+                            lineWidthMm: draft.lineGrid?.lineWidthMm ?? 0.15,
+                            insetLeftMm: draft.lineGrid?.insetLeftMm ?? 4,
+                            insetRightMm: draft.lineGrid?.insetRightMm ?? 4,
+                            lineStyle: draft.lineGrid?.lineStyle ?? "solid",
+                            fixedLineCount: count,
+                            enabled: true,
+                          };
+                          draft.minHeightMm = heightForAnswerLines(count, spacing);
+                        } else if (draft.lineGrid?.enabled) {
+                          draft.lineGrid = { ...draft.lineGrid, enabled: false };
                         }
                       })
                     }
@@ -890,22 +911,7 @@ export function SubjectiveEditor({
                     </SelectContent>
                   </Select>
                 </Field>
-                {layoutVersion >= 2 && question.kind === "lined_answer" && question.lineGrid?.enabled ? (
-                  <Field label="作答行数">
-                    <Input
-                      type="number"
-                      min={1}
-                      max={20}
-                      value={answerLineCount(question)}
-                      onChange={(event) =>
-                        updateQuestion(question.id, (draft) => {
-                          const spacing = draft.lineGrid?.lineSpacingMm ?? 8;
-                          draft.minHeightMm = heightForAnswerLines(Number(event.target.value), spacing);
-                        })
-                      }
-                    />
-                  </Field>
-                ) : (
+                {!(question.kind === "lined_answer" && question.lineGrid?.enabled) && (
                   <Field label="最小高度(mm)">
                     <Input type="number" min={24} max={220} value={question.minHeightMm} onChange={(event) => updateQuestion(question.id, (draft) => void (draft.minHeightMm = Number(event.target.value)))} />
                   </Field>
@@ -996,19 +1002,26 @@ export function SubjectiveEditor({
                       const wasOn = draft.lineGrid?.enabled;
                       const enabled = event.target.checked;
                       draft.lineGrid = {
-                        lineSpacingMm: draft.lineGrid?.lineSpacingMm ?? 8,
+                        lineSpacingMm: draft.lineGrid?.lineSpacingMm ?? 7,
                         lineColor: draft.lineGrid?.lineColor ?? "#222",
                         lineWidthMm: draft.lineGrid?.lineWidthMm ?? 0.15,
-                        insetLeftMm: draft.lineGrid?.insetLeftMm ?? 8,
-                        insetRightMm: draft.lineGrid?.insetRightMm ?? 6,
+                        insetLeftMm: draft.lineGrid?.insetLeftMm ?? 4,
+                        insetRightMm: draft.lineGrid?.insetRightMm ?? 4,
                         lineStyle: draft.lineGrid?.lineStyle ?? "solid",
                         fixedLineCount: draft.lineGrid?.fixedLineCount,
                         enabled,
                       };
                       if (!wasOn && enabled) {
                         draft.kind = "lined_answer";
-                        draft.lineGrid = { ...draft.lineGrid, fixedLineCount: answerLineCount(draft) };
-                        draft.minHeightMm = heightForAnswerLines(draft.lineGrid.fixedLineCount!, draft.lineGrid.lineSpacingMm);
+                        const count = typeof draft.lineGrid.fixedLineCount === "number"
+                          && Number.isFinite(draft.lineGrid.fixedLineCount)
+                          && draft.lineGrid.fixedLineCount > 0
+                          ? Math.max(1, Math.min(30, Math.round(draft.lineGrid.fixedLineCount)))
+                          : answerLineCount(draft);
+                        draft.lineGrid = { ...draft.lineGrid, fixedLineCount: count };
+                        draft.minHeightMm = heightForAnswerLines(count, draft.lineGrid.lineSpacingMm);
+                      } else if (wasOn && !enabled && draft.kind === "lined_answer") {
+                        draft.kind = "plain_box";
                       }
                         })}
                       />
@@ -1031,10 +1044,10 @@ export function SubjectiveEditor({
                         <Field label="行数">
                           <Input
                             type="number" min={1} max={30}
-                            value={question.lineGrid.fixedLineCount ?? answerLineCount(question)}
+                            value={answerLineCount(question)}
                             onChange={(event) => updateQuestion(question.id, (draft) => {
                               if (!draft.lineGrid) return;
-                              const count = Math.max(1, Math.min(30, Number(event.target.value) || 1));
+                              const count = Math.max(1, Math.min(30, Math.round(Number(event.target.value) || 1)));
                               draft.lineGrid = { ...draft.lineGrid, fixedLineCount: count };
                               draft.minHeightMm = heightForAnswerLines(count, draft.lineGrid.lineSpacingMm);
                             })}
@@ -1046,10 +1059,14 @@ export function SubjectiveEditor({
                             value={question.lineGrid.lineSpacingMm ?? 8}
                             onChange={(event) => updateQuestion(question.id, (draft) => {
                               if (!draft.lineGrid) return;
-                              const sp = Number(event.target.value) || 8;
-                              draft.lineGrid = { ...draft.lineGrid, lineSpacingMm: sp };
-                              const count = draft.lineGrid.fixedLineCount;
-                              if (count) draft.minHeightMm = heightForAnswerLines(count, sp);
+                              const sp = Math.max(5, Math.min(16, Number(event.target.value) || 8));
+                              const count = typeof draft.lineGrid.fixedLineCount === "number"
+                                && Number.isFinite(draft.lineGrid.fixedLineCount)
+                                && draft.lineGrid.fixedLineCount > 0
+                                ? Math.max(1, Math.min(30, Math.round(draft.lineGrid.fixedLineCount)))
+                                : answerLineCount(draft);
+                              draft.lineGrid = { ...draft.lineGrid, lineSpacingMm: sp, fixedLineCount: count };
+                              draft.minHeightMm = heightForAnswerLines(count, sp);
                             })}
                           />
                         </Field>
