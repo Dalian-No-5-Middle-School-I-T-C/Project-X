@@ -14,6 +14,7 @@ import type { CorrectionDocument } from "../../../../../shared/scanCorrection";
  * （startUpload 自建 remote session），与 ScannerPanel 现状同构。
  */
 export interface PostprocessChannel {
+  localExam?: boolean;
   request(url: string, init?: RequestInit): Promise<Response>;
   results(sessionId: string): Promise<ScanBatchResponse>;
   /** 仅本地模式的入库通道（= 原 ScannerPanel「保存成绩」按钮的 POST results）。groupIds 只保存点名的正常组。 */
@@ -42,13 +43,15 @@ async function readJson(res: Response): Promise<any> {
   return data;
 }
 
-export function localChannel(): PostprocessChannel {
+export function localChannel(opts?: { forcePreviewOnly?: boolean; localExam?: boolean }): PostprocessChannel {
   return {
+    localExam: opts?.localExam,
     request: (url, init) => authFetch(url, init),
-    // 与 ScannerPanel.readResults 同口径：图片去向为远端时走 previewOnly 只演算不落库，
-    // 否则本机为每份卷写入 pending 回执，污染「异常卷待处理」队列与删除护栏。
+    // 与 ScannerPanel.readResults 同口径：图片去向为远端、或当前选中远端考试（P1-2）时一律走 previewOnly 只演算不落库，
+    // 绝不在本机自动推断本机考试或写入本机 pending 回执 / 触发撤分。
     results: async sessionId => {
-      const res = getScannerMode() === "remote"
+      const previewOnly = Boolean(opts?.forcePreviewOnly) || getScannerMode(opts?.localExam) === "remote";
+      const res = previewOnly
         ? await authFetch(`/api/scanner/session/${sessionId}/results?previewOnly=1`)
         : await authFetch(`/api/scanner/session/${sessionId}/validate`, { method: "POST" });
       return readJson(res);
@@ -70,6 +73,9 @@ export interface SessionMeta {
   sessionId: string;
   /** 花名册联想用；本机无法确定考试归属时为 null，改考号降级为纯手输。 */
   examId: number | null;
+  /** 审查 P1-1：仅当来源明确为当前远端服务器时才附带远端权威考试 ID 与地址 */
+  remoteExamId?: number | null;
+  remoteExamServerUrl?: string;
   /** 扫描/识别当时写入会话的卡指纹。没有这份就不能补传，不能改用后来拉到的新卡。 */
   cardVersion: string | null;
   identityMode: "strict" | "legacy";
@@ -128,6 +134,8 @@ export function queueGroupUpload(meta: UploadMeta, sessionId: string, result: Sc
     name: `扫描_${result.studentId}`,
     localSessionId: sessionId,
     examId: meta.examId,
+    remoteExamId: meta.remoteExamId ?? null,
+    remoteExamServerUrl: meta.remoteExamServerUrl,
     dpi: meta.dpi,
     paperSize: meta.paperSize,
     cardVersion: meta.cardVersion,

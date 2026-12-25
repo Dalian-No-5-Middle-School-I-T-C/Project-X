@@ -8,7 +8,7 @@ import { databaseTimestamp } from "../db/timestamp";
 import { buildLayout } from "../../shared/layout";
 import { cardFingerprint } from "../../shared/cardVersion";
 import { correctionCells, correctionState, recognizedCells, type CorrectionDocument, type CorrectionEdit, type CorrectionPage } from "../../shared/scanCorrection";
-import { gradeObjectiveQuestion, gradeSubjectiveRecognition } from "../../shared/grading";
+import { computePageScopedGrade, gradeObjectiveQuestion, gradeSubjectiveRecognition } from "../../shared/grading";
 import type { AnswerCard, CombinedRecognitionResult } from "../../shared/types";
 import { listScanRecordsGroupedByStudent } from "../../apps/answer-card/server/database/scan-store";
 import { groupSessionPages, validateSessionGroupStructure } from "../../apps/answer-card/server/scanner/session-results";
@@ -262,12 +262,33 @@ export async function saveSessionCorrection(card: AnswerCard, sessionId: string,
   return enqueueScannerSubmission(async () => {
     const db = getMysqlDb(), document = await sessionCorrection(card,sessionId,groupId,false,allowRecovery);
     const edits = validateEdits(document,raw);
-    const resolved = await resolveScannerExam(card.id,sessionId);
+    // 远端上传模式或远端考试暂存会话（exam_origin='remote'）提前识别，避免推断并锁住本机考试。
+    let remoteStagingSession = false;
+    try {
+      const row = await db.get<{ exam_origin: string | null }>(
+        "SELECT exam_origin FROM twain_scan_sessions WHERE id = ?",
+        sessionId
+      );
+      remoteStagingSession = row?.exam_origin === "remote";
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const code = (err as { code?: string })?.code ?? "";
+      if (!(code === "ER_BAD_FIELD_ERROR" || /no such column|Unknown column/i.test(msg))) throw err;
+    }
+    const localDraftOnly = draft || remoteStagingSession;
+    const resolved = localDraftOnly ? { exam: null } : await resolveScannerExam(card.id,sessionId);
     await db.transaction(async tx => {
       if (resolved.exam) await tx.run("UPDATE exams SET id=id WHERE id=?",resolved.exam.id);
       const current = await new CardRepository(tx).findById(card.id);
       if (!current || cardFingerprint(current)!==document.version) throw new Error("答题卡版本已变化，请重新打开后核对");
-      if (await tx.get("SELECT exam_id FROM scanner_submissions WHERE session_id=? AND group_id=? AND state IN ('saved','discarded')",sessionId,groupId)) throw new Error("此卷已入库或已作废，请从成绩修改进入整卡改分");
+      if (!remoteStagingSession && await tx.get("SELECT exam_id FROM scanner_submissions WHERE session_id=? AND group_id=? AND state IN ('saved','discarded')",sessionId,groupId)) throw new Error("此卷已入库或已作废，请从成绩修改进入整卡改分");
+      if (draft && !remoteStagingSession && await tx.get(
+        "SELECT exam_id FROM scanner_submissions WHERE session_id=? AND group_id=? AND (state IN ('pending','held','conflict','roster','correction') OR previously_saved = 1 OR score_snapshot IS NOT NULL)",
+        sessionId,
+        groupId
+      )) {
+        throw new Error("此卷已关联本机成绩回执，不能以远端草稿方式改写，请切回本地存储处理");
+      }
       // Recheck existing evidence after obtaining the exam lock, before changing its inputs.
       const verifiedPageIds = document.pages.filter(p=>!p.recovery).map(p=>p.sourceId);
       if (allowRecovery) {
@@ -284,8 +305,29 @@ export async function saveSessionCorrection(card: AnswerCard, sessionId: string,
         // Marker/QR failures cannot be turned into valid scans by a manual mark.
         if (!recognition.geometry || recognition.identity?.status === "rejected") throw new Error("原卷定位或二维码校验失败，请重新识别");
         await tx.run("UPDATE twain_scan_records SET student_id=?,ocr_status='review',ocr_error=NULL,identity_json=? WHERE id=? AND session_id=?",number,JSON.stringify(recognition.identity),page.sourceId,sessionId);
-        await tx.run(buildUpsertSQL(tx.dialect,"twain_recognition_results",["id","scan_record_id","objective_json","subjective_json","grade_status"],["scan_record_id"],["objective_json","subjective_json","grade_status"]),
-          page.sourceId,page.sourceId,JSON.stringify(recognition.questions),JSON.stringify(recognition.subjectiveQuestions),"recognized");
+        let pageGrade: ReturnType<typeof computePageScopedGrade> | null = null;
+        try {
+          pageGrade = computePageScopedGrade(card, page.sourceId, recognition);
+        } catch (gradeError) {
+          console.error(`[scanCorrection] Grading failed for ${page.sourceId}:`, gradeError);
+          pageGrade = null;
+        }
+        await tx.run(
+          buildUpsertSQL(
+            tx.dialect,
+            "twain_recognition_results",
+            ["id", "scan_record_id", "objective_json", "subjective_json", "total_score", "max_score", "grade_status"],
+            ["scan_record_id"],
+            ["objective_json", "subjective_json", "total_score", "max_score", "grade_status"]
+          ),
+          page.sourceId,
+          page.sourceId,
+          JSON.stringify(recognition.questions),
+          JSON.stringify(recognition.subjectiveQuestions),
+          pageGrade ? pageGrade.totalScore : null,
+          pageGrade ? pageGrade.maxScore : null,
+          pageGrade ? "done" : "recognized"
+        );
       }
       // Stamp only the pages verified by signed recovery, or carrying a verified
       // recovery into a subsequent edit. Other originals in this session stay unknown.
@@ -308,22 +350,22 @@ export async function saveSessionCorrection(card: AnswerCard, sessionId: string,
       validateSessionGroupStructure(card,grouped.groups.get(groupId)!,grouped.pageCount);
       // A withdrawn original may carry manual/review grades. Patch its saved snapshot
       // so restoring it preserves those grades and also applies this correction.
-      const receipts = await tx.all<{exam_id:number;score_snapshot:string}>("SELECT exam_id,score_snapshot FROM scanner_submissions WHERE session_id=? AND group_id=? AND score_snapshot IS NOT NULL",sessionId,groupId);
-      for (const receipt of receipts) {
-        const snapshot = JSON.parse(receipt.score_snapshot) as {score:Record<string,unknown>;questions:Array<Record<string,unknown>>};
-        for (const {page,edit,recognition} of results) for (const update of changedScores(card,page,edit,recognition)) {
-          const question = snapshot.questions.find(q => String(q.question_number)===update.number && q.score_type===update.type);
-          if (!question) throw new Error(`成绩快照缺少第 ${update.number} 题`);
-          Object.assign(question,{score:update.score,selected_options:update.options,manually_modified:1,modified_by:userId,modified_at:databaseTimestamp()});
+      if (!localDraftOnly) {
+        const receipts = await tx.all<{exam_id:number;score_snapshot:string}>("SELECT exam_id,score_snapshot FROM scanner_submissions WHERE session_id=? AND group_id=? AND score_snapshot IS NOT NULL",sessionId,groupId);
+        for (const receipt of receipts) {
+          const snapshot = JSON.parse(receipt.score_snapshot) as {score:Record<string,unknown>;questions:Array<Record<string,unknown>>};
+          for (const {page,edit,recognition} of results) for (const update of changedScores(card,page,edit,recognition)) {
+            const question = snapshot.questions.find(q => String(q.question_number)===update.number && q.score_type===update.type);
+            if (!question) throw new Error(`成绩快照缺少第 ${update.number} 题`);
+            Object.assign(question,{score:update.score,selected_options:update.options,manually_modified:1,modified_by:userId,modified_at:databaseTimestamp()});
+          }
+          const sum = (type:string) => snapshot.questions.filter(q=>q.score_type===type).reduce((n,q)=>n+Number(q.score),0);
+          Object.assign(snapshot.score,{objective_score:sum("objective"),subjective_score:sum("subjective"),total_score:Math.round((sum("objective")+sum("subjective"))*100)/100});
+          await tx.run("UPDATE scanner_submissions SET score_snapshot=? WHERE exam_id=? AND session_id=? AND group_id=?",JSON.stringify(snapshot),receipt.exam_id,sessionId,groupId);
         }
-        const sum = (type:string) => snapshot.questions.filter(q=>q.score_type===type).reduce((n,q)=>n+Number(q.score),0);
-        Object.assign(snapshot.score,{objective_score:sum("objective"),subjective_score:sum("subjective"),total_score:Math.round((sum("objective")+sum("subjective"))*100)/100});
-        await tx.run("UPDATE scanner_submissions SET score_snapshot=? WHERE exam_id=? AND session_id=? AND group_id=?",JSON.stringify(snapshot),receipt.exam_id,sessionId,groupId);
       }
     });
-    // 远端上传模式只把订正留在本机识别结果里。本机考试能解析时若直接入库，
-    // 后处理页会把 saved 当成远端回执，确认过的卷不再上传。
-    if (draft) return { saved: false, drafted: true, message: "填涂订正已保存，等待上传到服务器" };
+    if (localDraftOnly) return { saved: false, drafted: true, message: "填涂订正已保存，等待上传到服务器" };
     // Retain queue ownership until this card has passed normal admission checks;
     // retry previews must not observe corrected marks with a still-pending receipt.
     const admission = await resolveScannerExam(card.id,sessionId);

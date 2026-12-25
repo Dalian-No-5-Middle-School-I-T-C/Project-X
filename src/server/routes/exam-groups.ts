@@ -139,7 +139,9 @@ router.get("/:groupId", requireReadableGroup, async (req: Request, res: Response
 
     const members = await db.all(`
       SELECT egm.id, egm.exam_id, egm.sort_order, egm.track_type,
-             e.name as exam_name, e.subject, ac.exam_date, e.status, e.assigned_formula,
+             e.name as exam_name, e.subject, e.card_id, ac.title as card_title, ac.sided as card_sided,
+             ac.exam_date, e.status, e.assigned_formula,
+             (SELECT COUNT(*) FROM exam_participants ep WHERE ep.exam_id = egm.exam_id) as participant_count,
              COUNT(ss.exam_id) as graded_count,
              ROUND(AVG(ss.total_score), 1) as avg_score
       FROM exam_group_members egm
@@ -149,7 +151,8 @@ router.get("/:groupId", requireReadableGroup, async (req: Request, res: Response
       WHERE egm.group_id = ?
         -- #246 auto_delete：软删除成员考试不出现在大考详情（与统计口径一致）
         AND ${EXAM_NOT_SOFT_DELETED_SQL}
-      GROUP BY egm.id
+      GROUP BY egm.id, egm.exam_id, e.id, egm.sort_order, egm.track_type,
+               e.name, e.subject, e.card_id, ac.title, ac.sided, ac.exam_date, e.status, e.assigned_formula
       ORDER BY egm.sort_order, egm.id
     `, groupId) as any[];
 
@@ -162,10 +165,13 @@ router.get("/:groupId", requireReadableGroup, async (req: Request, res: Response
       memberTracks: Object.fromEntries(members.map((m) => [String(m.exam_id), m.track_type || "common"])),
       members: members.map((m) => ({
         id: m.id, examId: m.exam_id, examName: m.exam_name,
-        subject: m.subject, sortOrder: m.sort_order,
+        subject: m.subject, cardId: m.card_id ?? null,
+        cardTitle: m.card_title ?? null, cardSided: m.card_sided ?? null,
+        sortOrder: m.sort_order,
         trackType: m.track_type || "common",
         examDate: m.exam_date || null, status: m.status,
-        gradedCount: m.graded_count, avgScore: m.avg_score,
+        participantCount: Number(m.participant_count ?? 0),
+        gradedCount: Number(m.graded_count ?? 0), avgScore: m.avg_score,
         hasAssignedScore: !!(m.assigned_formula && m.assigned_formula !== "") ? 1 : 0
       }))
     });

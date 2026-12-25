@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 import path from "node:path";
 import { rootDir } from "../storage";
-import type { BridgeScanResult, ScannerSourcesResult } from "./scanner-types";
+import type { BridgeScanResult, ScanPage, ScannerSourcesResult } from "./scanner-types";
 
 // 进行中的扫描子进程注册表：sessionId → 桥接子进程及其身份快照，
 // 供取消接口终止扫描（M4b：不再只关 SSE，真正杀进程）
@@ -209,7 +209,52 @@ function bridgeFailure(message: string, fields: Omit<BridgeFailure, keyof Error>
   return Object.assign(new Error(message), fields);
 }
 
-function runBridge(args: string[], timeoutMs = 120_000, sessionId?: string, env?: NodeJS.ProcessEnv, refreshOnProgress = false): Promise<{ stdout: string; stderr: string; code: number | null }> {
+const PAGE_SAVED_PREFIX = "[ScannerBridge][PAGE_SAVED] ";
+
+/**
+ * 解析新版 scanner-bridge 逐页落盘后在 stderr 上刷出的事件行：
+ * `[ScannerBridge][PAGE_SAVED] {"path":"...","page":1,"side":"front","width":...,"height":...,"dpi_x":...,"dpi_y":...}`
+ * 仅在落盘 rename 完成后由原生侧发出，供扫描服务端边扫边出图与流式入队识别。
+ */
+export function parseBridgePageSavedLine(line: string): ScanPage | null {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith(PAGE_SAVED_PREFIX)) return null;
+  const rawJson = trimmed.slice(PAGE_SAVED_PREFIX.length).trim();
+  if (!rawJson) return null;
+  try {
+    const obj = JSON.parse(rawJson) as Record<string, unknown>;
+    if (typeof obj.path !== "string" || !obj.path.trim()) return null;
+    const side = obj.side === "back" ? "back" : obj.side === "front" ? "front" : null;
+    if (!side) return null;
+    const page = Number(obj.page);
+    const width = Number(obj.width);
+    const height = Number(obj.height);
+    if (!Number.isFinite(page) || page <= 0) return null;
+    const result: ScanPage = {
+      path: obj.path,
+      page: Math.trunc(page),
+      side,
+      width: Number.isFinite(width) && width >= 0 ? Math.trunc(width) : 0,
+      height: Number.isFinite(height) && height >= 0 ? Math.trunc(height) : 0,
+    };
+    const dpiX = Number(obj.dpi_x);
+    const dpiY = Number(obj.dpi_y);
+    if (Number.isFinite(dpiX) && dpiX > 0) result.dpi_x = dpiX;
+    if (Number.isFinite(dpiY) && dpiY > 0) result.dpi_y = dpiY;
+    return result;
+  } catch {
+    return null;
+  }
+}
+
+function runBridge(
+  args: string[],
+  timeoutMs = 120_000,
+  sessionId?: string,
+  env?: NodeJS.ProcessEnv,
+  refreshOnProgress = false,
+  onPageSaved?: (page: ScanPage) => void,
+): Promise<{ stdout: string; stderr: string; code: number | null }> {
   const exePath = resolveScannerBridgeExe();
 
   // 取消检查：用户已请求取消（可能早于本函数执行），直接拒绝启动扫描
@@ -241,12 +286,6 @@ function runBridge(args: string[], timeoutMs = 120_000, sessionId?: string, env?
     const stderrDecoder = new StringDecoder("utf8");
     let stderrLine = "";
     let stderrEnded = false;
-    const flushStderr = () => {
-      if (stderrEnded) return;
-      stderrEnded = true;
-      logBridgeStderr(stderrLine + stderrDecoder.end());
-      stderrLine = "";
-    };
     let timedOut = false;
 
     const timeout = setTimeout(() => {
@@ -254,17 +293,40 @@ function runBridge(args: string[], timeoutMs = 120_000, sessionId?: string, env?
       child.kill();
     }, timeoutMs);
 
+    const handleStderrLine = (line: string) => {
+      // 不限页数时按实际帧进度续期，避免运行超过一小时的正常批次被总时长截断。
+      if (refreshOnProgress && (/^\[ScannerBridge\] (?:Page \d+ (?:front|back): capturing|page \d+ done, pending=)/.test(line)
+        || line.trimStart().startsWith(PAGE_SAVED_PREFIX))) {
+        timeout.refresh();
+      }
+      if (onPageSaved) {
+        const savedPage = parseBridgePageSavedLine(line);
+        if (savedPage) {
+          try {
+            onPageSaved(savedPage);
+          } catch (cbErr) {
+            console.error("[twain-bridge] onPageSaved callback failed:", cbErr);
+          }
+        }
+      }
+      logBridgeStderr(line);
+    };
+
+    const flushStderr = () => {
+      if (stderrEnded) return;
+      stderrEnded = true;
+      const tail = stderrLine + stderrDecoder.end();
+      stderrLine = "";
+      if (tail) handleStderrLine(tail);
+    };
+
     child.stdout.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
     child.stderr.on("data", (chunk: Buffer) => {
       stderrChunks.push(chunk);
       const lines = (stderrLine + stderrDecoder.write(chunk)).split("\n");
       stderrLine = lines.pop() ?? "";
       for (const line of lines) {
-        // 不限页数时按实际帧进度续期，避免运行超过一小时的正常批次被总时长截断。
-        if (refreshOnProgress && /^\[ScannerBridge\] (?:Page \d+ (?:front|back): capturing|page \d+ done, pending=)/.test(line)) {
-          timeout.refresh();
-        }
-        logBridgeStderr(line);
+        handleStderrLine(line);
       }
     });
     child.stderr.on("end", flushStderr);
@@ -515,7 +577,7 @@ export async function scan(config: {
   showUi?: boolean;
   /** 等下一页(ADF 送纸)的空闲超时;路由层恒会传规范化后的值(默认 60s),不要指望 exe 内部默认(旧包为 15s) */
   pageTimeoutMs?: number;
-}, sessionId?: string): Promise<BridgeScanResult> {
+}, sessionId?: string, onPageSaved?: (page: ScanPage) => void): Promise<BridgeScanResult> {
   const args: string[] = [
     "scan",
     "--source", config.sourceName,
@@ -549,7 +611,7 @@ export async function scan(config: {
   // 把零页设备失败转成抛错，才能进入下面的双 DSM 重试。
   // 已有部分页（page_count>0）属中途失败，重试会重复扫描同一批纸，不重试。
   const attempt = async (env?: NodeJS.ProcessEnv): Promise<BridgeScanResult> => {
-    const { stdout } = await runBridge(args, timeoutMs, sessionId, env, config.maxPages === 0);
+    const { stdout } = await runBridge(args, timeoutMs, sessionId, env, config.maxPages === 0, onPageSaved);
     const result = parseBridgeJson(stdout) as unknown as BridgeScanResult;
     if (result.status === "error" && result.page_count === 0) {
       const message = result.message || "扫描未产生任何页面";

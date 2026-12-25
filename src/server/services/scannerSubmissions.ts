@@ -170,21 +170,40 @@ async function withdraw(db: DbAdapter, examId: number, studentNumber: string, re
   await db.run("UPDATE scanner_submissions SET state = 'conflict' WHERE exam_id = ? AND student_number = ? AND state NOT IN ('superseded', 'discarded')", examId, studentNumber);
 }
 
-export async function invalidateScanRecognitionInTransaction(tx: DbAdapter, sessionId: string, recordId: string): Promise<{ changedExams: Set<number>; retiredCropPaths: string[] }> {
+export async function invalidateScanRecognitionInTransaction(
+  tx: DbAdapter,
+  sessionId: string,
+  recordId: string,
+  options?: { previewOnly?: boolean }
+): Promise<{ changedExams: Set<number>; retiredCropPaths: string[] }> {
   const changedExams = new Set<number>();
   const owned = await tx.all<Receipt>("SELECT * FROM scanner_submissions WHERE session_id = ? AND state NOT IN ('superseded', 'discarded')", sessionId);
-  for (const receipt of owned) {
-    if (!(JSON.parse(receipt.pages_json) as ScanBatchPage[]).some(p => p.recordId === recordId)) continue;
-    await lockExam(tx, receipt.exam_id);
-    if (receipt.state === "saved") {
-      if (await tx.get("SELECT id FROM exams WHERE id=? AND (score_published=1 OR EXISTS (SELECT 1 FROM exam_publish_events p WHERE p.exam_id=exams.id))",receipt.exam_id)) throw new Error("已公布的正式原卷不能重新识别覆盖，请上传新卷并由老师确认");
-      await withdraw(tx, receipt.exam_id, receipt.student_number, "scanner_retry");
-      changedExams.add(receipt.exam_id);
+  const matchingReceipts = owned.filter(receipt => (JSON.parse(receipt.pages_json) as ScanBatchPage[]).some(p => p.recordId === recordId));
+  if (options?.previewOnly) {
+    if (matchingReceipts.some(r =>
+      r.state === "saved"
+      || Boolean(r.previously_saved)
+      || r.score_snapshot !== null
+      || ["pending", "held", "conflict", "roster", "correction"].includes(r.state)
+    )) {
+      throw Object.assign(
+        new Error("该原卷已关联本机正式成绩或待处理回执，不能在远端预览模式下重新识别，请切回本地存储处理"),
+        { status: 409 }
+      );
     }
-    await tx.run("UPDATE scanner_submissions SET state = ?, result_json = NULL, score_snapshot = NULL WHERE exam_id = ? AND session_id = ? AND group_id = ?",
-      receipt.previously_saved || receipt.state === "pending" ? "pending" : "correction", receipt.exam_id, sessionId, receipt.group_id);
+  } else {
+    for (const receipt of matchingReceipts) {
+      await lockExam(tx, receipt.exam_id);
+      if (receipt.state === "saved") {
+        if (await tx.get("SELECT id FROM exams WHERE id=? AND (score_published=1 OR EXISTS (SELECT 1 FROM exam_publish_events p WHERE p.exam_id=exams.id))",receipt.exam_id)) throw new Error("已公布的正式原卷不能重新识别覆盖，请上传新卷并由老师确认");
+        await withdraw(tx, receipt.exam_id, receipt.student_number, "scanner_retry");
+        changedExams.add(receipt.exam_id);
+      }
+      await tx.run("UPDATE scanner_submissions SET state = ?, result_json = NULL, score_snapshot = NULL WHERE exam_id = ? AND session_id = ? AND group_id = ?",
+        receipt.previously_saved || receipt.state === "pending" ? "pending" : "correction", receipt.exam_id, sessionId, receipt.group_id);
+    }
   }
-  await tx.run("UPDATE twain_scan_records SET identity_json = NULL, student_id = NULL, student_conf = NULL, ocr_status = 'processing', ocr_error = NULL WHERE id = ? AND session_id = ?", recordId, sessionId);
+  await tx.run("UPDATE twain_scan_records SET identity_json = NULL, student_id = NULL, student_conf = NULL, scan_quality = NULL, ocr_status = 'processing', ocr_error = NULL WHERE id = ? AND session_id = ?", recordId, sessionId);
   await tx.run("DELETE FROM twain_recognition_results WHERE scan_record_id = ?", recordId);
   await tx.run("DELETE FROM scan_correction_pages WHERE source_type = 'twain_scan_record' AND source_id = ?", recordId);
   const priorCrops = await tx.all<{ image_path: string }>(
@@ -206,12 +225,16 @@ export async function invalidateScanRecognition(sessionId: string, recordId: str
 }
 
 /** Caller owns the scanner queue for the entire recognition-and-write sequence. */
-export async function invalidateScanRecognitionInQueue(sessionId: string, recordId: string): Promise<void> {
+export async function invalidateScanRecognitionInQueue(
+  sessionId: string,
+  recordId: string,
+  options?: { previewOnly?: boolean }
+): Promise<void> {
   const db = getMysqlDb();
   const changedExams = new Set<number>();
   let retiredCropPaths: string[] = [];
   await db.transaction(async tx => {
-    const invalidated = await invalidateScanRecognitionInTransaction(tx, sessionId, recordId);
+    const invalidated = await invalidateScanRecognitionInTransaction(tx, sessionId, recordId, options);
     for (const id of invalidated.changedExams) changedExams.add(id);
     retiredCropPaths = invalidated.retiredCropPaths;
   });
@@ -325,14 +348,14 @@ export async function recoverScannerSubmissionSnapshot(examId: number, sessionId
 
 /** Both paths consume Windows recognition records; this service never runs OMR. */
 export async function processScannerSession(card: AnswerCard, sessionId: string,
-  mode: "preview" | "validate" | "save" = "preview", saveGroupId?: string, saveGroupIds?: ReadonlySet<string>,
+  mode: "preview" | "batch_preview" | "validate" | "save" = "preview", saveGroupId?: string, saveGroupIds?: ReadonlySet<string>,
   blockUnreviewed = false): Promise<ScanBatchResponse> {
   return enqueueScannerSubmission(() => processScannerSessionInQueue(getMysqlDb(), card, sessionId, mode, saveGroupId, saveGroupIds, blockUnreviewed));
 }
 
 /** Caller retains scanner queue ownership through correction and admission. */
 export async function processScannerSessionInQueue(db: DbAdapter, card: AnswerCard, sessionId: string,
-  mode: "preview" | "validate" | "save" = "preview", saveGroupId?: string, saveGroupIds?: ReadonlySet<string>,
+  mode: "preview" | "batch_preview" | "validate" | "save" = "preview", saveGroupId?: string, saveGroupIds?: ReadonlySet<string>,
   blockUnreviewed = false): Promise<ScanBatchResponse> {
     const records = (await listScanRecordsGroupedByStudent(sessionId, undefined, db)).flatMap(g => g.records);
     const { groups, pageCount } = groupSessionPages(card, records);
@@ -372,6 +395,47 @@ export async function processScannerSessionInQueue(db: DbAdapter, card: AnswerCa
       const ids = [...new Set(rows.map(r => r.record.student_id).filter((id): id is string => Boolean(id)))];
       return ids.length === 1 ? [{ groupId, studentNumber: ids[0], pages: rows.map(r => r.page) }] : [];
     });
+    // 审查 P1-1 / P1-2 / P1-3：远端考试在本机暂存的会话（exam_origin='remote'）在服务端业务层彻底与本机考试隔离：
+    // 禁止写入本机正式成绩、禁止推断本机考试、禁止读写本机 scanner_submissions 或触发撤分、不混入本机 reviewCards，
+    // 仅基于当前会话自身原卷演算并检测本批次内重复学号。
+    let isRemoteStaging = false;
+    try {
+      const sessionMeta = await db.get<{ exam_origin: string | null }>(
+        "SELECT exam_origin FROM twain_scan_sessions WHERE id = ?",
+        sessionId
+      );
+      isRemoteStaging = sessionMeta?.exam_origin === "remote";
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const code = (err as { code?: string })?.code ?? "";
+      const isMissingColumn = code === "ER_BAD_FIELD_ERROR" || /no such column|Unknown column/i.test(msg);
+      if (!isMissingColumn) throw err;
+    }
+    if (isRemoteStaging || mode === "batch_preview") {
+      if (isRemoteStaging && mode === "save") {
+        throw new Error("当前会话归属远端考试，不能写入本机考试成绩；请切换为上传服务器");
+      }
+      const activeRecords = [...groups].filter(([groupId]) => !discarded.has(groupId)).flatMap(([, rows]) => rows.map(row => row.record));
+      const response = await collectSessionResults(card, activeRecords, [], undefined);
+      for (const candidate of candidates) {
+        if (discarded.has(candidate.groupId)) continue;
+        const localDuplicates = candidates.filter(c => c.studentNumber === candidate.studentNumber);
+        if (localDuplicates.length < 2) continue;
+        response.results = response.results.filter(r => r.groupId !== candidate.groupId);
+        response.failures = response.failures.filter(r => r.groupId !== candidate.groupId);
+        const related = localDuplicates.map(local => localConflictCard(card, groups, sessionId, local.groupId, candidate.studentNumber, local.pages));
+        response.failures.push({
+          groupId: candidate.groupId,
+          studentId: candidate.studentNumber,
+          stage: "recognition",
+          pages: candidate.pages,
+          message: "重复学号：当前批次内存在相同学号答题卡，请核对订正后再上传",
+          conflicts: related,
+        });
+      }
+      response.reviewCards = [];
+      return visible(response);
+    }
     const { exams, exam } = await resolveScannerExam(card.id, sessionId, db);
     if (!exam) {
       return visible(await collectSessionResults(card, records, [], mode === "save" ? async () => {

@@ -1,14 +1,16 @@
 import { CardCorrectionButton } from "./CardCorrectionEditor";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { uniqueScanConflictCards } from "../../../../shared/scanPages";
 import { ScannerConflictCards } from "./ScannerConflictCards";
 import {
   AlertTriangle,
   Camera,
   Check,
+  ClipboardCheck,
   Copy,
   Database,
   Eye,
+  Maximize2,
   Play,
   RefreshCw,
   Square,
@@ -18,6 +20,7 @@ import { authFetch, mediaUrl, urlWithToken } from "../auth/api";
 import { useScannerMode, getScannerMode, isRemoteServerConfigured } from "../lib/scannerMode";
 import { scannerUploadManager } from "../lib/scannerUploadManager";
 import { isGroupQueued } from "../lib/scannerUploadLedger";
+import type { ExamOriginSource } from "../lib/postprocessResume";
 import type { ScanBatchResponse, ScanBatchFailure, ScanBatchResult, ScanConflictCard } from "../../../../shared/scanPages";
 import type { ScannerSourcesResult, ScanProgressEvent } from "../../server/scanner/scanner-types";
 import { ScanPreviewModal } from "./ScanPreviewModal";
@@ -56,11 +59,19 @@ import {
 
 interface ScannerPanelProps {
   cardId: string;
+  /** #392: 按考试入口进入时显式绑定的考试上下文 */
+  examId?: number | null;
+  examSource?: ExamOriginSource | null;
+  examServerUrl?: string;
+  examName?: string;
+  participantCount?: number;
+  postprocessBatchCount?: number;
+  onOpenPostprocess?: () => void;
   onScansComplete?: (sessionId: string, pageCount: number) => void;
   /** 继续扫描/重开前把当前会话交给后处理页：部分中断的批次不能因为离开面板就消失。 */
   onBatchArchived?: (cardId: string, sessionId: string, pageCount: number) => void;
   /** 会话一创建就上报。渲染进程在扫描中崩溃时来不及走卸载清理，后处理页仍要找得到这一批。 */
-  onScanSessionStarted?: (sessionId: string) => void;
+  onScanSessionStarted?: (sessionId: string, opts?: { stale?: boolean }) => void;
   /** 还没扫出页面就取消或被新会话替换时，撤掉刚才的占位，避免恢复出空批次。 */
   onScanSessionAbandoned?: (cardId: string, sessionId: string) => void;
   /** 从后处理页点「继续扫描」进入时自动开始下一批；消费后回调避免刷新重复触发。 */
@@ -81,13 +92,245 @@ type ScannerState =
   | "partial"
   | "error";
 
+interface LiveObjectiveAnswer {
+  q: number;
+  a: string;
+}
+
 interface ScanPage {
   recordId: string;
   pageNum: number;
   side: string;
+  layoutPage?: number;
+  groupIndex?: number;
+  sheetsPerStudent?: number;
   studentId: string | null;
   studentConf: number | null;
   ocrStatus: string;
+  ocrError?: string | null;
+  objectiveAnswers?: LiveObjectiveAnswer[];
+  objectiveScore?: number | null;
+  subjectiveScore?: number | null;
+  totalScore?: number | null;
+  maxScore?: number | null;
+  needsReviewCount?: number;
+  scanQuality?: number | null;
+  width?: number;
+  height?: number;
+  dpiX?: number;
+  dpiY?: number;
+}
+
+interface LiveSheetRow {
+  paperIndex: number;
+  pages: ScanPage[];
+  sheetCount: number;
+  studentId: string | null;
+  objectiveText: string;
+  objectiveFullText: string;
+  totalScore: number | null;
+  maxScore: number | null;
+  needsReviewCount: number;
+  status: "pending" | "done" | "review" | "failed";
+  errorText: string | null;
+}
+
+function ocrStatusRank(status: string): number {
+  if (status === "done" || status === "review" || status === "failed") return 3;
+  if (status === "processing") return 2;
+  return 1;
+}
+
+/** 审查 P2-8：重连/晚连拉回的 HTTP 快照按 recordId 单调合并，绝不回退已推进的实时 OCR 状态或抹掉在途新页。 */
+function mergeHydratedPages(current: ScanPage[], hydrated: ScanPage[]): ScanPage[] {
+  const result = current.slice();
+  for (const incoming of hydrated) {
+    const idx = result.findIndex((p) =>
+      (incoming.recordId && p.recordId === incoming.recordId)
+      || (p.pageNum === incoming.pageNum && p.side === incoming.side)
+    );
+    if (idx < 0) {
+      result.push(incoming);
+      continue;
+    }
+    const existing = result[idx];
+    const keepExistingStatus = ocrStatusRank(existing.ocrStatus) > ocrStatusRank(incoming.ocrStatus);
+    result[idx] = {
+      ...incoming,
+      recordId: existing.recordId || incoming.recordId,
+      layoutPage: existing.layoutPage ?? incoming.layoutPage,
+      groupIndex: existing.groupIndex ?? incoming.groupIndex,
+      sheetsPerStudent: existing.sheetsPerStudent ?? incoming.sheetsPerStudent,
+      width: existing.width ?? incoming.width,
+      height: existing.height ?? incoming.height,
+      dpiX: existing.dpiX ?? incoming.dpiX,
+      dpiY: existing.dpiY ?? incoming.dpiY,
+      ocrStatus: keepExistingStatus ? existing.ocrStatus : incoming.ocrStatus,
+      studentId: keepExistingStatus ? existing.studentId : (incoming.studentId ?? existing.studentId),
+      studentConf: keepExistingStatus ? existing.studentConf : (incoming.studentConf ?? existing.studentConf),
+      ocrError: keepExistingStatus ? existing.ocrError : (incoming.ocrError ?? existing.ocrError),
+      objectiveAnswers: keepExistingStatus
+        ? (existing.objectiveAnswers ?? incoming.objectiveAnswers)
+        : (incoming.objectiveAnswers ?? existing.objectiveAnswers),
+      totalScore: keepExistingStatus
+        ? (existing.totalScore ?? incoming.totalScore)
+        : (incoming.totalScore ?? existing.totalScore),
+      maxScore: keepExistingStatus
+        ? (existing.maxScore ?? incoming.maxScore)
+        : (incoming.maxScore ?? existing.maxScore),
+      needsReviewCount: existing.needsReviewCount ?? incoming.needsReviewCount,
+      scanQuality: existing.scanQuality ?? incoming.scanQuality,
+    };
+  }
+  return result.sort((a, b) => a.pageNum - b.pageNum || (a.side === b.side ? 0 : a.side === "front" ? -1 : 1));
+}
+
+function mergeStreamedPage(prev: ScanPage[], data: ScanProgressEvent): ScanPage[] {
+  const incoming: ScanPage = {
+    recordId: data.recordId ?? "",
+    pageNum: data.pageNum || 0,
+    side: data.side || "front",
+    layoutPage: data.layoutPage,
+    groupIndex: data.groupIndex,
+    sheetsPerStudent: data.sheetsPerStudent,
+    studentId: null,
+    studentConf: null,
+    ocrStatus: "pending",
+    width: data.width,
+    height: data.height,
+    dpiX: data.dpiX,
+    dpiY: data.dpiY,
+  };
+  const idx = prev.findIndex((p) =>
+    (incoming.recordId && p.recordId === incoming.recordId)
+    || (p.pageNum === incoming.pageNum && p.side === incoming.side)
+  );
+  if (idx >= 0) {
+    const next = prev.slice();
+    next[idx] = { ...next[idx], ...incoming, studentId: next[idx].studentId, ocrStatus: next[idx].ocrStatus };
+    return next;
+  }
+  return [...prev, incoming];
+}
+
+function mergeStreamedOcr(prev: ScanPage[], data: ScanProgressEvent): ScanPage[] {
+  let matched = false;
+  const next = prev.map((p) => {
+    const isMatch = (data.recordId && p.recordId === data.recordId)
+      || (p.pageNum === data.pageNum && p.side === data.side);
+    if (!isMatch) return p;
+    matched = true;
+    return {
+      ...p,
+      recordId: data.recordId || p.recordId,
+      layoutPage: data.layoutPage ?? p.layoutPage,
+      groupIndex: data.groupIndex ?? p.groupIndex,
+      sheetsPerStudent: data.sheetsPerStudent ?? p.sheetsPerStudent,
+      studentId: data.studentId ?? null,
+      studentConf: data.studentConf ?? null,
+      ocrStatus: data.ocrStatus ?? (data.studentId ? "done" : "review"),
+      ocrError: data.message ?? null,
+      objectiveAnswers: data.objectiveAnswers ?? p.objectiveAnswers,
+      objectiveScore: data.objectiveScore !== undefined ? data.objectiveScore : p.objectiveScore,
+      subjectiveScore: data.subjectiveScore !== undefined ? data.subjectiveScore : p.subjectiveScore,
+      totalScore: data.totalScore !== undefined ? data.totalScore : p.totalScore,
+      maxScore: data.maxScore !== undefined ? data.maxScore : p.maxScore,
+      needsReviewCount: data.needsReviewCount !== undefined ? data.needsReviewCount : p.needsReviewCount,
+      scanQuality: data.scanQuality !== undefined ? data.scanQuality : p.scanQuality,
+    };
+  });
+  if (matched) return next;
+  return [
+    ...next,
+    {
+      recordId: data.recordId ?? "",
+      pageNum: data.pageNum || 0,
+      side: data.side || "front",
+      layoutPage: data.layoutPage,
+      groupIndex: data.groupIndex,
+      sheetsPerStudent: data.sheetsPerStudent,
+      studentId: data.studentId ?? null,
+      studentConf: data.studentConf ?? null,
+      ocrStatus: data.ocrStatus ?? (data.studentId ? "done" : "review"),
+      ocrError: data.message ?? null,
+      objectiveAnswers: data.objectiveAnswers,
+      objectiveScore: data.objectiveScore,
+      subjectiveScore: data.subjectiveScore,
+      totalScore: data.totalScore,
+      maxScore: data.maxScore,
+      needsReviewCount: data.needsReviewCount,
+      scanQuality: data.scanQuality,
+    },
+  ];
+}
+
+function pagePaperIndex(page: Pick<ScanPage, "groupIndex" | "pageNum" | "sheetsPerStudent">): number {
+  if (typeof page.groupIndex === "number" && Number.isInteger(page.groupIndex) && page.groupIndex >= 0) {
+    return page.groupIndex + 1;
+  }
+  const sps = Math.max(1, page.sheetsPerStudent ?? 1);
+  return Math.floor(Math.max(0, (page.pageNum || 1) - 1) / sps) + 1;
+}
+
+/** 审查 P2-5：实时监控按学生卷（groupIndex / sheetsPerStudent）聚合，多张纸组成一份试卷时只计 1 份并汇总整份全部页的客观题与得分。 */
+function buildLiveSheets(pages: ScanPage[]): LiveSheetRow[] {
+  const byPaper = new Map<number, ScanPage[]>();
+  for (const page of pages) {
+    const paperIndex = pagePaperIndex(page);
+    const list = byPaper.get(paperIndex) ?? [];
+    list.push(page);
+    byPaper.set(paperIndex, list);
+  }
+  const rows: LiveSheetRow[] = [];
+  for (const [paperIndex, paperPages] of Array.from(byPaper.entries()).sort((a, b) => a[0] - b[0])) {
+    const sortedPages = paperPages.slice().sort((a, b) =>
+      (a.pageNum || 0) - (b.pageNum || 0) || (a.side === b.side ? 0 : a.side === "front" ? -1 : 1)
+    );
+    const distinctSheets = new Set(sortedPages.map((p) => p.pageNum || 1));
+    const studentId = sortedPages.find((p) => Boolean(p.studentId))?.studentId ?? null;
+    const answerMap = new Map<number, string>();
+    for (const side of sortedPages) {
+      for (const item of side.objectiveAnswers ?? []) {
+        answerMap.set(item.q, item.a);
+      }
+    }
+    const sortedAnswers = Array.from(answerMap.entries()).sort((a, b) => a[0] - b[0]);
+    const objectiveFullText = sortedAnswers.map(([q, a]) => `${q}:${a}`).join(" ");
+    const objectiveText = sortedAnswers.length > 8
+      ? `${sortedAnswers.slice(0, 8).map(([q, a]) => `${q}:${a}`).join(" ")} …(+${sortedAnswers.length - 8})`
+      : objectiveFullText;
+
+    const scoredSides = sortedPages.filter((s) => typeof s.totalScore === "number" && typeof s.maxScore === "number");
+    const totalScore = scoredSides.length > 0
+      ? Math.round(scoredSides.reduce((sum, s) => sum + Number(s.totalScore ?? 0), 0) * 100) / 100
+      : null;
+    const maxScore = scoredSides.length > 0
+      ? Math.round(scoredSides.reduce((sum, s) => sum + Number(s.maxScore ?? 0), 0) * 100) / 100
+      : null;
+    const needsReviewCount = sortedPages.reduce((sum, s) => sum + (s.needsReviewCount ?? 0), 0);
+
+    let status: LiveSheetRow["status"] = "done";
+    if (sortedPages.some((s) => s.ocrStatus === "failed")) status = "failed";
+    else if (sortedPages.some((s) => s.ocrStatus === "pending" || s.ocrStatus === "processing")) status = "pending";
+    else if (sortedPages.some((s) => s.ocrStatus === "review") || needsReviewCount > 0 || !studentId) status = "review";
+
+    const errorText = sortedPages.map((s) => s.ocrError).filter((m): m is string => Boolean(m && m.trim())).join("；") || null;
+
+    rows.push({
+      paperIndex,
+      pages: sortedPages,
+      sheetCount: distinctSheets.size,
+      studentId,
+      objectiveText,
+      objectiveFullText,
+      totalScore,
+      maxScore,
+      needsReviewCount,
+      status,
+      errorText,
+    });
+  }
+  return rows;
 }
 
 type StudentResult = ScanBatchResult;
@@ -121,7 +364,7 @@ function readStoredScanSettings(): Partial<StoredScanSettings> {
   }
 }
 
-export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanSessionStarted, onScanSessionAbandoned, autoStartScan, onAutoStartConsumed, onStandbyEnded, onClose }: ScannerPanelProps) {
+export function ScannerPanel({ cardId, examId = null, examSource = null, examServerUrl = "", examName = "", participantCount = 0, postprocessBatchCount = 0, onOpenPostprocess, onScansComplete, onBatchArchived, onScanSessionStarted, onScanSessionAbandoned, autoStartScan, onAutoStartConsumed, onStandbyEnded, onClose }: ScannerPanelProps) {
   const storedSettings = useRef(readStoredScanSettings()).current;
   const initialSameCard = storedSettings.cardId === cardId;
   const [state, setState] = useState<ScannerState>("idle");
@@ -154,15 +397,27 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
   // 检测诊断（根因/建议/原始输出）：把「未检测到扫描仪」这一类笼统文案拆成可操作结论
   const [sourcesDiag, setSourcesDiag] = useState<ScannerSourcesResult | null>(null);
   const [sessionId, setSessionId] = useState("");
-  /** 本场扫描归属考试；重复学号订正时用于花名册联想 */
-  const [sessionExamId, setSessionExamId] = useState<number | null>(null);
-  const sessionExamIdRef = useRef<number | null>(null);
-  const assignSessionExamId = (examId: number | null) => {
-    sessionExamIdRef.current = examId;
-    setSessionExamId(examId);
+  /** 审查 P1-1：严格区分考试来源。本机 /scan 与本机花名册只认 localBoundExamId；远端上传只认 remoteBoundExamId + remoteBoundServerUrl。 */
+  const normalizedPropExamId = typeof examId === "number" && Number.isSafeInteger(examId) && examId > 0 ? examId : null;
+  const normalizedExamSource: ExamOriginSource | null =
+    normalizedPropExamId !== null && (examSource === "remote" || examSource === "local") ? examSource : null;
+  const remoteBoundServerUrl = normalizedExamSource === "remote"
+    ? examServerUrl.trim().replace(/\/+$/, "")
+    : "";
+  const localBoundExamId = normalizedExamSource === "local" ? normalizedPropExamId : null;
+  const remoteBoundExamId = normalizedExamSource === "remote" ? normalizedPropExamId : null;
+  const isRemoteSelectedExam = normalizedExamSource === "remote";
+  const [sessionExamId, setSessionExamId] = useState<number | null>(localBoundExamId);
+  const sessionExamIdRef = useRef<number | null>(localBoundExamId);
+  const assignSessionExamId = (nextExamId: number | null) => {
+    const effective = normalizedExamSource === "remote" ? null : (nextExamId ?? localBoundExamId);
+    sessionExamIdRef.current = effective;
+    setSessionExamId(effective);
   };
   const [progressMessage, setProgressMessage] = useState("");
   const [pages, setPages] = useState<ScanPage[]>([]);
+  const [selectedSheetNum, setSelectedSheetNum] = useState<number | null>(null);
+  const [livePreviewSheet, setLivePreviewSheet] = useState<LiveSheetRow | null>(null);
   const [errorMessage, setErrorMessage] = useState("");
   const [scanErrorMessage, setScanErrorMessage] = useState("");
   const partialSessionRef = useRef(false);
@@ -178,9 +433,11 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
   const [scanWarnings, setScanWarnings] = useState<string[]>([]);
   const [uploadJobs, setUploadJobs] = useState<Record<string, string>>({});
   const uploadJobsRef = useRef<Record<string, string>>({});
-  const sessionUploadRef = useRef<{ sessionId: string; cardId: string;
+  const sessionUploadRef = useRef<{ sessionId: string; cardId: string; examId: number | null;
+    remoteExamId: number | null; remoteExamServerUrl: string;
     identityMode: "strict" | "legacy"; cardVersion: string; dpi: number; paperSize: string } | null>(null);
   const scanAttemptRef = useRef(0);
+  const detailRevisionRef = useRef(0);
   const uploadState = useSyncExternalStore(scannerUploadManager.subscribe, scannerUploadManager.getState);
   const [activeStudent, setActiveStudent] = useState<StudentResult | null>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
@@ -215,7 +472,7 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
   const autoStartedRef = useRef(false);
 
   // v2.5.1: 扫描存储模式共享 hook（与导入阅卷卡片共用同一记忆）
-  const [scannerMode, setScannerMode] = useScannerMode();
+  const [scannerMode, setScannerMode] = useScannerMode(localBoundExamId !== null);
 
   // 保持 ref 与 state 同步
   useEffect(() => {
@@ -427,10 +684,76 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
     completedRef.current = false;
     if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
 
+    let needsOpenHydrate = true;
+    let needsReconnectHydrate = false;
+    let hydrateInFlight = false;
+
+    const hydrateLiveRecords = async () => {
+      if (hydrateInFlight) return;
+      hydrateInFlight = true;
+      const revision = detailRevisionRef.current;
+      const attempt = scanAttemptRef.current;
+      try {
+        const res = await authFetch(`/api/scanner/scan/${encodeURIComponent(sid)}`);
+        if (!res.ok) return;
+        const snapshot = await res.json() as {
+          records?: Array<{
+            id: string;
+            pageNum: number;
+            side: string;
+            layoutPage?: number;
+            groupIndex?: number;
+            sheetsPerStudent?: number;
+            studentId: string | null;
+            studentConf: number | null;
+            ocrStatus: string;
+            ocrError?: string | null;
+            scanQuality?: number | null;
+            totalScore?: number | null;
+            maxScore?: number | null;
+            objectiveAnswers?: LiveObjectiveAnswer[];
+          }>;
+        };
+        if (revision !== detailRevisionRef.current || sid !== sessionIdRef.current || attempt !== scanAttemptRef.current || !Array.isArray(snapshot.records)) return;
+        const hydrated: ScanPage[] = snapshot.records.map((r) => ({
+          recordId: r.id,
+          pageNum: r.pageNum,
+          side: r.side,
+          layoutPage: r.layoutPage,
+          groupIndex: r.groupIndex,
+          sheetsPerStudent: r.sheetsPerStudent,
+          studentId: r.studentId,
+          studentConf: r.studentConf,
+          ocrStatus: r.ocrStatus,
+          ocrError: r.ocrError ?? null,
+          scanQuality: r.scanQuality ?? null,
+          totalScore: r.totalScore ?? null,
+          maxScore: r.maxScore ?? null,
+          objectiveAnswers: r.objectiveAnswers,
+        }));
+        const merged = mergeHydratedPages(pagesRef.current, hydrated);
+        pagesRef.current = merged;
+        setPages(merged);
+      } catch {
+        /* 仅用于断线补页，失败不影响后续 SSE 实时事件 */
+      } finally {
+        hydrateInFlight = false;
+      }
+    };
+
     const open = () => {
       eventSourceRef.current?.close();
       const es = new EventSource(urlWithToken(`/api/scanner/progress/${sid}`));
       eventSourceRef.current = es;
+      // 审查 P2-3 + P2-6：首次连接与每次重连均在 onopen（服务端已登记 SSE 监听器之后）主动拉一次快照，
+      // 既覆盖首次晚连后等待下一张纸期间已扫页不可见的问题，也缩小快照与监听之间的漏事件窗口。
+      es.onopen = () => {
+        if (needsOpenHydrate || needsReconnectHydrate) {
+          needsOpenHydrate = false;
+          needsReconnectHydrate = false;
+          void hydrateLiveRecords();
+        }
+      };
 
       es.onmessage = (event) => {
         // 连接正常 — 清除断开提示横幅
@@ -441,6 +764,10 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
         } catch {
           // 忽略非 JSON 消息（如心跳），避免抛出未捕获异常中断 SSE
           return;
+        }
+        if (needsReconnectHydrate && data.type !== "error" && data.type !== "done" && data.type !== "cancelled") {
+          needsReconnectHydrate = false;
+          void hydrateLiveRecords();
         }
 
         switch (data.type) {
@@ -458,38 +785,34 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
           }
           case "page_done": {
             // v2.5.1 审查修复：同步推进 ref（原仅靠 effect 提交后同步，终态早到时存在空窗）
-            const page: ScanPage = {
-              recordId: data.recordId ?? "",
-              pageNum: data.pageNum || 0,
-              side: data.side || "front",
-              studentId: null,
-              studentConf: null,
-              ocrStatus: "pending",
-            };
-            setPages((prev) => [...prev, page]);
-            pagesRef.current = [...pagesRef.current, page];
+            const updated = mergeStreamedPage(pagesRef.current, data);
+            pagesRef.current = updated;
+            setPages(updated);
+            // 审查 P2-3：首次晚连若漏掉前面若干页（本地页数少于服务端已扫总页数），立即按快照补齐。
+            if (typeof data.scannedCount === "number" && data.scannedCount > updated.length) {
+              void hydrateLiveRecords();
+            }
             break;
           }
           case "ocr_start":
             setState("recognizing");
             setProgressMessage(data.message || "正在识别...");
+            if (pagesRef.current.length === 0) void hydrateLiveRecords();
             break;
-          case "ocr_page_done":
-            setPages((prev) =>
-              prev.map((p) =>
-                p.pageNum === data.pageNum && p.side === data.side
-                  ? {
-                      ...p,
-                      studentId: data.studentId ?? null,
-                      studentConf: data.studentConf ?? null,
-                      ocrStatus: data.ocrStatus ?? (data.studentId ? "done" : "review"),
-                    }
-                  : p
-              )
-            );
+          case "ocr_page_done": {
+            const updated = mergeStreamedOcr(pagesRef.current, data);
+            pagesRef.current = updated;
+            setPages(updated);
+            if (typeof data.scannedCount === "number" && data.scannedCount > updated.length) {
+              void hydrateLiveRecords();
+            }
             break;
+          }
           case "ocr_done":
             setProgressMessage("扫描识别完成，正在汇总成绩...");
+            if (pagesRef.current.length === 0 || (typeof data.scannedCount === "number" && data.scannedCount > pagesRef.current.length)) {
+              void hydrateLiveRecords();
+            }
             break;
           case "error":
             completedRef.current = true;
@@ -524,7 +847,7 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
               break;
             }
             setState("done");
-            // 通过 ref 读取最新页数，避免闭包捕获扫描开始时的空数组
+            // 通过 ref 读取最新页数；若首次晚连导致此时为 0 页，fetchCombinedResults 返回后会再用权威页数同步补齐。
             onScansComplete?.(sid, pagesRef.current.length);
             // Summarize and queue successful cards using this session's snapshot.
             void fetchCombinedResults(sid);
@@ -544,6 +867,7 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
           return;
         }
         reconnectAttemptsRef.current += 1;
+        needsReconnectHydrate = true;
         setDisconnected(true);
         reconnectTimerRef.current = setTimeout(() => {
           setDisconnected(false);
@@ -555,35 +879,107 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
     open();
   }
 
-  function applyResults(data: ScanBatchResponse) {
+  function applyResults(data: ScanBatchResponse, isPartial = false) {
     setStudentResults(data.results);
     setFailures(data.failures);
     setReviewCards(data.reviewCards ?? []);
     if (data.warnings?.length) {
       setScanWarnings(prev => [...new Set([...prev, ...data.warnings!])]);
     }
-  }
-
-  async function readSessionExamId(sid: string, signal?: AbortSignal): Promise<number | null> {
-    try {
-      const metaResponse = await authFetch(`/api/scanner/scan/${sid}`, signal ? { signal } : undefined);
-      if (!metaResponse.ok) return null;
-      const meta = await metaResponse.json();
-      return typeof meta.examId === "number" ? meta.examId : null;
-    } catch {
-      return null;
+    // 审查 P2-3 + P2-4：非 partial 且非待命自动续扫路径下，从汇总数据补齐首次晚连遗漏的任何页面（不只限于 0 页），
+    // 已存在的实时页保持原样；多页结果不把整卡总分重复贴到每个单页，避免双面合并时把满分翻倍。
+    if (!isPartial && !(standbyRef.current && !endStandbyRef.current)) {
+      const existing = pagesRef.current;
+      const hasPage = (recordId: string, pageNum: number, side: string) =>
+        existing.some((p) => (recordId && p.recordId === recordId) || (p.pageNum === pageNum && p.side === side));
+      const missingPages: ScanPage[] = [];
+      for (const r of data.results) {
+        const parsedGroup = Number(r.groupId);
+        const groupIndex = Number.isInteger(parsedGroup) && parsedGroup >= 0 ? parsedGroup : undefined;
+        const singlePage = r.pages.length === 1;
+        for (const p of r.pages) {
+          if (hasPage(p.recordId, p.pageNum, p.side)) continue;
+          missingPages.push({
+            recordId: p.recordId,
+            pageNum: p.pageNum,
+            side: p.side,
+            layoutPage: p.layoutPage,
+            groupIndex,
+            studentId: r.studentId,
+            studentConf: null,
+            ocrStatus: r.needsReviewCount > 0 ? "review" : "done",
+            totalScore: singlePage ? (r.totalScore ?? null) : null,
+            maxScore: singlePage ? (r.maxScore ?? null) : null,
+            needsReviewCount: r.needsReviewCount,
+          });
+        }
+      }
+      for (const f of data.failures) {
+        const parsedGroup = Number(f.groupId);
+        const groupIndex = Number.isInteger(parsedGroup) && parsedGroup >= 0 ? parsedGroup : undefined;
+        for (const p of f.pages) {
+          if (hasPage(p.recordId, p.pageNum, p.side)) continue;
+          missingPages.push({
+            recordId: p.recordId,
+            pageNum: p.pageNum,
+            side: p.side,
+            layoutPage: p.layoutPage,
+            groupIndex,
+            studentId: f.studentId ?? null,
+            studentConf: null,
+            ocrStatus: "failed",
+            ocrError: f.message,
+          });
+        }
+      }
+      if (missingPages.length > 0) {
+        const merged = mergeHydratedPages(existing, missingPages);
+        pagesRef.current = merged;
+        setPages(merged);
+        if (sessionIdRef.current) {
+          onBatchArchivedRef.current?.(cardId, sessionIdRef.current, merged.length);
+        }
+      }
     }
   }
 
   async function readResults(sid: string, save = false): Promise<ScanBatchResponse> {
-    const remotePreview = !save && getScannerMode() === "remote";
+    // 审查 P1-2：选中远端考试时无论当前存储模式为何，汇总预览一律走 previewOnly=1，
+    // 绝不调用本机 /validate 自动推断本机考试、写回执或触发本机重复卷撤分。
+    const remotePreview = !save && (getScannerMode(localBoundExamId !== null) === "remote" || isRemoteSelectedExam);
     const res = await authFetch(`/api/scanner/session/${sid}/${remotePreview ? "results?previewOnly=1" : save ? "results" : "validate"}`, { method: remotePreview ? "GET" : "POST" });
     const data = await res.json();
     if (!res.ok) throw new Error(data.message || `汇总失败（HTTP ${res.status}）`);
     return data as ScanBatchResponse;
   }
 
-  async function fetchCombinedResults(sid: string) {
+  async function refreshPageDetails(sid: string, refreshRecords = true) {
+    const attempt = scanAttemptRef.current;
+    const revision = refreshRecords ? ++detailRevisionRef.current : detailRevisionRef.current;
+    const current = () => revision === detailRevisionRef.current && sid === sessionIdRef.current && attempt === scanAttemptRef.current;
+    try {
+      const response = await authFetch(`/api/scanner/scan/${sid}`, { signal: AbortSignal.timeout(3000) });
+      if (!response.ok) throw new Error(`刷新页面识别结果失败（HTTP ${response.status}）`);
+      const { records, examId } = await response.json() as { examId?: number; records: Array<Omit<ScanPage, "recordId"> & { id: string }> };
+      if (!current()) return;
+      if (normalizedExamSource === null && typeof examId === "number") {
+        scannerUploadManager.assignLocalSessionExamId(sid, examId);
+        assignSessionExamId(examId);
+      }
+      if (!refreshRecords || !Array.isArray(records)) return;
+      const previous = new Map(pagesRef.current.map(page => [page.recordId, page]));
+      const updated = records.map(({ id, ...page }) => {
+        const old = previous.get(id);
+        return { ...page, recordId: id, width: old?.width, height: old?.height, dpiX: old?.dpiX, dpiY: old?.dpiY };
+      });
+      pagesRef.current = updated;
+      setPages(updated);
+    } catch {
+      if (current() && refreshRecords) setErrorMessage("页面详情刷新失败，请重新刷新汇总");
+    }
+  }
+
+  async function fetchCombinedResults(sid: string, refreshDetails = false) {
     if (resultsBusyRef.current) return;
     // SSE 回调及订正后的刷新都必须沿用本会话的失败状态，避免刷新触发自动上传。
     const partial = partialSessionRef.current;
@@ -595,6 +991,7 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
     try {
       let examFromSnapshot: number | null | undefined;
       if (partial) {
+        detailRevisionRef.current++;
         const response = await authFetch(`/api/scanner/scan/${sid}`);
         const snapshot = await response.json();
         if (!current()) return;
@@ -616,37 +1013,39 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
       if (!current()) {
         // 整理这一班时老师可能已经点结束、关闭面板或离开答题卡。界面不再写回，
         // 但这班成功卷仍要入队；下一轮开扫会清掉上传快照，快照对不上就交给后处理补传。
-        if (!partial && getScannerMode() === "remote" && isRemoteServerConfigured()
+        // 审查 P1-1 / P1-5：远端上传目标考试固定从 sessionUploadRef.remoteExamId 读取，卸载晚到不丢也不串用本机 ID。
+        if (!partial && getScannerMode(localBoundExamId !== null) === "remote" && isRemoteServerConfigured()
             && sessionUploadRef.current?.sessionId === sid) {
-          const queuedExamId = examFromSnapshot !== undefined
-            ? (typeof examFromSnapshot === "number" ? examFromSnapshot : null)
-            : null;
-          queueSuccessfulUploads(data, sid, queuedExamId);
-          if (queuedExamId != null) scannerUploadManager.assignLocalSessionExamId(sid, queuedExamId);
+          const queuedLocalExamId = sessionUploadRef.current.examId
+            ?? (examFromSnapshot !== undefined
+              ? (typeof examFromSnapshot === "number" ? examFromSnapshot : null)
+              : null);
+          queueSuccessfulUploads(data, sid, queuedLocalExamId);
+          if (queuedLocalExamId != null) scannerUploadManager.assignLocalSessionExamId(sid, queuedLocalExamId);
         }
         return;
       }
-      applyResults(data);
+      applyResults(data, partial);
       // 姓名联想只服务重复卷。先丢掉上一场的考试，避免新请求慢或失败时仍按旧名册填考号。
-      assignSessionExamId(null);
-      const queuedExamId: number | null = examFromSnapshot !== undefined
-        ? (typeof examFromSnapshot === "number" ? examFromSnapshot : null)
-        : null;
-      if (examFromSnapshot !== undefined) {
-        assignSessionExamId(queuedExamId);
-        if (queuedExamId != null) scannerUploadManager.assignLocalSessionExamId(sid, queuedExamId);
+      assignSessionExamId(localBoundExamId);
+      const queuedLocalExamId: number | null = normalizedExamSource === "remote"
+        ? null
+        : (localBoundExamId
+          ?? (examFromSnapshot !== undefined
+            ? (typeof examFromSnapshot === "number" ? examFromSnapshot : null)
+            : null));
+      if (queuedLocalExamId != null) {
+        assignSessionExamId(queuedLocalExamId);
+        scannerUploadManager.assignLocalSessionExamId(sid, queuedLocalExamId);
       }
       if (!current()) return;
       // 远端模式：成绩汇总一完成即自动后台上传。考试元数据晚到或失败都不能挡住这一步。
-      if (!partial && getScannerMode() === "remote" && isRemoteServerConfigured()) {
-        queueSuccessfulUploads(data, sid, queuedExamId);
+      if (!partial && getScannerMode(localBoundExamId !== null) === "remote" && isRemoteServerConfigured()) {
+        queueSuccessfulUploads(data, sid, queuedLocalExamId);
       }
-      if (examFromSnapshot === undefined) {
-        void (async () => {
-          const id = await readSessionExamId(sid, AbortSignal.timeout(3000));
-          if (id != null) scannerUploadManager.assignLocalSessionExamId(sid, id);
-          if (current()) assignSessionExamId(id);
-        })();
+      if (!partial && (refreshDetails || normalizedExamSource === null)) {
+        // 详情慢或失败时不阻塞成绩汇总与上传。
+        void refreshPageDetails(sid, refreshDetails);
       }
     }
     catch (err) {
@@ -673,7 +1072,9 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
         identityMode: metadata.identityMode,
         kind: "scan", cardId: metadata.cardId, name: `扫描_${result.studentId}`,
         localSessionId: sid,
-        examId,
+        examId: metadata.remoteExamId ?? examId,
+        remoteExamId: metadata.remoteExamId,
+        remoteExamServerUrl: metadata.remoteExamServerUrl,
         dpi: metadata.dpi, paperSize: metadata.paperSize, cardVersion: metadata.cardVersion,
         pages: result.pages.map(page => ({
           recordId: page.recordId,
@@ -711,11 +1112,15 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
 
   async function saveSuccessful() {
     if (resultsBusyRef.current) return;
+    const remote = getScannerMode(localBoundExamId !== null) === "remote";
+    if (!remote && isRemoteSelectedExam) {
+      setErrorMessage("当前选中远端考试，本地暂存模式不写入本机考试成绩；请切换为上传服务器或返回选择本机考试");
+      return;
+    }
     resultsBusyRef.current = true;
     setResultsBusy(true);
     setErrorMessage("");
     try {
-      const remote = getScannerMode() === "remote";
       if (remote && !isRemoteServerConfigured()) throw new Error("请先配置服务器地址");
       const data = await readResults(sessionId, !remote);
       applyResults(data);
@@ -737,13 +1142,20 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
       if (failure.stage === "saving") {
         applyResults(await readResults(sessionId));
       } else {
+        const previewOnly = isRemoteSelectedExam || getScannerMode(localBoundExamId !== null) === "remote";
         const res = await authFetch(`/api/scanner/session/${sessionId}/retry`, {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ groupId: failure.groupId, studentId: corrections[failure.groupId]?.trim() || undefined }),
+          body: JSON.stringify({
+            groupId: failure.groupId,
+            studentId: corrections[failure.groupId]?.trim() || undefined,
+            ...(previewOnly ? { previewOnly: true } : {}),
+          }),
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.message || "重新识别失败");
+        if (sessionId !== sessionIdRef.current) return;
         applyResults(data as ScanBatchResponse);
+        void refreshPageDetails(sessionId);
       }
       setResultMessage("已重新汇总，请核对后保存成功部分。");
     } catch (err) { setErrorMessage(err instanceof Error ? err.message : "重试失败"); }
@@ -917,6 +1329,8 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
     setResultsBusy(false);
     setPages([]);
     pagesRef.current = [];
+    setSelectedSheetNum(null);
+    setLivePreviewSheet(null);
     setStudentResults([]);
     setFailures([]);
     setReviewCards([]);
@@ -931,7 +1345,7 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
     setDisconnected(false);
     setActiveStudent(null);
     setSessionLegacyIdentity(false);
-    assignSessionExamId(null);
+    assignSessionExamId(localBoundExamId);
     setSessionId("");
     sessionIdRef.current = "";
 
@@ -949,8 +1363,12 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           cardId,
+          // 审查 P1-1 / P1-2 / P1-3：仅本机来源考试传递 examId；远端来源考试持久化 examOrigin='remote'，
+          // 由服务端业务层兜底禁止写入本机正式成绩并隔离本机历史回执。
+          ...(localBoundExamId !== null ? { examId: localBoundExamId, examOrigin: "local" } : {}),
+          ...(isRemoteSelectedExam ? { examOrigin: "remote" } : {}),
           sourceName: selectedSource,
-          sessionName: `扫描_${cardId}_${new Date().toLocaleString("zh-CN")}`,
+          sessionName: `扫描_${examName || cardId}_${new Date().toLocaleString("zh-CN")}`,
           dpi,
           duplex,
           identityMode,
@@ -971,14 +1389,23 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
       const data = await res.json();
       if (attempt !== scanAttemptRef.current) {
         const staleSid = data.sessionId;
-        // /scan 晚于卸载或取消返回：服务端可能已落页，必须先登记占位再取消并对账。
-        onScanSessionStartedRef.current?.(staleSid);
+        // 审查 P1-2：/scan 晚于卸载或取消返回：标为 stale，只写回原归属存储槽位，绝不污染新切换考试的内存态。
+        onScanSessionStartedRef.current?.(staleSid, { stale: true });
         cancelScannerSession(staleSid);
         void reconcileSessionHandoff(staleSid, 0);
         return;
       }
-      sessionUploadRef.current = { sessionId: data.sessionId, cardId, identityMode,
-        cardVersion: version, dpi, paperSize };
+      sessionUploadRef.current = {
+        sessionId: data.sessionId,
+        cardId,
+        examId: localBoundExamId,
+        remoteExamId: remoteBoundExamId,
+        remoteExamServerUrl: remoteBoundServerUrl,
+        identityMode,
+        cardVersion: version,
+        dpi,
+        paperSize,
+      };
       sessionIdRef.current = data.sessionId;
       setSessionId(data.sessionId);
       onScanSessionStartedRef.current?.(data.sessionId);
@@ -1054,6 +1481,8 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
     sessionIdRef.current = "";
     setPages([]);
     pagesRef.current = [];
+    setSelectedSheetNum(null);
+    setLivePreviewSheet(null);
     setStudentResults([]);
     setFailures([]);
     setCorrections({});
@@ -1075,6 +1504,132 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
   function imageUrl(recordId: string): string {
     return mediaUrl(`/api/scanner/scan-image/${recordId}`);
   }
+
+  function thumbUrl(recordId: string): string {
+    return mediaUrl(`/api/scanner/scan-image/${recordId}?thumb=1`);
+  }
+
+  const liveSheets = useMemo(() => buildLiveSheets(pages), [pages]);
+  const activeSheet = useMemo(() => {
+    if (liveSheets.length === 0) return null;
+    if (selectedSheetNum != null) {
+      return liveSheets.find((s) => s.paperIndex === selectedSheetNum) ?? liveSheets[liveSheets.length - 1];
+    }
+    return liveSheets[liveSheets.length - 1];
+  }, [liveSheets, selectedSheetNum]);
+
+  const liveStats = useMemo(() => {
+    const totalPages = pages.length;
+    const recognizedPages = pages.filter((p) => p.ocrStatus === "done" || p.ocrStatus === "review").length;
+    const failedPages = pages.filter((p) => p.ocrStatus === "failed").length;
+    const pendingPages = pages.filter((p) => p.ocrStatus === "pending" || p.ocrStatus === "processing").length;
+    const reviewSheets = liveSheets.filter((s) => s.status === "review" || s.status === "failed").length;
+    const sessionJobIds = new Set(Object.values(uploadJobs));
+    const sessionJobs = uploadState.jobs.filter((j) => sessionJobIds.has(j.id));
+    const uploadedCount = sessionJobs.filter((j) => j.status === "done").length;
+    const uploadingCount = sessionJobs.filter((j) => j.status === "uploading" || j.status === "queued").length;
+    return {
+      sheetCount: liveSheets.length,
+      totalPages,
+      recognizedPages,
+      failedPages,
+      pendingPages,
+      reviewSheets,
+      uploadedCount,
+      uploadingCount,
+      totalUploadJobs: sessionJobs.length,
+    };
+  }, [pages, liveSheets, uploadJobs, uploadState.jobs]);
+
+  const renderLivePreviewCard = (sheet: LiveSheetRow | null) => {
+    const validPages = sheet ? sheet.pages.filter((p) => Boolean(p.recordId)) : [];
+    const distinctSheetNums = Array.from(new Set(validPages.map((p) => p.pageNum || 1))).sort((a, b) => a - b);
+    const multiSheet = distinctSheetNums.length > 1;
+    const sides = validPages.map((page) => {
+      const sideText = page.side === "back" ? "反面" : "正面";
+      const sheetIdx = distinctSheetNums.indexOf(page.pageNum || 1) + 1;
+      const label = multiSheet ? `第 ${sheetIdx} 张${sideText}` : sideText;
+      return { label, page };
+    });
+
+    return (
+      <Card className="flex flex-col">
+        <CardHeader className="flex flex-row items-center justify-between gap-2 py-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <CardTitle className="truncate text-sm">
+              {sheet ? `第 ${sheet.paperIndex} 份图像` : "实时图像"}
+            </CardTitle>
+            {sheet?.studentId && <Badge tone="accent">{sheet.studentId}</Badge>}
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
+            {selectedSheetNum != null && (
+              <Button variant="ghost" size="sm" onClick={() => setSelectedSheetNum(null)}>
+                跟随最新
+              </Button>
+            )}
+            {sheet && sides.length > 0 && (
+              <Button
+                variant="ghost"
+                size="sm"
+                icon={<Maximize2 size={13} />}
+                onClick={() => setLivePreviewSheet(sheet)}
+              >
+                放大
+              </Button>
+            )}
+          </div>
+        </CardHeader>
+        <CardContent className="flex flex-1 flex-col gap-3 pt-0">
+          {!sheet || sides.length === 0 ? (
+            <div className="flex min-h-[260px] flex-col items-center justify-center gap-2 rounded-md border border-dashed border-border-subtle bg-secondary/40 text-xs text-muted-foreground">
+              <Camera size={28} className="opacity-35" />
+              <span>等待扫描出图…</span>
+            </div>
+          ) : (
+            <>
+              <div className={`grid gap-3 ${sides.length > 1 ? "grid-cols-1 sm:grid-cols-2" : "grid-cols-1"}`}>
+                {sides.map(({ label, page }) => (
+                  <button
+                    key={page.recordId}
+                    type="button"
+                    onClick={() => setLivePreviewSheet(sheet)}
+                    className="group flex flex-col overflow-hidden rounded-md border border-border-subtle bg-secondary/30 text-left transition-colors hover:border-primary"
+                  >
+                    <div className="flex items-center justify-between border-b border-border-subtle bg-card px-2.5 py-1 text-xs">
+                      <span className="font-medium text-foreground">{label}</span>
+                      <span className="tabular-nums text-muted-foreground">
+                        {page.width && page.height ? `${page.width}×${page.height}` : `P${page.pageNum}`}
+                        {page.dpiX ? ` · ${Math.round(page.dpiX)}dpi` : ""}
+                      </span>
+                    </div>
+                    <div className="flex aspect-[3/4] w-full items-center justify-center overflow-hidden bg-muted/20 p-1">
+                      <img
+                        src={thumbUrl(page.recordId)}
+                        alt={`第 ${sheet.paperIndex} 份${label}`}
+                        loading="eager"
+                        className="max-h-full max-w-full object-contain transition-transform group-hover:scale-[1.01]"
+                      />
+                    </div>
+                  </button>
+                ))}
+              </div>
+              {sheet.objectiveFullText && (
+                <div className="rounded-md bg-secondary px-2.5 py-1.5 text-xs text-muted-foreground">
+                  <span className="font-medium text-foreground">客观题：</span>
+                  <span className="font-mono break-all">{sheet.objectiveFullText}</span>
+                </div>
+              )}
+              {sheet.errorText && (
+                <div className="rounded-md border border-warning-border bg-warning-soft px-2.5 py-1.5 text-xs text-warning-foreground">
+                  {sheet.errorText}
+                </div>
+              )}
+            </>
+          )}
+        </CardContent>
+      </Card>
+    );
+  };
 
   return (
     <div className="flex flex-col gap-4">
@@ -1316,11 +1871,15 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
                   {
                     value: "remote",
                     label: "上传服务器",
+                    disabled: localBoundExamId !== null,
                     icon: <Upload size={14} />,
                     tip: "扫描结果上传到远端服务器",
                   },
                 ]}
               />
+              {localBoundExamId !== null && (
+                <p className="m-0 text-xs text-muted-foreground">本机考试仅保存在本机。要上传，请返回选择服务器上的考试。</p>
+              )}
               {scannerMode === "remote" && !isRemoteServerConfigured() && (
                 <p className="m-0 rounded-md border border-warning-border bg-warning-soft px-3 py-2 text-xs text-warning-foreground">
                   未配置远端服务器：扫描结果无法上传。请先在页面右上角「服务器连接」中填写服务器地址与 API Key。
@@ -1346,76 +1905,179 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
         <UpdateCheckCard showAutoCheckSwitch />
       )}
 
-      {/* State: scanning / recognizing */}
+      {/* State: scanning / recognizing — 实时分栏监控（左：实时识别数据表，右：正反面实时出图） */}
       {(state === "scanning" || state === "recognizing") && (
         <div className="flex flex-col gap-3">
-          <div className="flex items-center gap-2 rounded-md border border-border-subtle bg-secondary px-3 py-3 text-sm text-foreground">
-            <Spinner size={20} />
-            <span className="min-w-0 flex-1 truncate">{progressMessage}</span>
+          {/* 顶部实时状态与统计条 */}
+          <div className="flex flex-wrap items-center gap-3 rounded-md border border-border-subtle bg-card px-3.5 py-2.5">
+            <div className="flex min-w-0 flex-1 items-center gap-2 text-sm text-foreground">
+              <Spinner size={18} />
+              <span className="min-w-0 truncate">{progressMessage}</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
+              <Badge tone="neutral">
+                已扫 {liveStats.sheetCount} 份{participantCount > 0 ? ` / 应考 ${participantCount}` : ""}
+              </Badge>
+              <Badge tone="accent">
+                已识别 {liveStats.recognizedPages}/{liveStats.totalPages} 页
+              </Badge>
+              {liveStats.pendingPages > 0 && (
+                <Badge tone="neutral">队列 {liveStats.pendingPages}</Badge>
+              )}
+              {liveStats.reviewSheets > 0 && (
+                <Badge tone="warning">待核对 {liveStats.reviewSheets}</Badge>
+              )}
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              icon={<Square size={14} />}
+              onClick={standby ? requestStandbyEnd : cancelScan}
+            >
+              {standby ? "结束" : "停止扫描"}
+            </Button>
           </div>
 
-          {pages.length > 0 && (
-            <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 md:grid-cols-6">
-              {pages.map((page, idx) => (
-                <div
-                  key={idx}
-                  className={`flex flex-col gap-0.5 rounded-md border bg-card px-2 py-1.5 text-xs ${
-                    page.ocrStatus === "done"
-                      ? "border-success-border"
-                      : page.ocrStatus === "review"
-                        ? "border-warning-border"
-                        : "border-border-subtle"
-                  }`}
-                >
-                  <span className="font-medium tabular-nums text-foreground">P{page.pageNum}</span>
-                  <span className="text-muted-foreground">{page.side === "front" ? "正面" : "反面"}</span>
-                  {state === "recognizing" && (
-                    <span
-                      className={`mt-0.5 ${
-                        page.studentId ? "text-success-foreground" : "text-warning-foreground"
-                      }`}
-                    >
-                      {page.studentId || "识别中"}
-                    </span>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-
-          <Button variant="outline" block icon={<Square size={16} />} onClick={standby ? requestStandbyEnd : cancelScan}>
-            {standby ? "结束" : "停止扫描"}
-          </Button>
           {standby && (
             <p className="m-0 text-xs text-muted-foreground">
-              扫描仪会一直等着。这一班扫完后，放上下一班答题卡就会接着扫。点「结束」停止，已扫完的各班可以到扫描后处理里一起核对。
+              扫描仪会一直等着。这一班扫完后，放上下一班答题卡就会接着扫。点「结束」停止。
             </p>
           )}
+
+          {/* 主监控区：左数据表 + 右实时预览 */}
+          <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1.2fr)_minmax(320px,0.9fr)]">
+            <Card className="flex min-w-0 flex-col">
+              <CardHeader className="flex flex-row items-center justify-between gap-2 py-3">
+                <CardTitle className="text-sm">实时识别记录</CardTitle>
+                <span className="text-xs tabular-nums text-muted-foreground">
+                  {liveSheets.length} 份 · {pages.length} 页
+                </span>
+              </CardHeader>
+              <CardContent className="pt-0">
+                {liveSheets.length === 0 ? (
+                  <div className="flex min-h-[260px] flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
+                    <Spinner size={20} />
+                    <span>等待进纸扫描…</span>
+                  </div>
+                ) : (
+                  <TableWrap className="max-h-[480px] overflow-auto rounded-md border border-border-subtle">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead numeric>序号</TableHead>
+                          <TableHead>考号</TableHead>
+                          <TableHead>客观题 / 得分</TableHead>
+                          <TableHead>状态</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {liveSheets.slice().reverse().map((sheet) => {
+                          const isSelected = activeSheet?.paperIndex === sheet.paperIndex;
+                          return (
+                            <TableRow
+                              key={sheet.paperIndex}
+                              clickable
+                              className={isSelected ? "bg-primary/5" : undefined}
+                              onClick={() => setSelectedSheetNum(sheet.paperIndex)}
+                            >
+                              <TableCell numeric className="tabular-nums font-medium">
+                                #{sheet.paperIndex}
+                              </TableCell>
+                              <TableCell className={sheet.studentId ? "font-mono text-xs" : "text-xs text-muted-foreground"}>
+                                {sheet.studentId || (sheet.status === "pending" ? "识别中…" : "未识别")}
+                              </TableCell>
+                              <TableCell className="max-w-[240px]">
+                                <div className="flex flex-col gap-0.5">
+                                  {sheet.totalScore !== null && sheet.maxScore !== null && (
+                                    <span className="text-xs font-medium tabular-nums text-foreground">
+                                      {sheet.totalScore} / {sheet.maxScore} 分
+                                    </span>
+                                  )}
+                                  {sheet.objectiveText ? (
+                                    <span
+                                      className="truncate font-mono text-[11px] text-muted-foreground"
+                                      title={sheet.objectiveFullText}
+                                    >
+                                      {sheet.objectiveText}
+                                    </span>
+                                  ) : (
+                                    <span className="text-xs text-muted-foreground">
+                                      {sheet.status === "pending" ? "等待识别…" : "—"}
+                                    </span>
+                                  )}
+                                </div>
+                              </TableCell>
+                              <TableCell>
+                                {sheet.status === "pending" && <Badge tone="neutral">识别中</Badge>}
+                                {sheet.status === "done" && <Badge tone="success" dot>已识别</Badge>}
+                                {sheet.status === "review" && <Badge tone="warning" dot>待复核</Badge>}
+                                {sheet.status === "failed" && <Badge tone="danger" dot>异常</Badge>}
+                              </TableCell>
+                            </TableRow>
+                          );
+                        })}
+                      </TableBody>
+                    </Table>
+                  </TableWrap>
+                )}
+              </CardContent>
+            </Card>
+
+            {renderLivePreviewCard(activeSheet)}
+          </div>
         </div>
       )}
 
-      {/* 已完成的批次与中断后保留的部分结果共用查看、订正和显式保存入口。 */}
+      {/* 已完成的批次与中断后保留的部分结果：停留在监控页，保留实时预览、汇总与显式操作入口。 */}
       {(state === "done" || state === "partial") && (
         <div className="flex flex-col gap-3">
-          <div className={`flex items-center gap-2 rounded-md border px-3 py-3 text-sm ${state === "partial" ? "border-warning-border bg-warning-soft text-warning-foreground" : "border-success-border bg-success-soft text-success-foreground"}`}>
+          <div className={`flex flex-wrap items-center gap-2 rounded-md border px-3 py-3 text-sm ${state === "partial" ? "border-warning-border bg-warning-soft text-warning-foreground" : "border-success-border bg-success-soft text-success-foreground"}`}>
             {state === "partial" ? <AlertTriangle size={20} className="shrink-0" /> : <Check size={20} className="shrink-0" />}
-            <span>
+            <span className="min-w-0 flex-1">
               {state === "partial" ? pages.length > 0 ? `扫描中断，已保留 ${pages.length} 页` : "扫描中断，保留页面待确认" : "扫描完成"} — {resultsBusy ? "正在汇总…" : `${studentResults.length} 份成功，${failures.length} 份失败`}
             </span>
+            <div className="flex flex-wrap items-center gap-1.5 text-xs tabular-nums">
+              {participantCount > 0 && <Badge tone="neutral">应考 {participantCount}</Badge>}
+              {scannerMode === "remote" && liveStats.totalUploadJobs > 0 && (
+                <Badge tone="accent">
+                  上传 {liveStats.uploadedCount}/{liveStats.totalUploadJobs}
+                  {liveStats.uploadingCount > 0 ? "（进行中）" : ""}
+                </Badge>
+              )}
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <Button variant="primary" disabled={resultsBusy || !studentResults.some(r => scannerMode === "remote" ? !uploadJobs[r.groupId] : !r.saved)} onClick={() => void saveSuccessful()}>
-              {scannerMode === "remote" ? "保存成功部分到服务器" : "保存成功部分"}
+            {(scannerMode === "remote" || !isRemoteSelectedExam) && (
+              <Button variant="primary" disabled={resultsBusy || !studentResults.some(r => scannerMode === "remote" ? !uploadJobs[r.groupId] : !r.saved)} onClick={() => void saveSuccessful()}>
+                {scannerMode === "remote" ? "保存成功部分到服务器" : "保存成功部分"}
+              </Button>
+            )}
+            <Button variant="outline" disabled={resultsBusy} icon={<Play size={14} />} onClick={continueScan}>
+              继续扫描
             </Button>
-            <Button variant="outline" disabled={resultsBusy} onClick={() => void fetchCombinedResults(sessionId)}>刷新汇总</Button>
+            {onOpenPostprocess && (
+              <Button variant="outline" disabled={resultsBusy} icon={<ClipboardCheck size={14} />} onClick={onOpenPostprocess}>
+                进入后处理{postprocessBatchCount > 0 ? ` (${postprocessBatchCount})` : ""}
+              </Button>
+            )}
+            <Button variant="outline" disabled={resultsBusy} onClick={() => void fetchCombinedResults(sessionId, true)}>刷新汇总</Button>
+            <Button variant="ghost" disabled={resultsBusy} icon={<RefreshCw size={14} />} onClick={reset}>
+              开始新扫描
+            </Button>
           </div>
+          {isRemoteSelectedExam && scannerMode !== "remote" && (
+            <p role="status" className="m-0 rounded-md border border-warning-border bg-warning-soft px-3 py-2 text-xs text-warning-foreground">
+              当前已选远端考试，本地存储仅作暂存预览，不会写入本机考试成绩；如需入库请切换为「上传服务器」。
+            </p>
+          )}
           {resultMessage && <p role="status" className="text-sm text-muted-foreground">{resultMessage}</p>}
           {errorMessage && <p role="alert" className="text-sm text-destructive-fg">{errorMessage}</p>}
           {(reviewCards.length > 0 || failures.some(f => f.conflicts?.length)) && <ScannerConflictCards
             cards={uniqueScanConflictCards([...reviewCards, ...failures.flatMap(f => f.conflicts ?? [])])}
+            previewOnly={isRemoteSelectedExam || scannerMode === "remote"}
             examId={sessionExamId}
-            onChanged={() => fetchCombinedResults(sessionId)} />}
+            onChanged={() => fetchCombinedResults(sessionId, true)} />}
           {failures.length > 0 && (
             <div className="flex flex-col gap-3 rounded-md border border-warning-border bg-warning-soft p-3">
               <strong>以下答题卡未保存</strong>
@@ -1425,7 +2087,7 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
                   <span className="text-sm">{failure.studentId || "未识别学号"} · {failure.pages.map(p => `第 ${p.pageNum} 张${p.side === "front" ? "正面" : "背面"}`).join("、")}：{failure.message}</span>
                   {!failure.conflicts?.length && <div className="flex flex-wrap items-center gap-2">
                     <Button variant="outline" size="sm" onClick={() => setActiveFailure(failure)}>查看失败卡</Button>
-                    <CardCorrectionButton disabled={resultsBusy} url={`/api/scanner/session/${sessionId}/groups/${failure.groupId}/correction`} onSaved={() => fetchCombinedResults(sessionId)} />
+                    <CardCorrectionButton disabled={resultsBusy} draftOnly={isRemoteSelectedExam || scannerMode === "remote"} url={`/api/scanner/session/${sessionId}/groups/${failure.groupId}/correction`} onSaved={() => fetchCombinedResults(sessionId, true)} />
                     {failure.stage !== "saving" && <Input aria-label={`第 ${Number(failure.groupId) + 1} 份答题卡订正学号`} placeholder="订正学号（可选）" value={corrections[failure.groupId] ?? ""} onChange={e => setCorrections(current => ({ ...current, [failure.groupId]: e.target.value }))} disabled={resultsBusy} />}
                     <Button variant="outline" size="sm" disabled={resultsBusy} onClick={() => void retryCard(failure)}>{failure.stage === "saving" ? "重新汇总" : "重新识别此卡"}</Button>
                   </div>}
@@ -1434,155 +2096,183 @@ export function ScannerPanel({ cardId, onScansComplete, onBatchArchived, onScanS
             </div>
           )}
 
-          {/* Combined student result list */}
-          {studentResults.length > 0 ? (
-            <TableWrap className="rounded-lg border border-border-subtle bg-card">
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>学号</TableHead>
-                    <TableHead numeric>页数</TableHead>
-                    <TableHead numeric>总分</TableHead>
-                    <TableHead numeric>客观/主观</TableHead>
-                    <TableHead numeric>待复核</TableHead>
-                    <TableHead>操作</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {studentResults.map((sr, idx) => (
-                    <TableRow key={idx}>
-                      <TableCell className={sr.studentId === "未识别" ? "text-warning-foreground" : ""}>
-                        {sr.studentId}
-                      </TableCell>
-                      <TableCell numeric>{sr.pageCount}</TableCell>
-                      <TableCell numeric>
-                        {sr.totalScore}/{sr.maxScore}
-                      </TableCell>
-                      <TableCell numeric>{sr.objectiveScore}/{sr.objectiveMaxScore} · {sr.subjectiveScore}/{sr.subjectiveMaxScore}</TableCell>
-                      <TableCell numeric>
-                        {sr.needsReviewCount > 0 ? (
-                          <span className="text-warning-foreground">{sr.needsReviewCount}</span>
-                        ) : (
-                          sr.needsReviewCount
-                        )}
-                      </TableCell>
-                      <TableCell>
-                        {!sr.saved && (() => {
-                          // 逐页上传时每页现读本机订正：在途或仍留着可续传的半成品时改分，
-                          // 先传出去的页保留旧识别、后传出去的页带上新识别，服务器会收到半旧半新的一份快照。
-                          const cardId = sessionUploadRef.current?.cardId ?? null;
-                          const block = scannerUploadManager.groupUploadBlock(cardId, sr.groupId, sessionId);
-                          const resumable = block === "partial-pages";
-                          return (
-                            <>
-                              <CardCorrectionButton disabled={resultsBusy || block !== null}
-                                disabledReason={block === "recovery-damaged"
-                                  ? "本机上传记录已损坏，无法确认这卷是否已入库。请先在服务器核对原上传会话，再清除本机记录。"
-                                  : block === "completion-pending"
-                                  ? "这卷的页面已上传，只差提交。现在改分可能与服务器已有记录冲突；请先重试保存或处理冲突卷。"
-                                  : resumable
-                                  ? "这卷还有失败页未传完。现在改分会让服务器收到新旧不一的识别结果；请先重试失败页，或放弃续传后再改。"
-                                  : "这卷正在上传。请等上传完成或取消任务后再改分。"}
-                                url={`/api/scanner/session/${sessionId}/groups/${sr.groupId}/correction`} onSaved={() => {
-                                // 远端模式下本机 saved 不会因上传完成而变化：这一卷已经交给服务器，
-                                // 工作台再改分只留本机，不提示就会静默分歧（与后处理页同一句话）。
-                                if (scannerMode === "remote" && uploadJobs[sr.groupId]) {
-                                  setResultMessage("该卷已随本批上传，本机改动不再重复上传；服务器成绩请走 Web 成绩修改。");
-                                }
-                                void fetchCombinedResults(sessionId);
-                              }}
-                              />
-                              {resumable && cardId && (
-                                <Button variant="ghost" size="sm" onClick={() => {
-                                  if (!window.confirm("放弃续传后，已上传的半成品不再补传，这一卷可以立即整卡改分（改完请整卷重新上传）。服务器上的半成品会话不会写入成绩。确定放弃吗？")) return;
-                                  const result = scannerUploadManager.abandonGroupUpload(cardId, sr.groupId, sessionId);
-                                  if (!result.ok) { setResultMessage(result.message); return; }
-                                  forgetQueuedMarker(sr.groupId);
-                                  setResultMessage("已放弃这一卷的续传，现在可以整卡改分；保存后这一卷会随下一次上传整卷重传。");
-                                }}>
-                                  放弃续传
-                                </Button>
-                              )}
-                              {block === "recovery-damaged" && cardId && (
-                                <Button variant="ghost" size="sm" onClick={() => {
-                                  const remoteSessionId = scannerUploadManager.damagedRecoverySessionId(cardId, sr.groupId, sessionId);
-                                  if (!window.confirm(`本机上传记录已损坏，无法确认这份卷在服务器上是否已经入库${remoteSessionId ? `（原上传会话 ${remoteSessionId}）` : ""}。请先在成绩或异常卷列表里核对；确认没有已保存的成绩后，再清除本机记录并按新会话重新上传。确定已经核对过吗？`)) return;
-                                  const result = scannerUploadManager.discardDamagedRecovery(cardId, sr.groupId, sessionId);
-                                  if (!result.ok) { setResultMessage(result.message); return; }
-                                  forgetQueuedMarker(sr.groupId);
-                                  setResultMessage("已清除损坏记录。请先核对该卷的填涂，再整卷重新上传。");
-                                }}>
-                                  清除损坏记录
-                                </Button>
-                              )}
-                            </>
-                          );
-                        })()}
-                        <span className="mr-2 text-xs text-muted-foreground">{scannerMode === "remote" ? (uploadState.jobs.find(j => j.id === uploadJobs[sr.groupId])?.message || (uploadJobs[sr.groupId] ? "已加入上传队列" : "待上传")) : (sr.saved ? "已保存" : "待保存")}</span>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          icon={<Eye size={14} />}
-                          onClick={() => setActiveStudent(sr)}
+          {/* 汇总表格 + 右侧正反面实时预览 */}
+          <div className={pages.length > 0 ? "grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1.25fr)_minmax(300px,0.85fr)]" : "flex flex-col gap-3"}>
+            <div className="min-w-0">
+              {studentResults.length > 0 ? (
+                <TableWrap className="rounded-lg border border-border-subtle bg-card">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>学号</TableHead>
+                        <TableHead numeric>页数</TableHead>
+                        <TableHead numeric>总分</TableHead>
+                        <TableHead numeric>客观/主观</TableHead>
+                        <TableHead numeric>待复核</TableHead>
+                        <TableHead>操作</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {studentResults.map((sr, idx) => (
+                        <TableRow
+                          key={idx}
+                          clickable={sr.pages.length > 0}
+                          onClick={() => {
+                            const parsedGroup = Number(sr.groupId);
+                            if (Number.isInteger(parsedGroup) && parsedGroup >= 0) {
+                              setSelectedSheetNum(parsedGroup + 1);
+                            } else if (sr.pages[0]?.pageNum) {
+                              setSelectedSheetNum(sr.pages[0].pageNum);
+                            }
+                          }}
                         >
-                          查看
-                        </Button>
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </TableWrap>
-          ) : (
-            <TableWrap className="rounded-lg border border-border-subtle bg-card">
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead numeric>页码</TableHead>
-                    <TableHead>面</TableHead>
-                    <TableHead>学号</TableHead>
-                    <TableHead>状态</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {pages.map((page, idx) => (
-                    <TableRow key={idx}>
-                      <TableCell numeric>{page.pageNum}</TableCell>
-                      <TableCell>{page.side === "front" ? "正面" : "反面"}</TableCell>
-                      <TableCell className={page.studentId ? "" : "text-warning-foreground"}>
-                        {page.studentId || "未识别"}
-                      </TableCell>
-                      <TableCell>
-                        {page.ocrStatus === "done" ? (
-                          <Badge tone="success" dot>
-                            已识别
-                          </Badge>
-                        ) : (
-                          <Badge tone="warning" dot>
-                            待复核
-                          </Badge>
-                        )}
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </TableWrap>
-          )}
-
-          <div className="flex flex-col gap-2">
-            <Button variant="primary" block disabled={resultsBusy} icon={<RefreshCw size={16} />} onClick={reset}>
-              开始新扫描
-            </Button>
-            <Button variant="outline" block disabled={resultsBusy} icon={<Play size={16} />} onClick={continueScan}>
-              继续扫描
-            </Button>
-            <p className="m-0 text-xs text-muted-foreground">
-              继续扫描会在同一张答题卡下再扫一批，已扫结果保留在「扫描后处理」，可一起核对和保存。
-              打开「一直待命」后不用每次再点，放上下一班答题卡就会接着扫。
-            </p>
+                          <TableCell className={sr.studentId === "未识别" ? "text-warning-foreground" : ""}>
+                            {sr.studentId}
+                          </TableCell>
+                          <TableCell numeric>{sr.pageCount}</TableCell>
+                          <TableCell numeric>
+                            {sr.totalScore}/{sr.maxScore}
+                          </TableCell>
+                          <TableCell numeric>{sr.objectiveScore}/{sr.objectiveMaxScore} · {sr.subjectiveScore}/{sr.subjectiveMaxScore}</TableCell>
+                          <TableCell numeric>
+                            {sr.needsReviewCount > 0 ? (
+                              <span className="text-warning-foreground">{sr.needsReviewCount}</span>
+                            ) : (
+                              sr.needsReviewCount
+                            )}
+                          </TableCell>
+                          <TableCell onClick={(e) => e.stopPropagation()}>
+                            {!sr.saved && (() => {
+                              const currentCardId = sessionUploadRef.current?.cardId ?? null;
+                              const block = scannerUploadManager.groupUploadBlock(currentCardId, sr.groupId, sessionId);
+                              const resumable = block === "partial-pages";
+                              return (
+                                <>
+                                  <CardCorrectionButton disabled={resultsBusy || block !== null}
+                                    draftOnly={isRemoteSelectedExam || scannerMode === "remote"}
+                                    disabledReason={block === "recovery-damaged"
+                                      ? "本机上传记录已损坏，无法确认这卷是否已入库。请先在服务器核对原上传会话，再清除本机记录。"
+                                      : block === "completion-pending"
+                                      ? "这卷的页面已上传，只差提交。现在改分可能与服务器已有记录冲突；请先重试保存或处理冲突卷。"
+                                      : resumable
+                                      ? "这卷还有失败页未传完。现在改分会让服务器收到新旧不一的识别结果；请先重试失败页，或放弃续传后再改。"
+                                      : "这卷正在上传。请等上传完成或取消任务后再改分。"}
+                                    url={`/api/scanner/session/${sessionId}/groups/${sr.groupId}/correction`} onSaved={() => {
+                                    if (scannerMode === "remote" && uploadJobs[sr.groupId]) {
+                                      setResultMessage("该卷已随本批上传，本机改动不再重复上传；服务器成绩请走 Web 成绩修改。");
+                                    }
+                                    void fetchCombinedResults(sessionId, true);
+                                  }}
+                                  />
+                                  {resumable && currentCardId && (
+                                    <Button variant="ghost" size="sm" onClick={() => {
+                                      if (!window.confirm("放弃续传后，已上传的半成品不再补传，这一卷可以立即整卡改分（改完请整卷重新上传）。服务器上的半成品会话不会写入成绩。确定放弃吗？")) return;
+                                      const result = scannerUploadManager.abandonGroupUpload(currentCardId, sr.groupId, sessionId);
+                                      if (!result.ok) { setResultMessage(result.message); return; }
+                                      forgetQueuedMarker(sr.groupId);
+                                      setResultMessage("已放弃这一卷的续传，现在可以整卡改分；保存后这一卷会随下一次上传整卷重传。");
+                                    }}>
+                                      放弃续传
+                                    </Button>
+                                  )}
+                                  {block === "recovery-damaged" && currentCardId && (
+                                    <Button variant="ghost" size="sm" onClick={() => {
+                                      const remoteSessionId = scannerUploadManager.damagedRecoverySessionId(currentCardId, sr.groupId, sessionId);
+                                      if (!window.confirm(`本机上传记录已损坏，无法确认这份卷在服务器上是否已经入库${remoteSessionId ? `（原上传会话 ${remoteSessionId}）` : ""}。请先在成绩或异常卷列表里核对；确认没有已保存的成绩后，再清除本机记录并按新会话重新上传。确定已经核对过吗？`)) return;
+                                      const result = scannerUploadManager.discardDamagedRecovery(currentCardId, sr.groupId, sessionId);
+                                      if (!result.ok) { setResultMessage(result.message); return; }
+                                      forgetQueuedMarker(sr.groupId);
+                                      setResultMessage("已清除损坏记录。请先核对该卷的填涂，再整卷重新上传。");
+                                    }}>
+                                      清除损坏记录
+                                    </Button>
+                                  )}
+                                </>
+                              );
+                            })()}
+                            <span className="mr-2 text-xs text-muted-foreground">{scannerMode === "remote" ? (uploadState.jobs.find(j => j.id === uploadJobs[sr.groupId])?.message || (uploadJobs[sr.groupId] ? "已加入上传队列" : "待上传")) : (sr.saved ? "已保存" : "待保存")}</span>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              icon={<Eye size={14} />}
+                              onClick={() => setActiveStudent(sr)}
+                            >
+                              查看
+                            </Button>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </TableWrap>
+              ) : (
+                <TableWrap className="rounded-lg border border-border-subtle bg-card">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead numeric>页码</TableHead>
+                        <TableHead>面</TableHead>
+                        <TableHead>学号</TableHead>
+                        <TableHead>状态</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {pages.map((page, idx) => (
+                        <TableRow
+                          key={page.recordId || idx}
+                          clickable
+                          onClick={() => setSelectedSheetNum(pagePaperIndex(page))}
+                        >
+                          <TableCell numeric>{page.pageNum}</TableCell>
+                          <TableCell>{page.side === "front" ? "正面" : "反面"}</TableCell>
+                          <TableCell className={page.studentId ? "" : "text-warning-foreground"}>
+                            {page.studentId || "未识别"}
+                          </TableCell>
+                          <TableCell>
+                            {page.ocrStatus === "done" ? (
+                              <Badge tone="success" dot>
+                                已识别
+                              </Badge>
+                            ) : page.ocrStatus === "failed" ? (
+                              <Badge tone="danger" dot>
+                                异常
+                              </Badge>
+                            ) : (
+                              <Badge tone="warning" dot>
+                                待复核
+                              </Badge>
+                            )}
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </TableWrap>
+              )}
+            </div>
+            {pages.length > 0 && renderLivePreviewCard(activeSheet)}
           </div>
         </div>
+      )}
+
+      {livePreviewSheet && (
+        <ScanPreviewModal
+          title={`第 ${livePreviewSheet.paperIndex} 份${livePreviewSheet.studentId ? ` · 学号 ${livePreviewSheet.studentId}` : ""}`}
+          subtitle={
+            livePreviewSheet.totalScore !== null && livePreviewSheet.maxScore !== null
+              ? `得分 ${livePreviewSheet.totalScore} / ${livePreviewSheet.maxScore}`
+              : livePreviewSheet.errorText || undefined
+          }
+          pages={livePreviewSheet.pages
+            .filter((p) => Boolean(p.recordId))
+            .map((p) => ({
+              recordId: p.recordId,
+              pageNum: p.pageNum,
+              side: p.side,
+              imageUrl: imageUrl(p.recordId),
+            }))}
+          onClose={() => setLivePreviewSheet(null)}
+        />
       )}
 
       {/* v2.5.6：原「点击上方按钮检测扫描仪」独立提示块已移除——

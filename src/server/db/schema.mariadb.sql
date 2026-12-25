@@ -507,6 +507,8 @@ CREATE TABLE IF NOT EXISTS twain_scan_sessions (
     warnings_json TEXT,
     id          VARCHAR(36) PRIMARY KEY,
     card_id     VARCHAR(20) NOT NULL,
+    exam_id     INT NULL,
+    exam_origin VARCHAR(16) NULL,
     name        VARCHAR(255) NOT NULL DEFAULT '',
     dpi         INT NOT NULL DEFAULT 300,
     duplex      TINYINT NOT NULL DEFAULT 1,
@@ -827,6 +829,7 @@ CREATE INDEX IF NOT EXISTS idx_answer_overrides_exam ON answer_overrides(exam_id
 CREATE INDEX IF NOT EXISTS idx_export_templates_user ON export_templates(user_id, slot);
 CREATE INDEX IF NOT EXISTS idx_ai_providers_user ON ai_providers(user_id, provider_type);
 CREATE INDEX IF NOT EXISTS idx_twain_sessions_card ON twain_scan_sessions(card_id);
+-- v73 adds idx_twain_sessions_exam after upgrading existing session tables.
 CREATE INDEX IF NOT EXISTS idx_twain_records_session ON twain_scan_records(session_id);
 CREATE INDEX IF NOT EXISTS idx_twain_records_card ON twain_scan_records(card_id);
 CREATE INDEX IF NOT EXISTS idx_twain_records_student ON twain_scan_records(student_id);

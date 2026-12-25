@@ -1,21 +1,25 @@
 /// <reference types="vite/client" />
 
-import { useEffect, useMemo, useState } from "react";
-import { Globe, Layers, Search, ClipboardList } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { BookOpenCheck, ClipboardList, FileText, Globe, Layers, Search } from "lucide-react";
 import { useIsMobile } from "../hooks/useMediaQuery";
 import { ServerConfigDialog } from "./ServerConfigDialog";
 import { ServerStatusIndicator } from "./ServerStatusIndicator";
 import { SkinSwitcher } from "./SkinSwitcher";
 import type { CardSummary, ExamGroupFilterItem } from "../../../../shared/types";
 import { fetchJson } from "../auth/api";
+import { readServerUrl } from "../lib/scannerMode";
 import {
   fetchCardsSynced,
-  fetchExamGroupsSynced,
-  fetchExamGroupDetailSynced,
+  fetchExamGroupsSyncedWithSource,
+  fetchExamGroupDetailSyncedWithSource,
+  fetchExamsSyncedWithSource,
   fetchGradesSynced,
   startPolling,
+  type SyncedExam,
+  type SyncSource,
 } from "../lib/scannerSync";
-import type { SyncSource } from "../lib/scannerSync";
+import type { ExamOriginSource } from "../lib/postprocessResume";
 import {
   Badge,
   Button,
@@ -38,41 +42,80 @@ import {
   TableWrap,
 } from "./ui/v2";
 
+export interface SelectedScanTarget {
+  cardId: string;
+  cardTitle?: string;
+  examId?: number | null;
+  /** 审查 P1-1：把考试 ID 与来源绑定，避免远端 ID 误绑本机考试或本机回退 ID 误传远端。 */
+  examSource?: ExamOriginSource | null;
+  examServerUrl?: string;
+  examName?: string;
+  subject?: string;
+  participantCount?: number;
+}
+
 interface Props {
-  onSelectCard: (cardId: string) => void;
+  onSelectCard: (cardId: string, target?: SelectedScanTarget) => void;
   /** v2.5.0: 受控皮肤（由 ScannerApp 下发；未传时不渲染切换器，保持组件独立可用） */
   skin?: string;
   onSkinChange?: (skin: string) => void;
 }
 
-type MainMode = "single" | "group";
+type MainMode = "exam" | "group" | "card";
 
 interface GroupMember {
   examId: number;
   examName: string;
   subject: string;
   cardId: string | null;
+  cardTitle: string | null;
+  participantCount: number;
+  gradedCount: number;
+}
+
+function examStatusBadge(status?: string) {
+  if (status === "closed") return <Badge tone="neutral">已结束</Badge>;
+  if (status === "grading") return <Badge tone="accent">阅卷中</Badge>;
+  return <Badge tone="success">进行中</Badge>;
 }
 
 export function CardSelectPage({ onSelectCard, skin, onSkinChange }: Props) {
   const [cfgOpen, setCfgOpen] = useState(false);
-  const [mainMode, setMainMode] = useState<MainMode>("single");
+  const [mainMode, setMainMode] = useState<MainMode>("exam");
 
-  // ── Card list states ──
+  // ── Exam list states ──
+  const [exams, setExams] = useState<SyncedExam[]>([]);
+  const [examsOrigin, setExamsOrigin] = useState<{ source: ExamOriginSource; serverUrl: string }>({ source: "local", serverUrl: "" });
+  const [examSearch, setExamSearch] = useState("");
+  const [examSubjectFilter, setExamSubjectFilter] = useState("");
+  const [examLoading, setExamLoading] = useState(true);
+  const [grades, setGrades] = useState<Array<{ id: number; name: string }>>([]);
+  const [gradeId, setGradeId] = useState("");
+
+  // ── Card list states (secondary fallback mode) ──
   const [cards, setCards] = useState<CardSummary[]>([]);
   const [search, setSearch] = useState("");
   const [subjectFilter, setSubjectFilter] = useState("");
-  const [loading, setLoading] = useState(true);
-  const [grades, setGrades] = useState<Array<{ id: number; name: string }>>([]);
-  const [gradeId, setGradeId] = useState("");
+  const [loading, setLoading] = useState(false);
 
   // ── Group states ──
   const [groups, setGroups] = useState<ExamGroupFilterItem[]>([]);
   const [groupSearch, setGroupSearch] = useState("");
   const [groupLoading, setGroupLoading] = useState(false);
   const [expandedGroupId, setExpandedGroupId] = useState<number | null>(null);
+  const expandedGroupIdRef = useRef<number | null>(null);
+  expandedGroupIdRef.current = expandedGroupId;
+  const groupDetailReqRef = useRef(0);
   const [groupMembers, setGroupMembers] = useState<GroupMember[]>([]);
+  const [groupMembersOrigin, setGroupMembersOrigin] = useState<{ source: ExamOriginSource; serverUrl: string }>({ source: "local", serverUrl: "" });
+  const [membersFailed, setMembersFailed] = useState(false);
   const [membersLoading, setMembersLoading] = useState(false);
+  // 审查 P1-3 + P2-2：为单场考试、答题卡、大考与年级列表增加请求代次校验，防止切服后旧请求晚到污染列表与来源。
+  const examsReqRef = useRef(0);
+  const cardsReqRef = useRef(0);
+  const groupsReqRef = useRef(0);
+  const gradesReqRef = useRef(0);
+  const lastServerUrlRef = useRef(readServerUrl().trim().replace(/\/+$/, ""));
 
   const [syncSource, setSyncSource] = useState<SyncSource | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
@@ -83,56 +126,114 @@ export function CardSelectPage({ onSelectCard, skin, onSkinChange }: Props) {
   }
 
   // ── Load helpers (silent=false 为首次加载带 Spinner，silent=true 为后台静默刷新) ──
+  const loadExams = async (opts?: { silent?: boolean }) => {
+    const reqId = ++examsReqRef.current;
+    const silent = !!opts?.silent;
+    if (!silent) setExamLoading(true);
+    try {
+      const { data, source, serverUrl } = await fetchExamsSyncedWithSource();
+      if (reqId !== examsReqRef.current) return;
+      setExams(Array.isArray(data) ? data : []);
+      setExamsOrigin({
+        source: source === "remote" ? "remote" : "local",
+        serverUrl: source === "remote" ? serverUrl : "",
+      });
+      setSyncSource(source);
+      if (!silent) setSyncError(null);
+    } catch (e: any) {
+      if (reqId !== examsReqRef.current) return;
+      if (isAuthError(e)) {
+        setSyncError(e.message || "同步失败：API Key 无效或无权限，请检查服务器配置");
+      } else if (e?.status === 404 && !silent) {
+        setSyncError("远端服务器未启用扫描客户端同步接口，仅显示本机数据");
+        try {
+          const localData = await fetchJson<SyncedExam[]>("/api/exams?limit=200");
+          if (reqId !== examsReqRef.current) return;
+          setExams(Array.isArray(localData) ? localData : []);
+          setExamsOrigin({ source: "local", serverUrl: "" });
+          setSyncSource("local");
+        } catch {
+          if (reqId !== examsReqRef.current) return;
+          setExams([]);
+        }
+      } else if (!silent) setExams([]);
+    } finally {
+      if (reqId === examsReqRef.current) setExamLoading(false);
+    }
+  };
+
   const loadCards = async (opts?: { silent?: boolean }) => {
+    const reqId = ++cardsReqRef.current;
     const silent = !!opts?.silent;
     if (!silent) setLoading(true);
     try {
       const { data, source } = await fetchCardsSynced();
+      if (reqId !== cardsReqRef.current) return;
       setCards(Array.isArray(data as unknown as CardSummary[]) ? (data as unknown as CardSummary[]) : []);
-      setSyncSource(source);
+      setSyncSource((prev) => prev ?? source);
       if (!silent) setSyncError(null);
     } catch (e: any) {
+      if (reqId !== cardsReqRef.current) return;
       if (isAuthError(e)) {
         setSyncError(e.message || "同步失败：API Key 无效或无权限，请检查服务器配置");
       } else if (e?.status === 404 && !silent) {
-        // 列表接口 404 = 服务端未启用 scannerClientApi / 旧版服务器：
-        // 不再静默清空，明确提示并回退本机数据
         setSyncError("远端服务器未启用扫描客户端同步接口，仅显示本机数据");
         const localData = await fetchJson<any[]>("/api/cards?limit=500");
+        if (reqId !== cardsReqRef.current) return;
         setCards(Array.isArray(localData) ? localData : []);
         setSyncSource("local");
       } else if (!silent) setCards([]);
     } finally {
-      if (!silent) setLoading(false);
+      if (reqId === cardsReqRef.current) setLoading(false);
     }
   };
 
+  // 组 ID 只在各自数据库内唯一。列表换源时，旧详情和在途请求一起失效。
+  const groupBaseRef = useRef("");
+  function replaceGroups(data: ExamGroupFilterItem[], base: string) {
+    if (base !== groupBaseRef.current || !data.some(group => group.id === expandedGroupIdRef.current)) {
+      groupDetailReqRef.current++;
+      setExpandedGroupId(null);
+      setGroupMembers([]);
+      setMembersLoading(false);
+    }
+    groupBaseRef.current = base;
+    setGroups(data);
+  }
+
   const loadGroups = async (opts?: { silent?: boolean }) => {
+    const reqId = ++groupsReqRef.current;
     const silent = !!opts?.silent;
     if (!silent) setGroupLoading(true);
     try {
-      const data = await fetchExamGroupsSynced();
-      setGroups(Array.isArray(data as unknown as ExamGroupFilterItem[]) ? (data as unknown as ExamGroupFilterItem[]) : []);
+      const { data, serverUrl } = await fetchExamGroupsSyncedWithSource();
+      if (reqId !== groupsReqRef.current) return;
+      replaceGroups(Array.isArray(data) ? data : [], serverUrl);
       if (!silent) setSyncError(null);
     } catch (e: any) {
+      if (reqId !== groupsReqRef.current) return;
       if (isAuthError(e)) {
         setSyncError(e.message || "同步失败：API Key 无效或无权限，请检查服务器配置");
       } else if (e?.status === 404 && !silent) {
         setSyncError("远端服务器未启用扫描客户端同步接口，仅显示本机数据");
         const localData = await fetchJson<any[]>("/api/exam-groups");
-        setGroups(Array.isArray(localData) ? localData : []);
-      } else if (!silent) setGroups([]);
+        if (reqId !== groupsReqRef.current) return;
+        replaceGroups(Array.isArray(localData) ? localData : [], "");
+      } else if (!silent) replaceGroups([], "");
     } finally {
-      if (!silent) setGroupLoading(false);
+      if (reqId === groupsReqRef.current) setGroupLoading(false);
     }
   };
 
   const loadGrades = async (opts?: { silent?: boolean }) => {
+    const reqId = ++gradesReqRef.current;
     try {
       const d = await fetchGradesSynced();
+      if (reqId !== gradesReqRef.current) return;
       setGrades(Array.isArray(d) ? d : []);
       if (!opts?.silent) setSyncError(null);
     } catch (e: any) {
+      if (reqId !== gradesReqRef.current) return;
       if (isAuthError(e)) {
         setSyncError(e.message || "同步失败：API Key 无效或无权限，请检查服务器配置");
       } else if (!opts?.silent) setGrades([]);
@@ -140,58 +241,155 @@ export function CardSelectPage({ onSelectCard, skin, onSkinChange }: Props) {
   };
 
   const loadExpandedGroup = async (groupId: number, opts?: { silent?: boolean }) => {
-    if (!opts?.silent) setMembersLoading(true);
+    const reqId = ++groupDetailReqRef.current;
+    if (!opts?.silent) {
+      setMembersFailed(false);
+      setMembersLoading(true);
+      setGroupMembers([]);
+    }
     try {
-      const data: any = await fetchExamGroupDetailSynced(groupId);
+      const { data, source, serverUrl } = await fetchExamGroupDetailSyncedWithSource(groupId, groupBaseRef.current);
+      // 审查 P2-11 + P1-3：快速切换展开的大考组或切服后晚到响应，只接受当前展开组且最新一次请求的数据，并使用发起时的 serverUrl。
+      if (reqId !== groupDetailReqRef.current || expandedGroupIdRef.current !== groupId) return;
       const members: GroupMember[] = (data.members || []).map((m: any) => ({
         examId: m.examId ?? m.exam_id,
         examName: m.examName ?? m.exam_name ?? `考试${m.examId ?? m.exam_id}`,
         subject: m.subject ?? "",
         cardId: m.cardId ?? m.card_id ?? null,
+        cardTitle: m.cardTitle ?? m.card_title ?? null,
+        participantCount: Number(m.participantCount ?? m.participant_count ?? 0) || 0,
+        gradedCount: Number(m.gradedCount ?? m.graded_count ?? 0) || 0,
       }));
+      setGroupMembersOrigin({
+        source: source === "remote" ? "remote" : "local",
+        serverUrl: source === "remote" ? serverUrl : "",
+      });
+      setMembersFailed(false);
       setGroupMembers(members);
     } catch {
-      if (!opts?.silent) setGroupMembers([]);
+      if (reqId !== groupDetailReqRef.current || expandedGroupIdRef.current !== groupId) return;
+      if (!opts?.silent) {
+        setGroupMembers([]);
+        setMembersFailed(true);
+      }
     } finally {
-      if (!opts?.silent) setMembersLoading(false);
+      // 审查 P2-7：静默刷新抢占为最新请求并结束时同样要清掉 loading，避免首次非静默请求的加载态永久卡住。
+      if (reqId === groupDetailReqRef.current) setMembersLoading(false);
     }
+  };
+
+  const reloadAllAfterServerChange = () => {
+    const nextUrl = readServerUrl().trim().replace(/\/+$/, "");
+    lastServerUrlRef.current = nextUrl;
+    examsReqRef.current += 1;
+    cardsReqRef.current += 1;
+    groupsReqRef.current += 1;
+    gradesReqRef.current += 1;
+    groupDetailReqRef.current += 1;
+    // 审查 P2-2：切服立即清空旧服务器的全部列表、来源与大考展开状态，避免新服返回 401 时界面残留旧服数据。
+    setExams([]);
+    setExamsOrigin({ source: "local", serverUrl: "" });
+    setCards([]);
+    setGroups([]);
+    setGrades([]);
+    setSyncSource(null);
+    setExamSubjectFilter("");
+    setGradeId("");
+    setSubjectFilter("");
+    setExpandedGroupId(null);
+    setGroupMembers([]);
+    setGroupMembersOrigin({ source: "local", serverUrl: "" });
+    setMembersLoading(false);
+    setSyncError(null);
+    void loadExams();
+    void loadGroups();
+    void loadGrades();
+    void loadCards({ silent: true });
   };
 
   // ── Initial load ──
   useEffect(() => {
-    void loadCards();
+    void loadExams();
     void loadGroups();
     void loadGrades();
+    void loadCards({ silent: true });
   }, []);
 
   // 30s polling + visibilitychange 静默刷新（不触发 Spinner，不遮列表）
   useEffect(() => {
-    return startPolling({
+    const onStorage = () => {
+      const cur = readServerUrl().trim().replace(/\/+$/, "");
+      if (cur !== lastServerUrlRef.current) reloadAllAfterServerChange();
+    };
+    window.addEventListener("storage", onStorage);
+    const stopPoll = startPolling({
       intervalMs: 30000,
       onUpdate: () => {
-        void loadCards({ silent: true });
+        const cur = readServerUrl().trim().replace(/\/+$/, "");
+        if (cur !== lastServerUrlRef.current) {
+          reloadAllAfterServerChange();
+          return;
+        }
+        void loadExams({ silent: true });
         void loadGroups({ silent: true });
         void loadGrades({ silent: true });
+        void loadCards({ silent: true });
         if (expandedGroupId != null) void loadExpandedGroup(expandedGroupId, { silent: true });
       },
     });
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      stopPoll();
+    };
   }, [expandedGroupId]);
 
   // ── Load group members on expand (remote-first) ──
   useEffect(() => {
     if (expandedGroupId == null) {
+      groupDetailReqRef.current += 1;
       setGroupMembers([]);
+      setMembersLoading(false);
       return;
     }
     void loadExpandedGroup(expandedGroupId);
   }, [expandedGroupId]);
 
-  // ── Extract subjects from cards ──
-  const subjects = useMemo(() => {
+  // ── Extract subjects from exams / cards ──
+  const examSubjects = useMemo(() => {
+    const set = new Set<string>();
+    for (const e of exams) if (e.subject) set.add(e.subject);
+    return Array.from(set).sort();
+  }, [exams]);
+
+  const cardSubjects = useMemo(() => {
     const set = new Set<string>();
     for (const c of cards) if (c.subjectLabel) set.add(c.subjectLabel);
     return Array.from(set).sort();
   }, [cards]);
+
+  // ── Filter exams ──
+  const filteredExams = useMemo(() => {
+    let list = exams;
+    const q = examSearch.trim().toLowerCase();
+    if (q) {
+      list = list.filter(
+        (e) =>
+          (e.name || "").toLowerCase().includes(q) ||
+          (e.subject || "").toLowerCase().includes(q) ||
+          (e.card_title || "").toLowerCase().includes(q) ||
+          (e.grade_name || "").toLowerCase().includes(q) ||
+          (e.class_name || "").toLowerCase().includes(q)
+      );
+    }
+    if (examSubjectFilter) {
+      list = list.filter((e) => e.subject === examSubjectFilter);
+    }
+    if (gradeId) {
+      const targetGrade = Number(gradeId);
+      list = list.filter((e) => Number(e.grade_id) === targetGrade);
+    }
+    return list;
+  }, [exams, examSearch, examSubjectFilter, gradeId]);
 
   // ── Filter cards ──
   const filteredCards = useMemo(() => {
@@ -220,7 +418,19 @@ export function CardSelectPage({ onSelectCard, skin, onSkinChange }: Props) {
     );
   }, [groups, groupSearch]);
 
-  const showSingleGroup = true;
+  const handleSelectExam = (exam: SyncedExam) => {
+    if (!exam.card_id) return;
+    onSelectCard(exam.card_id, {
+      cardId: exam.card_id,
+      cardTitle: exam.card_title || exam.name,
+      examId: exam.id,
+      examSource: examsOrigin.source,
+      examServerUrl: examsOrigin.serverUrl,
+      examName: exam.name,
+      subject: exam.subject,
+      participantCount: Number(exam.participant_count ?? 0) || 0,
+    });
+  };
 
   return (
     <main className="flex h-[100dvh] w-full flex-col overflow-hidden bg-background text-foreground">
@@ -233,7 +443,7 @@ export function CardSelectPage({ onSelectCard, skin, onSkinChange }: Props) {
               答题卡扫描端
             </h1>
             <p className="m-0 mt-0.5 text-xs text-muted-foreground">
-              选择答题卡或大考组，进入扫描工作台
+              选择考试进入扫描工作台
             </p>
           </div>
           {skin !== undefined && onSkinChange && (
@@ -248,7 +458,12 @@ export function CardSelectPage({ onSelectCard, skin, onSkinChange }: Props) {
                 <Globe size={16} />
               </Button>
               <SkinSwitcher skin={skin} onSkinChange={onSkinChange} />
-              <ServerConfigDialog mode="dialog" open={cfgOpen} onOpenChange={setCfgOpen} />
+              <ServerConfigDialog
+                mode="dialog"
+                open={cfgOpen}
+                onOpenChange={setCfgOpen}
+                onSaved={reloadAllAfterServerChange}
+              />
             </div>
           )}
         </header>
@@ -261,13 +476,17 @@ export function CardSelectPage({ onSelectCard, skin, onSkinChange }: Props) {
           )}
           {/* ── Filter header ── */}
           <div className="shrink-0 px-8 pt-6">
-            <div className="flex items-end justify-between gap-4">
+            <div className="flex flex-wrap items-end justify-between gap-4">
               <div>
-                <h2 className="m-0 mb-1 text-lg font-semibold">选择答题卡</h2>
+                <h2 className="m-0 mb-1 text-lg font-semibold">
+                  {mainMode === "card" ? "选择答题卡" : "选择考试"}
+                </h2>
                 <p className="m-0 text-sm text-muted-foreground">
-                  {mainMode === "single"
-                    ? "按科目筛选答题卡，点击进入扫描"
-                    : "选择大考组，展开后选择其中一场考试的答题卡"}
+                  {mainMode === "exam"
+                    ? "点击已绑定答题卡的考试进入扫描"
+                    : mainMode === "group"
+                      ? "展开大考组选择对应学科考试"
+                      : "按答题卡进入扫描"}
                 </p>
               </div>
               <SegmentedControl
@@ -276,84 +495,143 @@ export function CardSelectPage({ onSelectCard, skin, onSkinChange }: Props) {
                 onValueChange={(m) => {
                   setMainMode(m);
                   setExpandedGroupId(null);
+                  if (m === "card" && cards.length === 0) void loadCards();
                 }}
                 items={[
-                  { value: "single", label: "单科", icon: <ClipboardList size={14} /> },
+                  { value: "exam", label: "单场考试", icon: <BookOpenCheck size={14} /> },
                   { value: "group", label: "大考", icon: <Layers size={14} /> },
+                  { value: "card", label: "答题卡", icon: <FileText size={14} /> },
                 ]}
               />
             </div>
 
             {/* ── Filters ── */}
-            {showSingleGroup && (
-              <div className="mb-5 mt-4 flex flex-wrap items-end gap-3">
-                {/* Search bar */}
-                <div className="flex flex-col gap-1">
-                  <span className="text-xs font-medium text-muted-foreground">搜索</span>
-                  <div className="relative">
-                    <Search
-                      size={14}
-                      className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
-                    />
-                    <Input
-                      type="search"
-                      className="w-56 pl-8"
-                      placeholder={mainMode === "single" ? "搜索答题卡 ID 或名称..." : "搜索大考名称..."}
-                      value={mainMode === "single" ? search : groupSearch}
-                      onChange={(e) =>
-                        mainMode === "single" ? setSearch(e.target.value) : setGroupSearch(e.target.value)
-                      }
-                    />
-                  </div>
+            <div className="mb-5 mt-4 flex flex-wrap items-end gap-3">
+              <div className="flex flex-col gap-1">
+                <span className="text-xs font-medium text-muted-foreground">搜索</span>
+                <div className="relative">
+                  <Search
+                    size={14}
+                    className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
+                  />
+                  <Input
+                    type="search"
+                    className="w-60 pl-8"
+                    placeholder={
+                      mainMode === "exam"
+                        ? "搜索考试名称、学科或答题卡..."
+                        : mainMode === "group"
+                          ? "搜索大考名称..."
+                          : "搜索答题卡 ID 或名称..."
+                    }
+                    value={mainMode === "exam" ? examSearch : mainMode === "group" ? groupSearch : search}
+                    onChange={(e) => {
+                      if (mainMode === "exam") setExamSearch(e.target.value);
+                      else if (mainMode === "group") setGroupSearch(e.target.value);
+                      else setSearch(e.target.value);
+                    }}
+                  />
                 </div>
-
-                {mainMode === "single" && (
-                  <div className="flex flex-col gap-1">
-                    <span className="text-xs font-medium text-muted-foreground">学科</span>
-                    <Select value={subjectFilter || "__all__"} onValueChange={(v) => setSubjectFilter(v === "__all__" ? "" : v)}>
-                      <SelectTrigger className="w-40">
-                        <SelectValue placeholder="全部学科" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="__all__">全部学科</SelectItem>
-                        {subjects.map((s) => (
-                          <SelectItem key={s} value={s}>
-                            {s}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                )}
-
-                {(mainMode === "single" && filteredCards.length > 0) ||
-                (mainMode === "group" && filteredGroups.length > 0) ? (
-                  <span className="self-end pb-2 text-sm text-muted-foreground">
-                    共 {mainMode === "single" ? filteredCards.length : filteredGroups.length}{" "}
-                    {mainMode === "single" ? "张答题卡" : "个大考"}
-                  </span>
-                ) : null}
               </div>
-            )}
+
+              {mainMode === "exam" && grades.length > 0 && (
+                <div className="flex flex-col gap-1">
+                  <span className="text-xs font-medium text-muted-foreground">年级</span>
+                  <Select value={gradeId || "__all__"} onValueChange={(v) => setGradeId(v === "__all__" ? "" : v)}>
+                    <SelectTrigger className="w-36">
+                      <SelectValue placeholder="全部年级" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__all__">全部年级</SelectItem>
+                      {grades.map((g) => (
+                        <SelectItem key={g.id} value={String(g.id)}>
+                          {g.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
+
+              {mainMode === "exam" && (
+                <div className="flex flex-col gap-1">
+                  <span className="text-xs font-medium text-muted-foreground">学科</span>
+                  <Select
+                    value={examSubjectFilter || "__all__"}
+                    onValueChange={(v) => setExamSubjectFilter(v === "__all__" ? "" : v)}
+                  >
+                    <SelectTrigger className="w-36">
+                      <SelectValue placeholder="全部学科" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__all__">全部学科</SelectItem>
+                      {examSubjects.map((s) => (
+                        <SelectItem key={s} value={s}>
+                          {s}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
+
+              {mainMode === "card" && (
+                <div className="flex flex-col gap-1">
+                  <span className="text-xs font-medium text-muted-foreground">学科</span>
+                  <Select
+                    value={subjectFilter || "__all__"}
+                    onValueChange={(v) => setSubjectFilter(v === "__all__" ? "" : v)}
+                  >
+                    <SelectTrigger className="w-40">
+                      <SelectValue placeholder="全部学科" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__all__">全部学科</SelectItem>
+                      {cardSubjects.map((s) => (
+                        <SelectItem key={s} value={s}>
+                          {s}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
+
+              {mainMode === "exam" && filteredExams.length > 0 && (
+                <span className="self-end pb-2 text-sm text-muted-foreground">
+                  共 {filteredExams.length} 场考试
+                </span>
+              )}
+              {mainMode === "group" && filteredGroups.length > 0 && (
+                <span className="self-end pb-2 text-sm text-muted-foreground">
+                  共 {filteredGroups.length} 个大考
+                </span>
+              )}
+              {mainMode === "card" && filteredCards.length > 0 && (
+                <span className="self-end pb-2 text-sm text-muted-foreground">
+                  共 {filteredCards.length} 张答题卡
+                </span>
+              )}
+            </div>
           </div>
 
           {/* ── Scrollable content ── */}
           <div className="min-h-0 flex-1 overflow-auto px-8 pb-6">
-            {/* ── Single: card list ── */}
-            {mainMode === "single" && !loading && filteredCards.length === 0 && (
+            {/* ── Exam list (default) ── */}
+            {mainMode === "exam" && !examLoading && filteredExams.length === 0 && (
               <EmptyState
-                icon={<ClipboardList size={40} />}
-                title={cards.length === 0 ? "暂无答题卡" : "没有匹配的答题卡"}
-                description={cards.length === 0 ? "请在「设计」中创建" : undefined}
+                icon={<BookOpenCheck size={40} />}
+                title={exams.length === 0 ? "暂无考试" : "没有匹配的考试"}
+                description={exams.length === 0 ? "请在「考试管理」中创建考试并绑定答题卡" : undefined}
               />
             )}
-            {mainMode === "single" && !loading && filteredCards.length > 0 && (
-              <CardListTable cards={filteredCards} onSelect={onSelectCard} />
+            {mainMode === "exam" && !examLoading && filteredExams.length > 0 && (
+              <ExamListTable exams={filteredExams} onSelect={handleSelectExam} />
             )}
-            {mainMode === "single" && loading && (
+            {mainMode === "exam" && examLoading && (
               <div className="flex flex-col items-center justify-center gap-3 py-16 text-muted-foreground">
                 <Spinner size={24} />
-                <span className="text-sm">正在加载答题卡...</span>
+                <span className="text-sm">正在加载考试列表...</span>
               </div>
             )}
 
@@ -372,13 +650,57 @@ export function CardSelectPage({ onSelectCard, skin, onSkinChange }: Props) {
                 onToggleExpand={(id) => setExpandedGroupId(expandedGroupId === id ? null : id)}
                 groupMembers={groupMembers}
                 membersLoading={membersLoading}
-                onSelectCard={onSelectCard}
+                membersFailed={membersFailed}
+                onSelectMember={(m) => {
+                  if (!m.cardId) return;
+                  onSelectCard(m.cardId, {
+                    cardId: m.cardId,
+                    cardTitle: m.cardTitle || m.examName,
+                    examId: m.examId,
+                    examSource: groupMembersOrigin.source,
+                    examServerUrl: groupMembersOrigin.serverUrl,
+                    examName: m.examName,
+                    subject: m.subject,
+                    participantCount: m.participantCount,
+                  });
+                }}
               />
             )}
             {mainMode === "group" && groupLoading && (
               <div className="flex flex-col items-center justify-center gap-3 py-16 text-muted-foreground">
                 <Spinner size={24} />
                 <span className="text-sm">正在加载大考组...</span>
+              </div>
+            )}
+
+            {/* ── Card fallback list ── */}
+            {mainMode === "card" && !loading && filteredCards.length === 0 && (
+              <EmptyState
+                icon={<ClipboardList size={40} />}
+                title={cards.length === 0 ? "暂无答题卡" : "没有匹配的答题卡"}
+                description={cards.length === 0 ? "请在「设计」中创建" : undefined}
+              />
+            )}
+            {mainMode === "card" && !loading && filteredCards.length > 0 && (
+              <CardListTable
+                cards={filteredCards}
+                onSelect={(cardId) => {
+                  const found = cards.find((c) => c.id === cardId);
+                  onSelectCard(cardId, {
+                    cardId,
+                    cardTitle: found?.title || cardId,
+                    examId: null,
+                    examName: "",
+                    subject: found?.subjectLabel || "",
+                    participantCount: 0,
+                  });
+                }}
+              />
+            )}
+            {mainMode === "card" && loading && (
+              <div className="flex flex-col items-center justify-center gap-3 py-16 text-muted-foreground">
+                <Spinner size={24} />
+                <span className="text-sm">正在加载答题卡...</span>
               </div>
             )}
           </div>
@@ -399,6 +721,135 @@ export function CardSelectPage({ onSelectCard, skin, onSkinChange }: Props) {
         </footer>
       </section>
     </main>
+  );
+}
+
+// ── Exam list table ──
+function ExamListTable({
+  exams,
+  onSelect,
+}: {
+  exams: SyncedExam[];
+  onSelect: (exam: SyncedExam) => void;
+}) {
+  const isMobile = useIsMobile();
+
+  if (isMobile) {
+    return (
+      <div className="flex flex-col gap-2">
+        {exams.map((exam) => {
+          const bound = Boolean(exam.card_id);
+          return (
+            <Card
+              key={exam.id}
+              interactive={bound}
+              onClick={() => bound && onSelect(exam)}
+              className={`flex flex-col gap-2 p-4 ${bound ? "" : "opacity-75"}`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="min-w-0 truncate font-medium text-foreground">{exam.name}</span>
+                {bound ? (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSelect(exam);
+                    }}
+                  >
+                    进入扫描
+                  </Button>
+                ) : (
+                  <Badge tone="warning">未绑定答题卡</Badge>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                <span>{exam.subject || "—"}</span>
+                {exam.grade_name && <span>{exam.grade_name}{exam.class_name ? ` · ${exam.class_name}` : ""}</span>}
+                <span>
+                  {typeof exam.participant_count === "number" || typeof exam.graded_count === "number"
+                    ? `应考 ${exam.participant_count ?? "—"} / 已录 ${exam.graded_count ?? "—"}`
+                    : "人数 —"}
+                </span>
+                {exam.card_title && <span className="truncate">答题卡：{exam.card_title}</span>}
+              </div>
+            </Card>
+          );
+        })}
+      </div>
+    );
+  }
+
+  return (
+    <TableWrap className="rounded-lg border border-border-subtle bg-card">
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead>考试名称</TableHead>
+            <TableHead>学科</TableHead>
+            <TableHead>答题卡</TableHead>
+            <TableHead numeric>已录 / 应考</TableHead>
+            <TableHead>状态</TableHead>
+            <TableHead>日期</TableHead>
+            <TableHead className="text-right">操作</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {exams.map((exam) => {
+            const bound = Boolean(exam.card_id);
+            const scopeLabel = [exam.grade_name, exam.class_name].filter(Boolean).join(" · ");
+            return (
+              <TableRow
+                key={exam.id}
+                clickable={bound}
+                className={bound ? undefined : "opacity-75"}
+                onClick={() => bound && onSelect(exam)}
+              >
+                <TableCell className="font-medium">
+                  <div className="flex min-w-0 flex-col">
+                    <span className="truncate text-foreground">{exam.name}</span>
+                    {scopeLabel && <span className="truncate text-xs text-muted-foreground">{scopeLabel}</span>}
+                  </div>
+                </TableCell>
+                <TableCell className="text-muted-foreground">{exam.subject || "—"}</TableCell>
+                <TableCell>
+                  {bound ? (
+                    <span className="block max-w-[220px] truncate text-xs text-foreground">
+                      {exam.card_title || exam.card_id}
+                    </span>
+                  ) : (
+                    <Badge tone="warning">未绑定答题卡</Badge>
+                  )}
+                </TableCell>
+                <TableCell numeric className="tabular-nums text-xs text-muted-foreground">
+                  {typeof exam.participant_count === "number" || typeof exam.graded_count === "number"
+                    ? `${exam.graded_count ?? "—"} / ${exam.participant_count ?? "—"}`
+                    : "—"}
+                </TableCell>
+                <TableCell>{examStatusBadge(exam.status)}</TableCell>
+                <TableCell className="text-xs text-muted-foreground">
+                  {exam.exam_date || (exam.created_at ? String(exam.created_at).slice(0, 10) : "—")}
+                </TableCell>
+                <TableCell className="text-right">
+                  <Button
+                    variant={bound ? "ghost" : "outline"}
+                    size="sm"
+                    disabled={!bound}
+                    title={bound ? "进入扫描工作台" : "请先在考试管理中为该考试绑定答题卡"}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (bound) onSelect(exam);
+                    }}
+                  >
+                    {bound ? "进入扫描" : "未绑定"}
+                  </Button>
+                </TableCell>
+              </TableRow>
+            );
+          })}
+        </TableBody>
+      </Table>
+    </TableWrap>
   );
 }
 
@@ -490,14 +941,16 @@ function GroupCardList({
   onToggleExpand,
   groupMembers,
   membersLoading,
-  onSelectCard,
+  membersFailed,
+  onSelectMember,
 }: {
   groups: ExamGroupFilterItem[];
   expandedGroupId: number | null;
   onToggleExpand: (id: number) => void;
   groupMembers: GroupMember[];
   membersLoading: boolean;
-  onSelectCard: (cardId: string) => void;
+  membersFailed: boolean;
+  onSelectMember: (member: GroupMember) => void;
 }) {
   return (
     <TableWrap className="rounded-lg border border-border-subtle bg-card">
@@ -535,6 +988,8 @@ function GroupCardList({
                   <TableCell colSpan={4} className="bg-secondary py-2">
                     {membersLoading ? (
                       <p className="m-0 py-2 text-sm text-muted-foreground">加载中...</p>
+                    ) : membersFailed ? (
+                      <p className="m-0 py-2 text-sm text-destructive">大考成员加载失败，请收起后重新展开</p>
                     ) : groupMembers.length === 0 ? (
                       <p className="m-0 py-2 text-sm text-muted-foreground">该大考组暂无关联考试</p>
                     ) : (
@@ -546,13 +1001,13 @@ function GroupCardList({
                             tabIndex={0}
                             onClick={(e) => {
                               e.stopPropagation();
-                              if (m.cardId) onSelectCard(m.cardId);
+                              if (m.cardId) onSelectMember(m);
                             }}
                             onKeyDown={(e) => {
-                              if (e.key === "Enter" && m.cardId) onSelectCard(m.cardId);
+                              if (e.key === "Enter" && m.cardId) onSelectMember(m);
                             }}
                             className={`flex items-center gap-3 rounded-md px-3 py-1.5 ${
-                              m.cardId ? "cursor-pointer hover:bg-card" : "cursor-default opacity-50"
+                              m.cardId ? "cursor-pointer hover:bg-card" : "cursor-default opacity-55"
                             }`}
                           >
                             <span className="w-6 shrink-0 text-right text-xs text-muted-foreground">
@@ -562,8 +1017,16 @@ function GroupCardList({
                               {m.examName}
                             </span>
                             <Badge tone="neutral">{m.subject || "—"}</Badge>
+                            {m.cardTitle && (
+                              <span className="hidden max-w-[180px] truncate text-xs text-muted-foreground md:inline">
+                                {m.cardTitle}
+                              </span>
+                            )}
+                            <span className="shrink-0 tabular-nums text-xs text-muted-foreground">
+                              {m.gradedCount}/{m.participantCount}
+                            </span>
                             <span className="shrink-0 text-xs text-primary">
-                              {m.cardId ? "选择 ▶" : "无答题卡"}
+                              {m.cardId ? "进入扫描 ▶" : "未绑定答题卡"}
                             </span>
                           </div>
                         ))}

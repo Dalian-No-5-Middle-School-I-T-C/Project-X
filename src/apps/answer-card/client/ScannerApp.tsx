@@ -3,6 +3,7 @@
 import { useState, useEffect, useRef } from "react";
 import { useAuth } from "./auth/AuthContext";
 import { fetchJson } from "./auth/api";
+import { readServerUrl } from "./lib/scannerMode";
 import { fetchCardDetailSynced, importCardLocally } from "./lib/scannerSync";
 import { shortCardVersion } from "../../../shared/cardVersion";
 import type { AnswerCard } from "../../../shared/types";
@@ -18,8 +19,25 @@ import { skinPatchDecision } from "./lib/skinPatchGuard";
 import { useSkinPreferenceWriter } from "./lib/skinSync";
 import {
   clearActivePostprocess, clearPostprocessView, readActivePostprocess, readPostprocessSessions,
-  resolvePersistCardId, writeActivePostprocess, writePostprocessSessions, type PostprocessSessionRef,
+  resolvePersistCardId, writeActivePostprocess, writePostprocessSessions,
+  type ExamOriginSource, type PostprocessSessionRef,
 } from "./lib/postprocessResume";
+
+type ExamScopeSnapshot = {
+  examId: number | null;
+  examSource: ExamOriginSource | null;
+  examServerUrl: string;
+};
+
+function sameExamScope(a: ExamScopeSnapshot, b: ExamScopeSnapshot): boolean {
+  if (a.examId !== b.examId) return false;
+  if (a.examId === null) return true;
+  if ((a.examSource ?? null) !== (b.examSource ?? null)) return false;
+  if (a.examSource === "remote") {
+    return a.examServerUrl.trim().replace(/\/+$/, "") === b.examServerUrl.trim().replace(/\/+$/, "");
+  }
+  return true;
+}
 
 // ── ScannerApp：三屏容器 ──
 // page="select" → CardSelectPage（答题卡选择，含单科/大考双Tab）
@@ -36,23 +54,44 @@ function ScannerAppInner({ onUploadRegion }: { onUploadRegion: (node: HTMLDivEle
   const [page, setPage] = useState<Page>("select");
   const [selectedCardId, setSelectedCardId] = useState<string>("");
   const [selectedCardTitle, setSelectedCardTitle] = useState<string>("");
+  const [selectedExamId, setSelectedExamId] = useState<number | null>(null);
+  const [selectedExamSource, setSelectedExamSource] = useState<ExamOriginSource | null>(null);
+  const [selectedExamServerUrl, setSelectedExamServerUrl] = useState<string>("");
+  const [selectedExamName, setSelectedExamName] = useState<string>("");
+  const [selectedParticipantCount, setSelectedParticipantCount] = useState<number>(0);
   // 面板卸载后的交接要查服务端页数，回调可能晚于换卡：晚到的旧批次只能落回原卡或卡片列表。
   const currentCardIdRef = useRef("");
   currentCardIdRef.current = selectedCardId;
+  const currentExamScopeRef = useRef<ExamScopeSnapshot>({ examId: null, examSource: null, examServerUrl: "" });
+  currentExamScopeRef.current = { examId: selectedExamId, examSource: selectedExamSource, examServerUrl: selectedExamServerUrl };
   /** 卸载清理里的异步交接可能晚于换账号：用当前账号判断内存会话归属，闭包里的 user 可能是上一个账号。 */
   const currentUserIdRef = useRef<number | null>(null);
   currentUserIdRef.current = user?.id ?? null;
-  /** 每个扫描会话的发起账号：晚到交接即使当前已换人，也只能写回原账号的槽位。 */
-  const scanSessionOwnersRef = useRef(new Map<string, number>());
+  /** 每个扫描会话的发起账号与考试来源归属：晚到交接即使当前已换人或换考，也只能写回原槽位。 */
+  const scanSessionOwnersRef = useRef(
+    new Map<string, { userId: number; examId: number | null; examSource: ExamOriginSource | null; examServerUrl: string }>()
+  );
   // v2.7.2：本卡已扫完的批次会话；返回工作台续扫后新批次累加进来，异常队列共用同一份
   const [postSessions, setPostSessions] = useState<PostprocessSessionRef[]>([]);
   /** 离开工作台时 selectedCardId 会先被清空，而扫描面板的卸载清理要等到提交阶段才归档；
-   *  落盘得认「刚才那张卡」。账号一起记：换账号后不能把上一个账号的卡写进新账号的槽位。 */
-  const lastSelectionRef = useRef<{ userId: number; cardId: string } | null>(null);
+   *  落盘得认「刚才那张卡 + 那场考试（含来源）」。账号一起记：换账号后不能把上一个账号的卡写进新账号的槽位。 */
+  const lastSelectionRef = useRef<{
+    userId: number;
+    cardId: string;
+    examId: number | null;
+    examSource: ExamOriginSource | null;
+    examServerUrl: string;
+  } | null>(null);
   useEffect(() => {
     if (!selectedCardId || !user) return;
-    lastSelectionRef.current = { userId: user.id, cardId: selectedCardId };
-  }, [selectedCardId, user?.id]);
+    lastSelectionRef.current = {
+      userId: user.id,
+      cardId: selectedCardId,
+      examId: selectedExamId,
+      examSource: selectedExamSource,
+      examServerUrl: selectedExamServerUrl,
+    };
+  }, [selectedCardId, selectedExamId, selectedExamSource, selectedExamServerUrl, user?.id]);
   /** 后处理页点「继续扫描」→ 回到工作台并自动开下一批；工作台消费后清掉，避免再次进入重复开扫。 */
   const [pendingContinueScan, setPendingContinueScan] = useState(false);
   /** 扫描会话已创建、结果页还没接管。崩溃重载要靠活动卡标记找回这一批，不能只等完成或卸载。 */
@@ -69,6 +108,7 @@ function ScannerAppInner({ onUploadRegion }: { onUploadRegion: (node: HTMLDivEle
   });
   // Task3: 先校验后切页 — 校验期间按钮 loading 防重 + 404 阻断切页并刷新列表
   const [validatingCardId, setValidatingCardId] = useState<string | null>(null);
+  const selectCardReqRef = useRef(0);
   const [listRefreshKey, setListRefreshKey] = useState(0);
   // 首次进入强制选肤（与 web 端一致）：未走过引导时先二选一，确认后才进登录页。
   const [showOnboarding, setShowOnboarding] = useState<boolean>(() => shouldShowSkinOnboarding());
@@ -125,30 +165,45 @@ function ScannerAppInner({ onUploadRegion }: { onUploadRegion: (node: HTMLDivEle
     // 只读本人槽位：同机其他账号的标记原样留着，他们回来时仍能自动回到自己的后处理页。
     const active = readActivePostprocess(user.id);
     if (!active) return;
-    const sessions = readPostprocessSessions(active.cardId, user.id);
+    const sessions = readPostprocessSessions(active.cardId, user.id, active.examId, active.examSource, active.examServerUrl);
     if (!sessions.length) {
       clearActivePostprocess(user.id);
       return;
     }
     setSelectedCardId(active.cardId);
     setSelectedCardTitle(active.cardTitle);
+    setSelectedExamId(active.examId);
+    setSelectedExamSource(active.examSource);
+    setSelectedExamServerUrl(active.examServerUrl);
+    setSelectedExamName(active.examName);
+    setSelectedParticipantCount(active.participantCount);
     setPostSessions(sessions);
     setPage("postprocess");
   }, [user?.id, selectedCardId]);
 
-  // 会话列表随卡片落到本机：崩溃重载后仍能回到同一批卷。
+  // 会话列表随卡片（及显式考试来源）落到本机：崩溃重载后仍能回到同一批卷且同卡不同考/不同端不互串。
   // 未登录/登录态过期时不写：否则会把 userId 改成 null，崩溃后同一账号也恢复不了。
   useEffect(() => {
-    // 返回卡片列表时 selectedCardId 已清空，但面板卸载清理刚归档的批次要归到刚才那张卡上。
+    // 返回卡片列表时 selectedCardId 已清空，但面板卸载清理刚归档的批次要归到刚才那张卡/那场考上。
     const targetCardId = resolvePersistCardId(selectedCardId, lastSelectionRef.current, user?.id);
     if (!targetCardId || !user) return;
-    writePostprocessSessions(targetCardId, postSessions, user.id);
+    const targetExamId = selectedCardId ? selectedExamId : (lastSelectionRef.current?.examId ?? null);
+    const targetExamSource = selectedCardId ? selectedExamSource : (lastSelectionRef.current?.examSource ?? null);
+    const targetExamServerUrl = selectedCardId ? selectedExamServerUrl : (lastSelectionRef.current?.examServerUrl ?? "");
+    writePostprocessSessions(targetCardId, postSessions, user.id, targetExamId, targetExamSource, targetExamServerUrl);
     // 只有在后处理页才记「活动卡」；老师主动回到工作台后崩溃，重载应回工作台，
     // 而不是被一个仅因存在历史会话就写回的标记拉回后处理。
     const liveScan = liveScanSessionId !== null && postSessions.some((item) => item.sessionId === liveScanSessionId);
-    if (selectedCardId && postSessions.length && (page === "postprocess" || liveScan)) writeActivePostprocess(selectedCardId, selectedCardTitle, user.id);
-    else clearActivePostprocess(user.id);
-  }, [selectedCardId, selectedCardTitle, postSessions, page, user?.id, liveScanSessionId]);
+    if (selectedCardId && postSessions.length && (page === "postprocess" || liveScan)) {
+      writeActivePostprocess(selectedCardId, selectedCardTitle, user.id, {
+        examId: selectedExamId,
+        examSource: selectedExamSource,
+        examServerUrl: selectedExamServerUrl,
+        examName: selectedExamName,
+        participantCount: selectedParticipantCount,
+      });
+    } else clearActivePostprocess(user.id);
+  }, [selectedCardId, selectedCardTitle, selectedExamId, selectedExamSource, selectedExamServerUrl, selectedExamName, selectedParticipantCount, postSessions, page, user?.id, liveScanSessionId]);
 
   // 登出/会话过期时清掉工作台选择，避免下一个登录账号继承上一人的扫描会话。
   // 同账号重登也要忘掉上次选卡：否则空的内存列表会按「刚才那张卡」写回去，把已保存批次盖掉。
@@ -159,6 +214,11 @@ function ScannerAppInner({ onUploadRegion }: { onUploadRegion: (node: HTMLDivEle
     if (!selectedCardId) return;
     setSelectedCardId("");
     setSelectedCardTitle("");
+    setSelectedExamId(null);
+    setSelectedExamSource(null);
+    setSelectedExamServerUrl("");
+    setSelectedExamName("");
+    setSelectedParticipantCount(0);
     setPostSessions([]);
     setPage("select");
   }, [user?.id, selectedCardId]);
@@ -193,17 +253,32 @@ function ScannerAppInner({ onUploadRegion }: { onUploadRegion: (node: HTMLDivEle
       <ScannerPostprocessPage
         onUploadRegion={onUploadRegion}
         cardId={selectedCardId}
-        cardTitle={selectedCardTitle}
+        cardTitle={selectedExamName || selectedCardTitle}
+        examId={selectedExamId}
+        examSource={selectedExamSource}
+        examServerUrl={selectedExamServerUrl}
         sessions={postSessions}
         userId={user?.id ?? null}
         onSessionsEmptied={sessionIds => {
-          if (currentUserIdRef.current !== user.id || currentCardIdRef.current !== selectedCardId) return;
+          if (
+            currentUserIdRef.current !== user.id
+            || currentCardIdRef.current !== selectedCardId
+            || !sameExamScope(currentExamScopeRef.current, {
+              examId: selectedExamId,
+              examSource: selectedExamSource,
+              examServerUrl: selectedExamServerUrl,
+            })
+          ) return;
           setPostSessions(current => current.filter(item => !sessionIds.has(item.sessionId)));
           setLiveScanSessionId(current => current && sessionIds.has(current) ? null : current);
         }}
-        onBack={() => { clearActivePostprocess(user?.id); clearPostprocessView(selectedCardId, user?.id); setPage("workspace"); }}
+        onBack={() => {
+          clearActivePostprocess(user?.id);
+          clearPostprocessView(selectedCardId, user?.id, selectedExamId, selectedExamSource, selectedExamServerUrl);
+          setPage("workspace");
+        }}
         onContinueScan={() => {
-          clearPostprocessView(selectedCardId, user?.id);
+          clearPostprocessView(selectedCardId, user?.id, selectedExamId, selectedExamSource, selectedExamServerUrl);
           setLiveScanSessionId(null);
           setPendingContinueScan(true);
           setPage("workspace");
@@ -213,62 +288,162 @@ function ScannerAppInner({ onUploadRegion }: { onUploadRegion: (node: HTMLDivEle
   }
 
   if (page === "workspace" && selectedCardId) {
+    // 审查 P1-2：渲染时固定当前工作台所属的账号/卡/考试来源，防止晚到的异步回调串入后续切入的新考试。
+    const workspaceOrigin = {
+      userId: user.id,
+      cardId: selectedCardId,
+      examId: selectedExamId,
+      examSource: selectedExamSource,
+      examServerUrl: selectedExamServerUrl,
+    };
     return (
       <ScannerWorkspace
         cardId={selectedCardId}
         cardTitle={selectedCardTitle}
+        examId={selectedExamId}
+        examSource={selectedExamSource}
+        examServerUrl={selectedExamServerUrl}
+        examName={selectedExamName}
+        participantCount={selectedParticipantCount}
         cardVersionNote={cardVersionNote}
         onBack={() => {
           clearActivePostprocess(user?.id);
           setSelectedCardId("");
           setSelectedCardTitle("");
+          setSelectedExamId(null);
+          setSelectedExamSource(null);
+          setSelectedExamServerUrl("");
+          setSelectedExamName("");
+          setSelectedParticipantCount(0);
           // 不清 postSessions：面板卸载清理紧接着会归档当前批次，先清空会让落盘只剩这一批；
           // 选另一张卡时会被它自己的恢复列表整体替换。
           setPage("select");
         }}
         autoStartScan={pendingContinueScan}
         onAutoStartConsumed={() => setPendingContinueScan(false)}
-        onScanSessionStarted={(sid) => {
-          if (user?.id != null) scanSessionOwnersRef.current.set(sid, user.id);
-          setLiveScanSessionId(sid);
-          setPostSessions(prev => prev.some(p => p.sessionId === sid) ? prev : [...prev, { sessionId: sid, pageCount: 0 }]);
+        onScanSessionStarted={(sid, opts) => {
+          scanSessionOwnersRef.current.set(sid, {
+            userId: workspaceOrigin.userId,
+            examId: workspaceOrigin.examId,
+            examSource: workspaceOrigin.examSource,
+            examServerUrl: workspaceOrigin.examServerUrl,
+          });
+          const isCurrentTarget = !opts?.stale
+            && currentUserIdRef.current === workspaceOrigin.userId
+            && currentCardIdRef.current === workspaceOrigin.cardId
+            && sameExamScope(currentExamScopeRef.current, workspaceOrigin);
+          if (isCurrentTarget) {
+            setLiveScanSessionId(sid);
+            setPostSessions(prev => prev.some(p => p.sessionId === sid) ? prev : [...prev, { sessionId: sid, pageCount: 0 }]);
+          } else {
+            const stored = readPostprocessSessions(
+              workspaceOrigin.cardId,
+              workspaceOrigin.userId,
+              workspaceOrigin.examId,
+              workspaceOrigin.examSource,
+              workspaceOrigin.examServerUrl
+            );
+            if (!stored.some(item => item.sessionId === sid)) {
+              writePostprocessSessions(
+                workspaceOrigin.cardId,
+                [...stored, { sessionId: sid, pageCount: 0 }],
+                workspaceOrigin.userId,
+                workspaceOrigin.examId,
+                workspaceOrigin.examSource,
+                workspaceOrigin.examServerUrl
+              );
+            }
+          }
         }}
         onScanSessionAbandoned={(originCardId, sid) => {
           setLiveScanSessionId(prev => prev === sid ? null : prev);
-          const ownerUserId = scanSessionOwnersRef.current.get(sid) ?? user?.id ?? null;
+          const owner = scanSessionOwnersRef.current.get(sid) ?? {
+            userId: workspaceOrigin.userId,
+            examId: workspaceOrigin.examId,
+            examSource: workspaceOrigin.examSource,
+            examServerUrl: workspaceOrigin.examServerUrl,
+          };
           scanSessionOwnersRef.current.delete(sid);
-          // 返回卡片列表后 selectedCardId 为空，但内存里的 postSessions 仍属于刚离开的那张卡。
-          // 此时只删 localStorage 会让紧随其后的持久化 effect 把内存里的 0 页占位又写回去。
-          // 内存归属按当前账号 + 会话发起账号判断，旧账号只写自己的槽位。
-          const sameAccount = ownerUserId != null && currentUserIdRef.current === ownerUserId;
-          if (sameAccount
-            && resolvePersistCardId(currentCardIdRef.current, lastSelectionRef.current, currentUserIdRef.current) === originCardId) {
+          const sameAccount = currentUserIdRef.current === owner.userId;
+          const activeTargetCard = resolvePersistCardId(currentCardIdRef.current, lastSelectionRef.current, currentUserIdRef.current);
+          const activeTargetScope: ExamScopeSnapshot = currentCardIdRef.current
+            ? currentExamScopeRef.current
+            : {
+                examId: lastSelectionRef.current?.examId ?? null,
+                examSource: lastSelectionRef.current?.examSource ?? null,
+                examServerUrl: lastSelectionRef.current?.examServerUrl ?? "",
+              };
+          if (sameAccount && activeTargetCard === originCardId && sameExamScope(activeTargetScope, owner)) {
             setPostSessions(prev => prev.filter(p => p.sessionId !== sid));
-          } else if (ownerUserId != null) {
-            const stored = readPostprocessSessions(originCardId, ownerUserId);
-            writePostprocessSessions(originCardId, stored.filter(item => item.sessionId !== sid), ownerUserId);
+          } else {
+            const stored = readPostprocessSessions(originCardId, owner.userId, owner.examId, owner.examSource, owner.examServerUrl);
+            writePostprocessSessions(
+              originCardId,
+              stored.filter(item => item.sessionId !== sid),
+              owner.userId,
+              owner.examId,
+              owner.examSource,
+              owner.examServerUrl
+            );
           }
         }}
         onBatchArchived={(originCardId, sid, pageCount) => {
           setLiveScanSessionId(prev => prev === sid ? null : prev);
-          const ownerUserId = scanSessionOwnersRef.current.get(sid) ?? user?.id ?? null;
+          const owner = scanSessionOwnersRef.current.get(sid) ?? {
+            userId: workspaceOrigin.userId,
+            examId: workspaceOrigin.examId,
+            examSource: workspaceOrigin.examSource,
+            examServerUrl: workspaceOrigin.examServerUrl,
+          };
           scanSessionOwnersRef.current.delete(sid);
-          // 交接请求晚到时可能已经切到另一张卡或回到列表。原卡仍是本机持久化目标时写内存；
-          // 其余情况按发起卡直接归到它自己的账号槽位，不能借 lastSelectionRef 写进新卡或新账号。
-          const sameAccount = ownerUserId != null && currentUserIdRef.current === ownerUserId;
-          if (sameAccount
-            && resolvePersistCardId(currentCardIdRef.current, lastSelectionRef.current, currentUserIdRef.current) === originCardId) {
+          const sameAccount = currentUserIdRef.current === owner.userId;
+          const activeTargetCard = resolvePersistCardId(currentCardIdRef.current, lastSelectionRef.current, currentUserIdRef.current);
+          const activeTargetScope: ExamScopeSnapshot = currentCardIdRef.current
+            ? currentExamScopeRef.current
+            : {
+                examId: lastSelectionRef.current?.examId ?? null,
+                examSource: lastSelectionRef.current?.examSource ?? null,
+                examServerUrl: lastSelectionRef.current?.examServerUrl ?? "",
+              };
+          if (sameAccount && activeTargetCard === originCardId && sameExamScope(activeTargetScope, owner)) {
             setPostSessions(prev => [...prev.filter(p => p.sessionId !== sid), { sessionId: sid, pageCount }]);
-          } else if (ownerUserId != null) {
-            const stored = readPostprocessSessions(originCardId, ownerUserId);
-            writePostprocessSessions(originCardId, [...stored.filter(p => p.sessionId !== sid), { sessionId: sid, pageCount }], ownerUserId);
+          } else {
+            const stored = readPostprocessSessions(originCardId, owner.userId, owner.examId, owner.examSource, owner.examServerUrl);
+            writePostprocessSessions(
+              originCardId,
+              [...stored.filter(item => item.sessionId !== sid), { sessionId: sid, pageCount }],
+              owner.userId,
+              owner.examId,
+              owner.examSource,
+              owner.examServerUrl
+            );
           }
         }}
         onScansComplete={(sid, pageCount) => {
+          const owner = scanSessionOwnersRef.current.get(sid) ?? {
+            userId: workspaceOrigin.userId,
+            examId: workspaceOrigin.examId,
+            examSource: workspaceOrigin.examSource,
+            examServerUrl: workspaceOrigin.examServerUrl,
+          };
           scanSessionOwnersRef.current.delete(sid);
-          setLiveScanSessionId(null);
-          setPostSessions(prev => [...prev.filter(p => p.sessionId !== sid), { sessionId: sid, pageCount }]);
-          setPage("postprocess");
+          setLiveScanSessionId(prev => prev === sid ? null : prev);
+          const sameTarget = currentUserIdRef.current === owner.userId
+            && currentCardIdRef.current === workspaceOrigin.cardId
+            && sameExamScope(currentExamScopeRef.current, owner);
+          if (sameTarget) {
+            setPostSessions(prev => [...prev.filter(p => p.sessionId !== sid), { sessionId: sid, pageCount }]);
+          } else {
+            const stored = readPostprocessSessions(workspaceOrigin.cardId, owner.userId, owner.examId, owner.examSource, owner.examServerUrl);
+            writePostprocessSessions(
+              workspaceOrigin.cardId,
+              [...stored.filter(item => item.sessionId !== sid), { sessionId: sid, pageCount }],
+              owner.userId,
+              owner.examId,
+              owner.examSource,
+              owner.examServerUrl
+            );
+          }
         }}
         postprocessBatchCount={postSessions.length}
         onOpenPostprocess={() => setPage("postprocess")}
@@ -284,11 +459,45 @@ function ScannerAppInner({ onUploadRegion }: { onUploadRegion: (node: HTMLDivEle
         key={listRefreshKey}
         skin={skin}
         onSkinChange={setSkin}
-        onSelectCard={async (cardId) => {
+        onSelectCard={async (cardId, target) => {
           if (validatingCardId) return;
+          const selectReqId = ++selectCardReqRef.current;
           setValidatingCardId(cardId);
+          const nextExamId = typeof target?.examId === "number" && Number.isSafeInteger(target.examId) && target.examId > 0
+            ? target.examId
+            : null;
+          const nextExamSource: ExamOriginSource | null =
+            nextExamId !== null && (target?.examSource === "remote" || target?.examSource === "local")
+              ? target.examSource
+              : null;
+          const nextExamServerUrl = nextExamSource === "remote"
+            ? (target?.examServerUrl ?? "").trim().replace(/\/+$/, "")
+            : "";
+          const nextExamScope: ExamScopeSnapshot = {
+            examId: nextExamId,
+            examSource: nextExamSource,
+            examServerUrl: nextExamServerUrl,
+          };
+          const nextExamName = target?.examName ?? "";
+          const nextParticipantCount = typeof target?.participantCount === "number" ? target.participantCount : 0;
           try {
-            const { card, stale } = await fetchCardDetailSynced(cardId);
+            // 审查 P1-3 + P2-2：选定远端考试前、拉卡后与导入后全程核验实时服务器地址和选择代次，
+            // 避免校验途中切换服务器仍导入旧卡并跳转工作台。
+            const serverMatchesTarget = () =>
+              nextExamSource !== "remote"
+              || (Boolean(nextExamServerUrl) && readServerUrl().trim().replace(/\/+$/, "") === nextExamServerUrl);
+            if (!serverMatchesTarget()) {
+              notify.error("服务器配置已变更，已刷新考试列表，请重新选择考试");
+              setListRefreshKey((k) => k + 1);
+              return;
+            }
+            const { card, stale, source: cardSource, serverUrl: cardServerUrl } = await fetchCardDetailSynced(cardId, nextExamSource === "local");
+            if (selectReqId !== selectCardReqRef.current) return;
+            if (!serverMatchesTarget() || (nextExamSource === "remote" && cardSource === "remote" && cardServerUrl !== nextExamServerUrl)) {
+              notify.error("校验答题卡期间服务器已变更，已刷新考试列表，请重新选择考试");
+              setListRefreshKey((k) => k + 1);
+              return;
+            }
             // 安全 R35：远端连不上时这份卡来自本机缓存，服务器上的布局/答案可能已经改过。
             // 不静默进入工作区——把版本摆出来，让老师显式选择「离线继续」。
             if (stale) {
@@ -302,27 +511,42 @@ function ScannerAppInner({ onUploadRegion }: { onUploadRegion: (node: HTMLDivEle
                   `且上传时会被服务器拒绝（版本不一致）。\n\n` +
                   `仍要以本机缓存版本离线继续吗？`,
               );
-              if (!proceed) return;
+              if (!proceed || selectReqId !== selectCardReqRef.current || !serverMatchesTarget()) return;
               setCardVersionNote(`本机缓存版本 ${version}（未连上服务器，${updatedAt}）`);
               setSelectedCardId(cardId);
-              setSelectedCardTitle(card?.title || cardId);
-              const restored = readPostprocessSessions(cardId, user?.id);
+              setSelectedCardTitle(card?.title || target?.cardTitle || cardId);
+              setSelectedExamId(nextExamId);
+              setSelectedExamSource(nextExamSource);
+              setSelectedExamServerUrl(nextExamServerUrl);
+              setSelectedExamName(nextExamName);
+              setSelectedParticipantCount(nextParticipantCount);
+              const restored = readPostprocessSessions(cardId, user?.id, nextExamId, nextExamSource, nextExamServerUrl);
               const active = readActivePostprocess(user?.id);
               setPostSessions(restored);
-              setPage(restored.length && active?.cardId === cardId && active.userId === user?.id ? "postprocess" : "workspace");
+              setPage(restored.length && active?.cardId === cardId && active.userId === user?.id && sameExamScope(active, nextExamScope) ? "postprocess" : "workspace");
               return;
             }
             // 远端新建的卡不在本机库：直扫/阅卷只读本机服务，先进本机库（幂等 upsert）
-            if (card && typeof (card as { id?: string }).id === "string") {
+            if (cardSource === "remote" && card && typeof (card as { id?: string }).id === "string") {
               await importCardLocally(card as { id: string });
+            }
+            if (selectReqId !== selectCardReqRef.current || !serverMatchesTarget()) {
+              notify.error("进入工作台前服务器已变更，已刷新考试列表，请重新选择考试");
+              setListRefreshKey((k) => k + 1);
+              return;
             }
             setCardVersionNote("");
             setSelectedCardId(cardId);
-            setSelectedCardTitle(card?.title || cardId);
-            const restored = readPostprocessSessions(cardId, user?.id);
+            setSelectedCardTitle(card?.title || target?.cardTitle || cardId);
+            setSelectedExamId(nextExamId);
+            setSelectedExamSource(nextExamSource);
+            setSelectedExamServerUrl(nextExamServerUrl);
+            setSelectedExamName(nextExamName);
+            setSelectedParticipantCount(nextParticipantCount);
+            const restored = readPostprocessSessions(cardId, user?.id, nextExamId, nextExamSource, nextExamServerUrl);
             const active = readActivePostprocess(user?.id);
             setPostSessions(restored);
-            setPage(restored.length && active?.cardId === cardId && active.userId === user?.id ? "postprocess" : "workspace");
+            setPage(restored.length && active?.cardId === cardId && active.userId === user?.id && sameExamScope(active, nextExamScope) ? "postprocess" : "workspace");
           } catch (e: unknown) {
             const err = e as { status?: number; message?: string };
             if (err?.status === 404) {

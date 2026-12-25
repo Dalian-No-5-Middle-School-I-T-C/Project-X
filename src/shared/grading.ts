@@ -603,3 +603,39 @@ export function gradeSessionStudentResults(
     subjectiveQuestions: allSubjectiveQuestions
   };
 }
+
+/**
+ * 计算单页实际识别上报题目的分数、满分与待复核数；
+ * 流式首次识别、重识别与整卡订正共用同一口径，避免多页卡将整卡满分重复叠加到每一页。
+ */
+export function computePageScopedGrade(
+  card: AnswerCard,
+  fileName: string,
+  recognition: CombinedRecognitionResult
+): {
+  objectiveScore: number;
+  objectiveMaxScore: number;
+  subjectiveScore: number;
+  subjectiveMaxScore: number;
+  totalScore: number;
+  maxScore: number;
+  needsReviewCount: number;
+} {
+  const graded = gradeCombinedRecognition(card, fileName, recognition);
+  const reportedQuestionNumbers = new Set(
+    (recognition.questions ?? []).map((item) => Number(item.questionNumber))
+  );
+  const pageObjectiveGrades = graded.questions.filter((q) =>
+    reportedQuestionNumbers.has(Number(q.questionNumber))
+  );
+  const objectiveScore = Math.round(pageObjectiveGrades.reduce((sum, q) => sum + q.score, 0) * 100) / 100;
+  const objectiveMaxScore = Math.round(pageObjectiveGrades.reduce((sum, q) => sum + q.maxScore, 0) * 100) / 100;
+  const subjectiveScore = graded.subjectiveScore;
+  const subjectiveMaxScore = graded.subjectiveMaxScore;
+  const totalScore = Math.round((objectiveScore + subjectiveScore) * 100) / 100;
+  const maxScore = Math.round((objectiveMaxScore + subjectiveMaxScore) * 100) / 100;
+  const needsReviewCount =
+    pageObjectiveGrades.filter((q) => q.needsReview).length
+    + graded.subjectiveQuestions.filter((q) => q.needsReview).length;
+  return { objectiveScore, objectiveMaxScore, subjectiveScore, subjectiveMaxScore, totalScore, maxScore, needsReviewCount };
+}

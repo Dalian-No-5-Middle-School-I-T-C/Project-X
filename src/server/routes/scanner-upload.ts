@@ -34,7 +34,7 @@ import { rm, unlink } from "node:fs/promises";
 import crypto from "node:crypto";
 import { dualAuth } from "../middleware/scanner-auth";
 import { hasViewPermission } from "../../apps/answer-card/server/middleware";
-import { requireScannerExamScope, requireScannerRecordScope, enforceScannerCardScope } from "../middleware/scanner-scope";
+import { requireScannerExamScope, requireScannerRecordScope, enforceScannerCardScope, parseOptionalPositiveExamId } from "../middleware/scanner-scope";
 import { resolveScannerExam } from "../services/scannerExam";
 import { getMysqlDb } from "../db";
 import { persistAnswerBlockCrops, relocateUploadedCropsToStorage, isInsideDir, retireSupersededCropImages, type CropPersistenceStats } from "../services/AnswerBlockCropService";
@@ -302,11 +302,17 @@ async function cardVersionProblem(
 
 router.post("/sessions", dualAuth, async (req: Request, res: Response) => {
   try {
-    const { cardId, name, dpi, paperSize } = req.body ?? {};
+    const { cardId, name, dpi, paperSize, examId: rawExamId } = req.body ?? {};
     if (!cardId) {
       res.status(400).json({ message: "cardId 必填" });
       return;
     }
+    const parsedExam = parseOptionalPositiveExamId(rawExamId);
+    if (!parsedExam.ok) {
+      res.status(400).json({ message: parsedExam.message });
+      return;
+    }
+    const explicitExamId = parsedExam.examId;
     // 安全（R22）：页数先夹紧再落库，避免一次请求插入任意多条记录/令牌
     const requestedPages = parseScanSessionPageCount(req.body?.pageCount);
     if (requestedPages === null) {
@@ -318,9 +324,9 @@ router.post("/sessions", dualAuth, async (req: Request, res: Response) => {
     // 只证明「这张卡是真的」。于是原先一个读得到答题卡、却不在该考试范围内的教师（例如只被分配
     // 了另一场考试的阅卷人），可以对着这张卡反复建会话：每个会话落 1 行 session 与最多
     // MAX_SCAN_SESSION_PAGES 行待上传记录 + 令牌，后续页上传虽被 403 挡住，垃圾行已经写进去了。
-    // 这里复用列表端点同一份判断（enforceScannerCardScope），API Key 扫描端凭据按设计继续直连。
+    // 这里复用列表端点同一份判断（enforceScannerCardScope），同时校验卡片/显式考试归属、软删除状态与教师权限。
     // 放在版本核验之前还有第二层作用：越权调用方不会从 409 文案里读到服务器侧的版本指纹。
-    if (!(await enforceScannerCardScope(req, res, String(cardId)))) return;
+    if (!(await enforceScannerCardScope(req, res, String(cardId), { examId: explicitExamId }))) return;
     // 安全 R35：会话都不给建，旧版本的页自然一张也传不上来
     const versionProblem = await cardVersionProblem(String(cardId), req.body?.cardVersion);
     if (versionProblem) {
@@ -343,10 +349,11 @@ router.post("/sessions", dualAuth, async (req: Request, res: Response) => {
     // 客户端后续 complete 会因页数为 0 而卡死。
     await enqueueScannerSubmission(() => db.transaction(async (tx) => {
       await tx.run(
-        `INSERT INTO twain_scan_sessions (id, card_id, name, dpi, duplex, color_mode, paper_size, page_count, identity_mode, card_version, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'uploading')`,
+        `INSERT INTO twain_scan_sessions (id, card_id, exam_id, name, dpi, duplex, color_mode, paper_size, page_count, identity_mode, card_version, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'uploading')`,
         sessionId,
         String(cardId),
+        explicitExamId,
         name || `扫描_${new Date().toISOString().slice(0, 10)}`,
         // 安全（#24）：远端扫描端上报的 DPI 同样夹紧后再落库。
         parseRecognitionDpi(dpi),

@@ -1,7 +1,13 @@
 // v1.6.0: API 基础地址支持运行时配置
 // Web 端优先级: localStorage > VITE_PROJECTX_API_BASE > 空（相对路径）
 // 扫描端始终使用本机相对路径；远端服务器仅供 scanner upload API 使用。
-import { readServerUrl } from "../lib/scannerMode";
+import {
+  API_KEYS_BY_SERVER_KEY,
+  API_KEY_OWNER_KEY,
+  LEGACY_API_KEY_UNOWNED_SENTINEL,
+  normalizeServerUrl,
+  readServerUrl,
+} from "../lib/scannerMode";
 import { assertCredentialTransportAllowed } from "../lib/remoteCredentialTransport";
 import { MEDIA_TICKET_MAX_PER_USER } from "../../../../shared/mediaTicketLimits";
 function getViteEnv(): Record<string, string | undefined> | undefined {
@@ -31,36 +37,140 @@ function assertRuntimeConfiguredTransportAllowed(): void {
   if (runtimeBase) assertCredentialTransportAllowed(runtimeBase);
 }
 
-// 安全审计（F-6）：API Key 本地存储带 30 天过期时间；兼容旧纯字符串格式（视为未过期，随下次保存升级）。
+// 安全审计（F-6 + 审查 P1-4）：API Key 按归一化服务器地址分槽存储并带 30 天过期时间；
+// 兼容旧单槽 `projectx_api_key`（仅在未记录归属服务器或归属匹配目标服务器时回退，绝不把 A 服密钥串发给 B 服）。
 const API_KEY_EXPIRE_MS = 30 * 24 * 60 * 60 * 1000;
 
-export function getStoredApiKey(): string | null {
+type StoredKeyEntry = { v: 1; k: string; exp: number };
+
+function normalizeKeyScopeUrl(url?: string | null): string {
+  const normalized = normalizeServerUrl(url);
+  if (!normalized) return "";
   try {
-    const raw = localStorage.getItem("projectx_api_key");
-    if (!raw) return null;
-    try {
-      const parsed = JSON.parse(raw) as { v?: number; k?: string; exp?: number };
-      if (parsed?.v === 1 && typeof parsed.k === "string") {
-        if (typeof parsed.exp === "number" && Date.now() > parsed.exp) {
-          localStorage.removeItem("projectx_api_key");
-          return null;
-        }
-        return parsed.k;
+    const parsed = new URL(normalized);
+    const pathname = parsed.pathname.replace(/\/+$/, "");
+    return `${parsed.origin}${pathname === "/" ? "" : pathname}`;
+  } catch {
+    return normalized.replace(/\/+$/, "");
+  }
+}
+
+function readLegacyApiKeyEntry(): StoredKeyEntry | null {
+  const raw = localStorage.getItem("projectx_api_key");
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { v?: number; k?: string; exp?: number };
+    if (parsed?.v === 1 && typeof parsed.k === "string") {
+      if (typeof parsed.exp === "number" && Date.now() > parsed.exp) {
+        localStorage.removeItem("projectx_api_key");
+        localStorage.removeItem(API_KEY_OWNER_KEY);
+        return null;
       }
-    } catch { /* 旧格式纯字符串，按未过期处理 */ }
-    return raw;
+      return { v: 1, k: parsed.k, exp: typeof parsed.exp === "number" ? parsed.exp : Date.now() + API_KEY_EXPIRE_MS };
+    }
+  } catch { /* 旧格式纯字符串，按未过期处理 */ }
+  return { v: 1, k: raw, exp: Date.now() + API_KEY_EXPIRE_MS };
+}
+
+function readPerServerKeyMap(): Record<string, StoredKeyEntry> {
+  try {
+    const raw = localStorage.getItem(API_KEYS_BY_SERVER_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, StoredKeyEntry>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function writePerServerKeyMap(map: Record<string, StoredKeyEntry>): void {
+  try {
+    if (Object.keys(map).length === 0) localStorage.removeItem(API_KEYS_BY_SERVER_KEY);
+    else localStorage.setItem(API_KEYS_BY_SERVER_KEY, JSON.stringify(map));
+  } catch {
+    /* ignore */
+  }
+}
+
+export function getStoredApiKey(serverUrl?: string | null): string | null {
+  try {
+    const currentConfigured = normalizeKeyScopeUrl(readServerUrl());
+    const scope = normalizeKeyScopeUrl(serverUrl !== undefined ? serverUrl : currentConfigured);
+    if (scope) {
+      const map = readPerServerKeyMap();
+      const entry = map[scope];
+      if (entry && entry.v === 1 && typeof entry.k === "string") {
+        if (typeof entry.exp === "number" && Date.now() > entry.exp) {
+          delete map[scope];
+          writePerServerKeyMap(map);
+        } else {
+          return entry.k;
+        }
+      }
+      const rawLegacyOwner = localStorage.getItem(API_KEY_OWNER_KEY);
+      if (rawLegacyOwner === LEGACY_API_KEY_UNOWNED_SENTINEL) return null;
+      const legacyOwner = normalizeKeyScopeUrl(rawLegacyOwner);
+      if (legacyOwner) {
+        if (legacyOwner !== scope) return null;
+      } else {
+        // 旧版单槽未记录归属地址时，只允许当前已配置的服务器地址读取；归属不明确或切服目标禁止回退读取，防止串钥。
+        if (!currentConfigured || currentConfigured !== scope) return null;
+      }
+      return readLegacyApiKeyEntry()?.k ?? null;
+    }
+    // 未指定服务器地址（空 scope）时，只要旧单槽已明确归属某台服务器或已被标为无主，绝不泄露该密钥。
+    if (localStorage.getItem(API_KEY_OWNER_KEY)) return null;
+    return readLegacyApiKeyEntry()?.k ?? null;
   } catch {
     return null;
   }
 }
 
-export function storeApiKey(key: string | null): void {
+export function storeApiKey(key: string | null, serverUrl?: string | null): void {
   try {
+    const currentConfigured = normalizeKeyScopeUrl(readServerUrl());
+    const scope = normalizeKeyScopeUrl(serverUrl !== undefined ? serverUrl : currentConfigured);
+    const map = readPerServerKeyMap();
+    const rawLegacyOwner = localStorage.getItem(API_KEY_OWNER_KEY);
+    const legacyOwner = rawLegacyOwner && rawLegacyOwner !== LEGACY_API_KEY_UNOWNED_SENTINEL
+      ? normalizeKeyScopeUrl(rawLegacyOwner)
+      : "";
+    const preserveTarget = legacyOwner || (!rawLegacyOwner ? currentConfigured : "");
+    if (preserveTarget && scope && preserveTarget !== scope && !map[preserveTarget]) {
+      const legacy = readLegacyApiKeyEntry();
+      if (legacy) {
+        map[preserveTarget] = legacy;
+        writePerServerKeyMap(map);
+        localStorage.setItem(API_KEY_OWNER_KEY, preserveTarget);
+      }
+    }
     if (!key) {
-      localStorage.removeItem("projectx_api_key");
+      if (scope) {
+        delete map[scope];
+        writePerServerKeyMap(map);
+      }
+      const effectiveRawOwner = localStorage.getItem(API_KEY_OWNER_KEY);
+      const effectiveLegacyOwner = effectiveRawOwner && effectiveRawOwner !== LEGACY_API_KEY_UNOWNED_SENTINEL
+        ? normalizeKeyScopeUrl(effectiveRawOwner)
+        : "";
+      if (!scope || effectiveLegacyOwner === scope || (!effectiveRawOwner && currentConfigured === scope)) {
+        localStorage.removeItem("projectx_api_key");
+        if (scope) localStorage.setItem(API_KEY_OWNER_KEY, scope);
+        else localStorage.removeItem(API_KEY_OWNER_KEY);
+      }
       return;
     }
-    localStorage.setItem("projectx_api_key", JSON.stringify({ v: 1, k: key, exp: Date.now() + API_KEY_EXPIRE_MS }));
+    const entry: StoredKeyEntry = { v: 1, k: key, exp: Date.now() + API_KEY_EXPIRE_MS };
+    if (scope) {
+      map[scope] = entry;
+      writePerServerKeyMap(map);
+      localStorage.setItem(API_KEY_OWNER_KEY, scope);
+    } else {
+      localStorage.removeItem(API_KEY_OWNER_KEY);
+    }
+    localStorage.setItem("projectx_api_key", JSON.stringify(entry));
   } catch {
     /* ignore */
   }
@@ -257,29 +367,82 @@ export function authFetch(url: string, options?: RequestInit): Promise<Response>
   return fetch(apiUrl(url), { ...options, headers, credentials: "include" });
 }
 
+function deriveServerBaseFromApiUrl(resolved: string, fallbackBase: string): string {
+  try {
+    const parsed = new URL(resolved);
+    // 使用 lastIndexOf("/api/") 以兼容部署前缀本身包含 `/api/` 的反向代理路径（如 `/api/school-b/api/...`）。
+    const apiIdx = parsed.pathname.lastIndexOf("/api/");
+    if (apiIdx >= 0) {
+      const prefix = parsed.pathname.slice(0, apiIdx).replace(/\/+$/, "");
+      return `${parsed.origin}${prefix}`;
+    }
+    const pathname = parsed.pathname.replace(/\/+$/, "");
+    return `${parsed.origin}${pathname === "/" ? "" : pathname}`;
+  } catch {
+    return fallbackBase;
+  }
+}
+
+export function isResolvedUrlMatchingServerBase(resolvedUrl: string, serverBase: string): boolean {
+  const normBase = normalizeKeyScopeUrl(serverBase);
+  if (!normBase) return false;
+  try {
+    const target = new URL(resolvedUrl);
+    const base = new URL(normBase);
+    if (target.origin !== base.origin) return false;
+    const basePath = base.pathname.replace(/\/+$/, "");
+    const targetPath = target.pathname;
+    if (basePath && targetPath !== basePath && !targetPath.startsWith(`${basePath}/`)) {
+      return false;
+    }
+    const relativePath = basePath ? targetPath.slice(basePath.length) : targetPath;
+    // 相对路径含 `/api/` 时必须直接以唯一的 `/api/` 开头，防止把根路径密钥发往同域子路径部署（如 `/school-b/api/...` 或 `/api/school-b/api/...`）。
+    if (relativePath.includes("/api/") && relativePath.lastIndexOf("/api/") !== 0) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** 扫描端专用：仅把远程上传请求发送到配置的 Project-X 服务器。 */
-export async function remoteScannerFetch(url: string, options?: RequestInit): Promise<Response> {
+export async function remoteScannerFetch(
+  url: string,
+  options?: RequestInit,
+  opts?: { serverBase?: string },
+): Promise<Response> {
+  const isAbsolute = /^[a-z][a-z0-9+.-]*:/i.test(url);
   const base = getRemoteScannerBase();
-  if (!base) {
+  if (!isAbsolute && !base) {
     throw new Error("未配置远端服务器地址");
   }
+  const resolved = isAbsolute
+    ? url
+    : `${base}${url.startsWith("/") ? url : `/${url}`}`;
 
   const headers = new Headers(options?.headers);
-  const apiKey = getStoredApiKey();
+  let keyScope: string;
+  if (opts?.serverBase !== undefined) {
+    keyScope = normalizeKeyScopeUrl(opts.serverBase);
+    if (!keyScope || !isResolvedUrlMatchingServerBase(resolved, keyScope)) {
+      throw new Error("远端请求目标与服务器基址不一致，拒绝发送凭据");
+    }
+  } else {
+    keyScope = isAbsolute ? deriveServerBaseFromApiUrl(resolved, base) : base;
+  }
+  const apiKey = headers.has("X-Api-Key") ? null : getStoredApiKey(keyScope);
   const wantsCredential = Boolean(apiKey) || headers.has("X-Api-Key") || headers.has("Authorization");
   // 安全（R32）：跨机明文 HTTP 上不发凭据。不带凭据的探测（健康检查）仍然放行，
   // 这样界面还能区分「服务器不可达」与「服务器可达但凭据被拦下」。
   if (wantsCredential) {
-    assertCredentialTransportAllowed(base);
+    assertCredentialTransportAllowed(isAbsolute ? resolved : base);
   }
   // 先装好 Chromium 编码限制，再让 fetch 创建远端请求。
   await ensureScannerRemoteGate();
   if (apiKey && !headers.has("X-Api-Key")) {
     headers.set("X-Api-Key", apiKey);
   }
-  const resolved = /^[a-z][a-z0-9+.-]*:/i.test(url)
-    ? url
-    : `${base}${url.startsWith("/") ? url : `/${url}`}`;
   return fetch(resolved, { ...options, headers });
 }
 

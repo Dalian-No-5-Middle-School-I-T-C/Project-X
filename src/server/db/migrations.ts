@@ -1430,6 +1430,15 @@ MIGRATIONS.push({ version: 72, name: "question-image-placement", up(db) {
   addColumnIfMissing(db, "subjective_question_images", "placement_json", "TEXT");
 } });
 
+// v73: 扫描会话显式绑定 exam_id 与 exam_origin（#392），支持扫描端按考试选择、消歧一卡多考并在服务端兜底隔离远端暂存会话。
+MIGRATIONS.push({ version: 73, name: "scanner-session-exam-id", up(db) {
+  addColumnIfMissing(db, "twain_scan_sessions", "exam_id", "INTEGER");
+  addColumnIfMissing(db, "twain_scan_sessions", "exam_origin", "TEXT");
+  if (hasTable(db, "twain_scan_sessions")) {
+    db.exec("CREATE INDEX IF NOT EXISTS idx_twain_sessions_exam ON twain_scan_sessions(exam_id)");
+  }
+} });
+
 export function runMigrations(db: Database.Database): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
