@@ -1,12 +1,8 @@
-import { fetchJson, remoteScannerFetch, getStoredApiKey, authFetch } from "../auth/api";
-import { SERVER_URL_KEY } from "./scannerMode";
+import { fetchJson, remoteScannerFetch, authFetch } from "../auth/api";
+import { readServerUrl } from "./scannerMode";
 
 function getRemoteBase(): string {
-  try {
-    return (localStorage.getItem(SERVER_URL_KEY) ?? "").trim().replace(/\/+$/, "");
-  } catch {
-    return "";
-  }
+  return readServerUrl();
 }
 
 export type SyncSource = "remote" | "local" | "offline-cache";
@@ -25,14 +21,15 @@ function toRemotePath(localPath: string): string {
   return `${REMOTE_SYNC_PREFIX}${localPath}`;
 }
 
-async function fetchSynced<T>(localPath: string): Promise<{ data: T; source: SyncSource }> {
+async function fetchSynced<T>(localPath: string): Promise<{ data: T; source: SyncSource; serverUrl: string }> {
+  // 审查 P1-3：在请求发起瞬间固定目标服务器地址并发往该地址，响应携带发起时的 serverUrl，
+  // 杜绝切服瞬间晚到响应被贴上新服务器来源。
   const base = getRemoteBase();
   if (base) {
     const remotePath = toRemotePath(localPath);
+    const remoteUrl = `${base}${remotePath.startsWith("/") ? remotePath : `/${remotePath}`}`;
     try {
-      const res = await remoteScannerFetch(remotePath, {
-        headers: getStoredApiKey() ? { "X-Api-Key": getStoredApiKey()! } : undefined,
-      });
+      const res = await remoteScannerFetch(remoteUrl, undefined, { serverBase: base });
       if (!res.ok) {
         const status = res.status;
         let msg = res.statusText;
@@ -46,7 +43,7 @@ async function fetchSynced<T>(localPath: string): Promise<{ data: T; source: Syn
         }
         throw Object.assign(new Error(msg), { status });
       }
-      return { data: (await res.json()) as T, source: "remote" };
+      return { data: (await res.json()) as T, source: "remote", serverUrl: base };
     } catch (e: any) {
       if (e?.remoteAuthFailed || e?.remoteNotFound || e?.status === 401 || e?.status === 403 || e?.status === 404) throw e;
       // 安全（R32）：跨机明文被闸门拦下是**配置错误**，不是网络抖动。
@@ -56,7 +53,7 @@ async function fetchSynced<T>(localPath: string): Promise<{ data: T; source: Syn
     }
   }
   const data = await fetchJson<T>(localPath);
-  return { data, source: base ? "offline-cache" : "local" };
+  return { data, source: base ? "offline-cache" : "local", serverUrl: "" };
 }
 
 export const fetchCardsSynced = () => fetchSynced<any[]>("/api/cards?limit=500");
@@ -64,6 +61,7 @@ export const fetchCardsSynced = () => fetchSynced<any[]>("/api/cards?limit=500")
 export interface SyncedCardDetail {
   card: any;
   source: SyncSource;
+  serverUrl: string;
   /** 安全 R35：远端已配置但没连上，这份卡来自本机缓存，可能已经过期。 */
   stale: boolean;
 }
@@ -75,8 +73,8 @@ export interface SyncedCardDetail {
  * 现在调用方必须自己决定：stale 时要么停下，要么让老师显式确认离线继续。
  */
 export async function fetchCardDetailSynced(id: string): Promise<SyncedCardDetail> {
-  const { data, source } = await fetchSynced<any>(`/api/cards/${encodeURIComponent(id)}`);
-  return { card: data, source, stale: source === "offline-cache" };
+  const { data, source, serverUrl } = await fetchSynced<any>(`/api/cards/${encodeURIComponent(id)}`);
+  return { card: data, source, serverUrl, stale: source === "offline-cache" };
 }
 
 /**
@@ -99,8 +97,27 @@ export async function importCardLocally(card: { id: string }): Promise<void> {
     throw Object.assign(new Error(message || "导入答题卡到本机失败"), { status: res.status });
   }
 }
+export interface SyncedExam {
+  id: number;
+  name: string;
+  subject: string;
+  card_id: string | null;
+  card_title?: string | null;
+  card_sided?: string | null;
+  grade_id?: number | null;
+  grade_name?: string | null;
+  class_id?: number | null;
+  class_name?: string | null;
+  exam_date?: string | null;
+  status?: string;
+  participant_count?: number;
+  graded_count?: number;
+  created_at?: string;
+}
+
 export const fetchExamGroupsSynced = () => fetchSynced<any[]>("/api/exam-groups").then((r) => r.data);
-export const fetchExamsSynced = () => fetchSynced<any[]>("/api/exams?limit=200").then((r) => r.data);
+export const fetchExamsSyncedWithSource = () => fetchSynced<SyncedExam[]>("/api/exams?limit=200");
+export const fetchExamsSynced = () => fetchExamsSyncedWithSource().then((r) => r.data);
 export const fetchGradesSynced = async () => {
   try {
     return (await fetchSynced<any[]>("/api/classes/grades")).data;
@@ -114,8 +131,11 @@ export const fetchGradesSynced = async () => {
   }
 };
 
+export const fetchExamGroupDetailSyncedWithSource = (id: number | string) =>
+  fetchSynced<any>(`/api/exam-groups/${encodeURIComponent(String(id))}`);
+
 export const fetchExamGroupDetailSynced = (id: number | string) =>
-  fetchSynced<any>(`/api/exam-groups/${encodeURIComponent(String(id))}`).then((r) => r.data);
+  fetchExamGroupDetailSyncedWithSource(id).then((r) => r.data);
 
 export function startPolling(opts: { intervalMs?: number; onUpdate: () => void }): () => void {
   const ms = opts.intervalMs ?? 30000;

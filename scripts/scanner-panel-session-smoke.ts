@@ -258,7 +258,7 @@ try {
   assert(document.querySelector('[role="dialog"] img[src*="page-1"]'), "View opens the retained page image");
   await act(async () => { document.querySelector<HTMLButtonElement>('[aria-label="关闭"]')!.click(); }); await settle();
   await click("重新识别此卡"); await settle();
-  assert.deepEqual(retryRequests, [{ groupId: "1" }]);
+  assert.deepEqual(retryRequests, [{ groupId: "1", previewOnly: true }]);
   assert(document.body.textContent?.includes("重识别告警：历史灰度卷需改用彩色"),
     "重新识别返回的告警要显示在扫描告警区");
   await click("刷新汇总"); await settle();

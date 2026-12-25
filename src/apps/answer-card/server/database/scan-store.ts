@@ -8,6 +8,8 @@ export interface ScanSession {
   identity_mode: "strict" | "legacy";
   id: string;
   card_id: string;
+  exam_id?: number | null;
+  exam_origin?: "remote" | "local" | null;
   name: string;
   dpi: number;
   duplex: number;
@@ -82,13 +84,18 @@ const MAX_SESSION_WARNINGS = 20;
 export async function createSession(
   cardId: string,
   name: string,
-  config: { dpi?: number; duplex?: boolean; colorMode?: string; paperSize?: string; identityMode?: "strict" | "legacy" } = {}
+  config: { examId?: number | null; examOrigin?: "remote" | "local" | null; dpi?: number; duplex?: boolean; colorMode?: string; paperSize?: string; identityMode?: "strict" | "legacy" } = {}
 ): Promise<ScanSession> {
   const id = generateId();
+  const examOrigin: "remote" | "local" | null =
+    config.examOrigin === "remote" ? "remote" : config.examOrigin === "local" ? "local" : null;
+  const examId = examOrigin !== "remote" && typeof config.examId === "number" && Number.isSafeInteger(config.examId) && config.examId > 0
+    ? config.examId
+    : null;
   await db().run(`
-    INSERT INTO twain_scan_sessions (id, card_id, name, dpi, duplex, color_mode, paper_size, identity_mode, status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')
-  `, id, cardId, name, config.dpi ?? 300, config.duplex ? 1 : 0,
+    INSERT INTO twain_scan_sessions (id, card_id, exam_id, exam_origin, name, dpi, duplex, color_mode, paper_size, identity_mode, status)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+  `, id, cardId, examId, examOrigin, name, config.dpi ?? 300, config.duplex ? 1 : 0,
     config.colorMode ?? "color", config.paperSize ?? "A4", config.identityMode ?? "strict");
   return (await getSession(id))!;
 }
@@ -127,6 +134,17 @@ export async function updateSessionStatus(
     "UPDATE twain_scan_sessions SET status = ?, error_msg = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
     status, errorMsg ?? null, id
   );
+}
+
+/** 仅允许从 pending 进入 scanning，防止启动异步窗口覆盖已经落库的 cancelled 终态。 */
+export async function transitionPendingToScanning(id: string): Promise<boolean> {
+  const result = await db().run(
+    `UPDATE twain_scan_sessions
+     SET status = 'scanning', updated_at = CURRENT_TIMESTAMP
+     WHERE id = ? AND status = 'pending'`,
+    id
+  );
+  return result.changes > 0;
 }
 
 /** 只允许从非终态进入终态，避免完成/错误覆盖已经落库的取消或其他终态。 */
@@ -207,6 +225,81 @@ export async function createScanRecord(params: {
   return (await getScanRecord(id))!;
 }
 
+/**
+ * 审查 P1-5：单事务内幂等建档并按实存记录数刷新 page_count。
+ * 按 (session_id, page_num, side) 在事务内查重，杜绝流式落页、终态补页或磁盘补录在瞬时异常后重复建档，
+ * 同时直接构造返回行，避免提交后回读失败导致调用方误判未落库。
+ */
+export async function createScanRecordAtomic(params: {
+  sessionId: string;
+  cardId: string;
+  imagePath: string;
+  pageNum: number;
+  side?: "front" | "back";
+}): Promise<{ record: ScanRecord; inserted: boolean }> {
+  const side = params.side ?? "front";
+  return await db().transaction(async (tx) => {
+    // 审查 P2-4：MariaDB InnoDB 默认 REPEATABLE READ，先锁会话行并用 FOR UPDATE 做当前读查重，
+    // 确保多连接并发落同会话同页同面时严格串行且幂等返回同一条记录。
+    if (tx.dialect === "mariadb") {
+      await tx.get("SELECT id FROM twain_scan_sessions WHERE id = ? FOR UPDATE", params.sessionId);
+    }
+    const existing = await tx.get(
+      tx.dialect === "mariadb"
+        ? `SELECT * FROM twain_scan_records
+           WHERE session_id = ? AND page_num = ? AND side = ?
+           LIMIT 1 FOR UPDATE`
+        : `SELECT * FROM twain_scan_records
+           WHERE session_id = ? AND page_num = ? AND side = ?
+           LIMIT 1`,
+      params.sessionId,
+      params.pageNum,
+      side
+    ) as ScanRecord | undefined;
+    if (existing) {
+      return { record: existing, inserted: false };
+    }
+    const id = generateId();
+    const createdAt = new Date().toISOString();
+    await tx.run(
+      `INSERT INTO twain_scan_records (id, session_id, card_id, image_path, page_num, side, ocr_status)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending')`,
+      id,
+      params.sessionId,
+      params.cardId,
+      params.imagePath,
+      params.pageNum,
+      side
+    );
+    await tx.run(
+      `UPDATE twain_scan_sessions
+       SET page_count = (SELECT COUNT(*) FROM twain_scan_records WHERE session_id = ?),
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`,
+      params.sessionId,
+      params.sessionId
+    );
+    return {
+      inserted: true,
+      record: {
+        id,
+        session_id: params.sessionId,
+        card_id: params.cardId,
+        image_path: params.imagePath,
+        page_num: params.pageNum,
+        side,
+        student_id: null,
+        student_conf: null,
+        ocr_status: "pending",
+        ocr_error: null,
+        scan_quality: null,
+        recognized_at: null,
+        created_at: createdAt,
+      },
+    };
+  });
+}
+
 export async function getScanRecord(id: string): Promise<ScanRecord | undefined> {
   return await db().get("SELECT * FROM twain_scan_records WHERE id = ?", id) as ScanRecord | undefined;
 }
@@ -228,6 +321,26 @@ export async function listScanRecords(sessionId: string): Promise<ScanRecord[]> 
   ) as ScanRecord[];
 }
 
+/** 按物理页序（先正面后反面）取出本会话下一条待识别记录，供有界流式识别 worker 消费。 */
+export async function getNextPendingScanRecord(sessionId: string): Promise<ScanRecord | undefined> {
+  return await db().get(
+    `SELECT * FROM twain_scan_records
+     WHERE session_id = ? AND ocr_status = 'pending'
+     ORDER BY page_num ASC, CASE side WHEN 'front' THEN 0 ELSE 1 END ASC
+     LIMIT 1`,
+    sessionId
+  ) as ScanRecord | undefined;
+}
+
+export async function listRecognitionResultsBySession(sessionId: string): Promise<RecognitionResultRow[]> {
+  return await db().all(
+    `SELECT r.* FROM twain_recognition_results r
+     JOIN twain_scan_records s ON s.id = r.scan_record_id
+     WHERE s.session_id = ?`,
+    sessionId
+  ) as RecognitionResultRow[];
+}
+
 export async function listScanRecordsByCard(cardId: string, d = db()): Promise<ScanRecord[]> {
   return await d.all(
     "SELECT * FROM twain_scan_records WHERE card_id = ? ORDER BY created_at DESC",
@@ -240,17 +353,27 @@ export async function updateScanOcrResult(
   studentId: string | null,
   studentConf: number | null,
   status: ScanRecord["ocr_status"],
-  error?: string
+  error?: string,
+  d = db()
 ): Promise<void> {
-  await db().run(`
+  await d.run(`
     UPDATE twain_scan_records
     SET student_id = ?, student_conf = ?, ocr_status = ?, ocr_error = ?, recognized_at = CURRENT_TIMESTAMP
     WHERE id = ?
   `, studentId, studentConf, status, error ?? null, id);
 }
 
-export async function updateScanQuality(id: string, quality: number): Promise<void> {
-  await db().run("UPDATE twain_scan_records SET scan_quality = ? WHERE id = ?", quality, id);
+/** 致命错误收尾：把仍停留在 pending/processing 的记录显式标记为 failed，避免错误会话永久卡在 409 无法重识别。 */
+export async function failUnfinishedScanRecords(sessionId: string, errorMsg: string): Promise<void> {
+  await db().run(`
+    UPDATE twain_scan_records
+    SET ocr_status = 'failed', ocr_error = ?, recognized_at = CURRENT_TIMESTAMP
+    WHERE session_id = ? AND ocr_status IN ('pending', 'processing')
+  `, errorMsg, sessionId);
+}
+
+export async function updateScanQuality(id: string, quality: number | null, d = db()): Promise<void> {
+  await d.run("UPDATE twain_scan_records SET scan_quality = ? WHERE id = ?", quality, id);
 }
 
 /** 单条删除的格选清理，供批量删除复用（同一事务内，别再各写一套 SQL）。 */

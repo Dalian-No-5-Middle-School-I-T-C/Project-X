@@ -3,7 +3,13 @@
 // 协议沿用服务端既有三步接口：POST sessions → POST pages(逐页 multipart) → POST complete。
 // 韧性：单页自动重试 2 次（退避 1s/3s，同 token 服务端幂等覆盖）；断线/api_disabled 转 paused，
 // 网络恢复自动续传；存在彻底失败页时不发 complete（服务端会话保持可续传态）。
-import { authFetch, ensureScannerRemoteGate, getStoredApiKey, remoteScannerFetch } from "../auth/api";
+import {
+  authFetch,
+  ensureScannerRemoteGate,
+  getStoredApiKey,
+  isResolvedUrlMatchingServerBase,
+  remoteScannerFetch,
+} from "../auth/api";
 import { SERVER_URL_KEY, readServerUrl } from "./scannerMode";
 import { assertCredentialTransportAllowed } from "./remoteCredentialTransport";
 import { serverStatus, type ServerStatusKind } from "./remoteServerStatus";
@@ -83,6 +89,12 @@ export interface StartUploadInput {
   localSessionId?: string;
   /** 本场考试。远端重复卷按姓名匹配时用；没有就只能手输考号。 */
   examId?: number | null;
+  /**
+   * 审查 P1-1：仅当用户明确从远端服务器列表选中考试时携带的权威远端考试 ID 与来源地址。
+   * 绝不能把本机推断/回退的 examId 混发给远端 /api/scanner/upload/sessions。
+   */
+  remoteExamId?: number | null;
+  remoteExamServerUrl?: string;
   pages: UploadPageInput[];
 }
 
@@ -145,6 +157,8 @@ interface JobRecord {
   cardId: string;
   localSessionId?: string;
   examId?: number | null;
+  remoteExamId?: number | null;
+  remoteExamServerUrl?: string;
   /** 安全 R35：随会话创建上报的卡版本指纹，服务端据此拒绝旧版本上传 */
   cardVersion: string;
   dpi: number;
@@ -208,7 +222,8 @@ function readRemoteBase(): string {
 
 function defaultTimeoutSignal(ms: number): AbortSignal {
   const controller = new AbortController();
-  setTimeout(() => void controller.abort(), ms);
+  const timer = setTimeout(() => void controller.abort(), ms);
+  (timer as unknown as { unref?: () => void }).unref?.();
   return controller.signal;
 }
 
@@ -300,6 +315,11 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
     // 快照：用创建时的 base/key，避免切服后把 A 的 session 发往 B
     return (url: string, init?: RequestInit) => {
       const headers = new Headers(init?.headers);
+      const isAbsolute = /^[a-z][a-z0-9+.-]*:/i.test(url);
+      const resolved = isAbsolute ? url : `${j.remoteBase}${url.startsWith("/") ? url : `/${url}`}`;
+      if (isAbsolute && !isResolvedUrlMatchingServerBase(resolved, j.remoteBase)) {
+        return Promise.reject(new Error("上传请求目标与任务绑定服务器不一致，拒绝发送凭据"));
+      }
       const sendsCredential = Boolean(j.apiKey) || headers.has("X-Api-Key") || headers.has("Authorization");
       // 安全（R32）：快照里记的是**建任务时**的地址，闸门必须按这个地址判，
       // 否则「先配 https 建任务、再改成 http」会把 Key 送到明文目标上。
@@ -312,7 +332,6 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
         }
       }
       if (j.apiKey && !headers.has("X-Api-Key")) headers.set("X-Api-Key", j.apiKey);
-      const resolved = /^[a-z][a-z0-9+.-]*:/i.test(url) ? url : `${j.remoteBase}${url.startsWith("/") ? url : `/${url}`}`;
       // 与 remoteScannerFetch 同一口径：先装好编码限制，再创建远端请求。
       return ensureScannerRemoteGate().then(() => {
         if (j.cancelled) throw cancelledError(j);
@@ -448,6 +467,8 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
     if (j && j.remoteBase) {
       const currentBase = readRemoteBase();
       if (currentBase && j.remoteBase !== currentBase) return true;
+      // 审查 P1-1：绑定了远端考试的任务必须发往原服务器；若服务器配置被清空同样暂停。
+      if (j.remoteExamId !== null && !currentBase) return true;
     }
     const kind = getServerKind();
     return kind === "offline" || kind === "api_disabled";
@@ -467,8 +488,15 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
 
 /** 网络/探活变化时由接线层调用：放行满足恢复条件的暂停任务（孤悬任务维持暂停） */
   function notifyNetworkChanged(): void {
+    const currentBase = readRemoteBase();
     for (const j of jobs) {
-      if (j.status === "paused" && !shouldPauseNow(j)) wakePausedJob(j);
+      if (j.status === "paused" && !shouldPauseNow(j)) {
+        // 审查 P1-4：切回原服务器时，仅从原服务器专属槽位刷新尚未建会话任务的 API Key，绝不混入其他服务器密钥。
+        if (!j.remoteSessionId && j.remoteBase && j.remoteBase === currentBase) {
+          j.apiKey = getStoredApiKey(j.remoteBase);
+        }
+        wakePausedJob(j);
+      }
     }
   }
 
@@ -480,11 +508,30 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
       throw Object.assign(new Error("未能确定本机答题卡版本，请重新选择该答题卡（联网同步）后再上传"), { noRetry: true });
     }
     const fetcher = jobFetch(j);
+    // 审查 P1-1：已显式绑定远端考试的任务必须严格匹配原服务器地址，禁止省略 examId 退化上传到另一台服务器。
+    const normalizedOrigin = (j.remoteExamServerUrl ?? "").trim().replace(/\/+$/, "");
+    let explicitExamId: number | undefined;
+    if (j.remoteExamId != null) {
+      if (
+        !Number.isSafeInteger(j.remoteExamId)
+        || j.remoteExamId <= 0
+        || !normalizedOrigin
+        || normalizedOrigin !== j.remoteBase
+        || (readRemoteBase() && readRemoteBase() !== j.remoteBase)
+      ) {
+        throw Object.assign(
+          new Error("所选远端考试与当前服务器不一致，已阻止上传；请切回原服务器后重试"),
+          { noRetry: true }
+        );
+      }
+      explicitExamId = j.remoteExamId;
+    }
     const res = await fetcher("/api/scanner/upload/sessions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         cardId: j.cardId,
+        ...(explicitExamId !== undefined ? { examId: explicitExamId } : {}),
         cardVersion: j.cardVersion,
         name: j.name,
         dpi: j.dpi,
@@ -729,11 +776,15 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
       if (j.cancelled) throw cancelledError(j);
       if (shouldPauseNow(j)) {
         const paused = waitForResume(j);
+        const currentBase = readRemoteBase();
+        const serverSwitched = Boolean(j.remoteBase && currentBase !== j.remoteBase);
         setStatus(
           j,
           "paused",
-          j.remoteBase && readRemoteBase() && j.remoteBase !== readRemoteBase()
-            ? `${phaseLabel}暂停：服务器已切换，原任务需取消后重新上传`
+          serverSwitched
+            ? (j.remoteExamId !== null
+              ? `${phaseLabel}暂停：所选考试属于原服务器（${j.remoteBase}），请切回原服务器后继续`
+              : `${phaseLabel}暂停：服务器已切换，原任务需取消后重新上传`)
             : `${phaseLabel}中断：已断线，网络恢复后将自动续传`,
         );
         await paused;
@@ -1119,6 +1170,26 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
         else if (page !== anchor) page.anchor = anchor;
       }
     }
+    // 审查 P2-1：严格区分「未指定远端考试（undefined/null）」与「非法显式参数」，后者直接拒绝建任务，
+    // 禁止静默降级为无 examId 上传。
+    let parsedRemoteExamId: number | null = null;
+    let pinnedExamOrigin = "";
+    if (input.remoteExamId !== undefined && input.remoteExamId !== null) {
+      const origin = (input.remoteExamServerUrl ?? "").trim().replace(/\/+$/, "");
+      if (
+        typeof input.remoteExamId !== "number"
+        || !Number.isSafeInteger(input.remoteExamId)
+        || input.remoteExamId <= 0
+        || !origin
+      ) {
+        throw new Error("非法的远端考试参数，已阻止创建上传任务");
+      }
+      parsedRemoteExamId = input.remoteExamId;
+      pinnedExamOrigin = origin;
+    }
+    const currentRemoteBase = readRemoteBase();
+    // 审查 P1-1 + P1-4：显式远端考试任务将 remoteBase 锁死在原考试所属服务器，且仅读取该服务器专属 API Key。
+    const pinnedRemoteBase = pinnedExamOrigin || currentRemoteBase;
     const job: JobRecord = {
       id: genId(),
       kind: input.kind,
@@ -1126,6 +1197,8 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
       cardId: input.cardId,
       localSessionId: input.localSessionId,
       examId: input.examId ?? null,
+      remoteExamId: parsedRemoteExamId,
+      remoteExamServerUrl: pinnedExamOrigin,
       cardVersion: input.cardVersion,
       dpi: input.dpi ?? 300,
       paperSize: input.paperSize ?? "A4",
@@ -1138,8 +1211,8 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
       message: "",
       createdAt: Date.now(),
       pauseWaiter: null,
-      remoteBase: readRemoteBase(),
-      apiKey: getStoredApiKey(),
+      remoteBase: pinnedRemoteBase,
+      apiKey: pinnedRemoteBase ? getStoredApiKey(pinnedRemoteBase) : null,
       cancelled: false,
       abortController: new AbortController(),
     };
@@ -1158,7 +1231,7 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
     // snapshot. Existing sessions remain owned by the original key, and a key
     // configured for another server must never be sent to this job's server.
     if (!j.remoteSessionId && j.remoteBase === readRemoteBase()) {
-      j.apiKey = getStoredApiKey();
+      j.apiKey = j.remoteBase ? getStoredApiKey(j.remoteBase) : null;
     }
     try { persistRecovery(j); }
     catch (error) { setStatus(j, "error", friendlyErr(error)); return; }

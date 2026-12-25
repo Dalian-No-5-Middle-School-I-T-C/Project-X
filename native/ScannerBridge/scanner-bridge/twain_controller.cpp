@@ -642,6 +642,45 @@ ScanResult TwainController::scan(const ScanConfig& config) {
     // 状态机约定：waitForState(6) 等 MSG_XFERREADY（processTwainEvent 置 m_state=6）；
     // XFERDONE 后立即 ENDXFER；剩余数非零则回状态 6 直接继续传输，
     // 剩余数为零才回状态 5 等待新的 XFERREADY。
+    auto emitPageSaved = [](const PageResult& page) {
+        auto jsonStr = [](const std::string& raw) {
+            std::string out;
+            out.reserve(raw.size() + 8);
+            for (unsigned char c : raw) {
+                switch (c) {
+                    case '"': out += "\\\""; break;
+                    case '\\': out += "\\\\"; break;
+                    case '\b': out += "\\b"; break;
+                    case '\f': out += "\\f"; break;
+                    case '\n': out += "\\n"; break;
+                    case '\r': out += "\\r"; break;
+                    case '\t': out += "\\t"; break;
+                    default:
+                        if (c < 0x20) {
+                            char buf[8];
+                            snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                            out += buf;
+                        } else {
+                            out += static_cast<char>(c);
+                        }
+                }
+            }
+            return out;
+        };
+        fprintf(
+            stderr,
+            "[ScannerBridge][PAGE_SAVED] {\"path\":\"%s\",\"page\":%d,\"side\":\"%s\",\"width\":%d,\"height\":%d,\"dpi_x\":%.4f,\"dpi_y\":%.4f}\n",
+            jsonStr(page.filePath).c_str(),
+            page.pageNumber,
+            jsonStr(page.side).c_str(),
+            page.width,
+            page.height,
+            page.dpiX,
+            page.dpiY
+        );
+        fflush(stderr);
+    };
+
     int pageNum = 0;
     bool hasMorePages = true;
     
@@ -684,6 +723,7 @@ ScanResult TwainController::scan(const ScanConfig& config) {
                 break;
             }
             result.pages.push_back(pageResult);
+            emitPageSaved(pageResult);
         }
         
         // XFERDONE 后立即 ENDXFER，查询剩余张数
@@ -743,6 +783,7 @@ ScanResult TwainController::scan(const ScanConfig& config) {
                 break;
             }
             result.pages.push_back(pageResult);
+            emitPageSaved(pageResult);
             
             // 背面传输完成后再次 ENDXFER，推进到下一页
             memset(&pending, 0, sizeof(pending));
@@ -771,6 +812,7 @@ ScanResult TwainController::scan(const ScanConfig& config) {
         
         fprintf(stderr, "[ScannerBridge] page %d done, pending=%d\n",
             pageNum, static_cast<int>(pending.Count));
+        fflush(stderr);
         if (config.maxPages > 0 && pageNum >= config.maxPages) break;
         hasMorePages = shouldWaitForTransfer(pending.Count);
     }
@@ -1433,17 +1475,32 @@ bool TwainController::saveDIBToFile(HANDLE hDib, const std::string& filePath, Pa
     LONG quality = 90;
     encoderParams.Parameter[0].Value = &quality;
     
-    // Convert path to wide string
+    // Convert target and temporary paths to wide strings — write to .part then atomically rename
+    // so downstream streaming consumers (sharp / recognizer) never read a half-written JPEG.
+    const std::string tmpFilePath = filePath + ".part";
     int wlen = MultiByteToWideChar(CP_UTF8, 0, filePath.c_str(), -1, nullptr, 0);
     std::wstring wpath(wlen, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, filePath.c_str(), -1, &wpath[0], wlen);
+    int wtmpLen = MultiByteToWideChar(CP_UTF8, 0, tmpFilePath.c_str(), -1, nullptr, 0);
+    std::wstring wtmpPath(wtmpLen, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, tmpFilePath.c_str(), -1, &wtmpPath[0], wtmpLen);
     
-    Gdiplus::Status status = bitmap->Save(wpath.c_str(), &jpegClsid, &encoderParams);
+    Gdiplus::Status status = bitmap->Save(wtmpPath.c_str(), &jpegClsid, &encoderParams);
     
     delete bitmap;
     
+    if (status != Gdiplus::Ok) {
+        DeleteFileW(wtmpPath.c_str());
+        return false;
+    }
+    if (!MoveFileExW(wtmpPath.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(wtmpPath.c_str());
+        logError("Failed to finalize saved image file: " + filePath);
+        return false;
+    }
+
     result.filePath = filePath;
-    return status == Gdiplus::Ok;
+    return true;
 }
 
 bool TwainController::captureFileTransfer(

@@ -45,8 +45,36 @@ function writeJson(key: string, value: unknown): boolean {
   }
 }
 
-export function readPostprocessSessions(cardId: string, userId?: number | null): PostprocessSessionRef[] {
-  const saved = readJson<{ at?: number; userId?: unknown; sessions?: unknown }>(sessionsKey(cardId, userId));
+export type ExamOriginSource = "remote" | "local";
+
+export interface ExamScopeRef {
+  examId?: number | null;
+  examSource?: ExamOriginSource | null;
+  examServerUrl?: string;
+}
+
+function normalizeExamScope(examId?: number | null): number | null {
+  return typeof examId === "number" && Number.isSafeInteger(examId) && examId > 0 ? examId : null;
+}
+
+function normalizeExamOriginSegment(examId?: number | null, examSource?: ExamOriginSource | null, examServerUrl?: string): string {
+  const id = normalizeExamScope(examId);
+  if (id === null) return "";
+  const src = examSource === "remote" ? "remote" : examSource === "local" ? "local" : "unspecified";
+  const server = src === "remote" ? (examServerUrl ?? "").trim().replace(/\/+$/, "") : "";
+  return server ? `/exam:${src}:${encodeURIComponent(server)}:${id}` : `/exam:${src}:${id}`;
+}
+
+export function readPostprocessSessions(
+  cardId: string,
+  userId?: number | null,
+  examId?: number | null,
+  examSource?: ExamOriginSource | null,
+  examServerUrl?: string,
+): PostprocessSessionRef[] {
+  const saved = readJson<{ at?: number; userId?: unknown; sessions?: unknown }>(
+    sessionsKey(cardId, userId, examId, examSource, examServerUrl)
+  );
   if (!saved || typeof saved.at !== "number" || Date.now() - saved.at > MAX_AGE_MS || !Array.isArray(saved.sessions)) return [];
   if (userId != null && saved.userId !== userId) return [];
   return saved.sessions.filter((item): item is PostprocessSessionRef => Boolean(item)
@@ -54,14 +82,32 @@ export function readPostprocessSessions(cardId: string, userId?: number | null):
     && typeof (item as PostprocessSessionRef).pageCount === "number");
 }
 
-export function writePostprocessSessions(cardId: string, sessions: PostprocessSessionRef[], userId?: number | null): void {
+export function writePostprocessSessions(
+  cardId: string,
+  sessions: PostprocessSessionRef[],
+  userId?: number | null,
+  examId?: number | null,
+  examSource?: ExamOriginSource | null,
+  examServerUrl?: string,
+): void {
   if (!cardId) return;
-  writeJson(sessionsKey(cardId, userId), { at: Date.now(), userId: typeof userId === "number" ? userId : null, sessions });
+  writeJson(sessionsKey(cardId, userId, examId, examSource, examServerUrl), {
+    at: Date.now(),
+    userId: typeof userId === "number" ? userId : null,
+    sessions,
+  });
 }
 
-/** 扫描机常多人共用：会话列表按「账号 + 卡」存，否则后一个人打开同一张卡会把前一个人的恢复入口顶掉。 */
-function sessionsKey(cardId: string, userId?: number | null): string {
-  return `${SESSIONS_PREFIX}/${typeof userId === "number" ? userId : "anon"}/${encodeURIComponent(cardId)}`;
+/** 扫描机常多人共用且同卡可能复用到多场/多端考试：按「账号 + 卡（+ 来源/地址/考试）」隔离恢复列表。 */
+function sessionsKey(
+  cardId: string,
+  userId?: number | null,
+  examId?: number | null,
+  examSource?: ExamOriginSource | null,
+  examServerUrl?: string,
+): string {
+  const base = `${SESSIONS_PREFIX}/${typeof userId === "number" ? userId : "anon"}/${encodeURIComponent(cardId)}`;
+  return `${base}${normalizeExamOriginSegment(examId, examSource, examServerUrl)}`;
 }
 
 /**
@@ -86,31 +132,82 @@ function activeKey(userId?: number | null): string {
   return `${ACTIVE_KEY}/${typeof userId === "number" ? userId : "anon"}`;
 }
 
-export function readActivePostprocess(userId?: number | null): { cardId: string; cardTitle: string; userId: number | null; at: number } | null {
-  const saved = readJson<{ cardId?: unknown; cardTitle?: unknown; userId?: unknown; at?: unknown }>(activeKey(userId));
+export interface ActivePostprocessInfo {
+  cardId: string;
+  cardTitle: string;
+  examId: number | null;
+  examSource: ExamOriginSource | null;
+  examServerUrl: string;
+  examName: string;
+  participantCount: number;
+  userId: number | null;
+  at: number;
+}
+
+export function readActivePostprocess(userId?: number | null): ActivePostprocessInfo | null {
+  const saved = readJson<{
+    cardId?: unknown;
+    cardTitle?: unknown;
+    examId?: unknown;
+    examSource?: unknown;
+    examServerUrl?: unknown;
+    examName?: unknown;
+    participantCount?: unknown;
+    userId?: unknown;
+    at?: unknown;
+  }>(activeKey(userId));
   if (!saved || typeof saved.cardId !== "string" || typeof saved.at !== "number"
     || Date.now() - saved.at > MAX_AGE_MS) return null;
   if (userId != null && saved.userId !== userId) return null;
+  const parsedExamId = Number(saved.examId);
+  const examSource: ExamOriginSource | null =
+    saved.examSource === "remote" ? "remote" : saved.examSource === "local" ? "local" : null;
   return {
     cardId: saved.cardId,
     cardTitle: typeof saved.cardTitle === "string" ? saved.cardTitle : saved.cardId,
+    examId: Number.isSafeInteger(parsedExamId) && parsedExamId > 0 ? parsedExamId : null,
+    examSource,
+    examServerUrl: typeof saved.examServerUrl === "string" ? saved.examServerUrl : "",
+    examName: typeof saved.examName === "string" ? saved.examName : "",
+    participantCount: typeof saved.participantCount === "number" && saved.participantCount >= 0 ? saved.participantCount : 0,
     userId: typeof saved.userId === "number" ? saved.userId : null,
     at: saved.at,
   };
 }
 
-export function writeActivePostprocess(cardId: string, cardTitle: string, userId: number | null | undefined): void {
+export function writeActivePostprocess(
+  cardId: string,
+  cardTitle: string,
+  userId: number | null | undefined,
+  exam?: { examId?: number | null; examSource?: ExamOriginSource | null; examServerUrl?: string; examName?: string; participantCount?: number }
+): void {
   if (!cardId) return;
-  writeJson(activeKey(userId), { cardId, cardTitle, userId: typeof userId === "number" ? userId : null, at: Date.now() });
+  writeJson(activeKey(userId), {
+    cardId,
+    cardTitle,
+    examId: normalizeExamScope(exam?.examId),
+    examSource: exam?.examSource === "remote" ? "remote" : exam?.examSource === "local" ? "local" : null,
+    examServerUrl: (exam?.examServerUrl ?? "").trim().replace(/\/+$/, ""),
+    examName: exam?.examName ?? "",
+    participantCount: typeof exam?.participantCount === "number" && exam.participantCount >= 0 ? exam.participantCount : 0,
+    userId: typeof userId === "number" ? userId : null,
+    at: Date.now(),
+  });
 }
 
 export function clearActivePostprocess(userId?: number | null): void {
   try { localStorage.removeItem(activeKey(userId)); } catch { /* ignore */ }
 }
 
-/** 多人共用一台扫描机时，停留视图也按账号存：别人打开同一张卡不会把「停在哪」改掉。 */
-export function readPostprocessView(cardId: string, userId?: number | null): PostprocessViewState | null {
-  const saved = readJson<PostprocessViewState & { at?: number }>(viewKey(cardId, userId));
+/** 多人共用一台扫描机或同卡复用到多场/多端考试时，停留视图按「账号 + 卡（+ 来源/地址/考试）」隔离。 */
+export function readPostprocessView(
+  cardId: string,
+  userId?: number | null,
+  examId?: number | null,
+  examSource?: ExamOriginSource | null,
+  examServerUrl?: string,
+): PostprocessViewState | null {
+  const saved = readJson<PostprocessViewState & { at?: number }>(viewKey(cardId, userId, examId, examSource, examServerUrl));
   if (!saved || typeof saved.at !== "number" || Date.now() - saved.at > MAX_AGE_MS) return null;
   if (saved.view !== "results" && saved.view !== "correction" && saved.view !== "queue") return null;
   if (typeof saved.sessionId !== "string" || typeof saved.groupId !== "string") return null;
@@ -122,15 +219,35 @@ export function readPostprocessView(cardId: string, userId?: number | null): Pos
   };
 }
 
-export function writePostprocessView(cardId: string, state: PostprocessViewState, userId?: number | null): void {
-  writeJson(viewKey(cardId, userId), { ...state, at: Date.now() });
+export function writePostprocessView(
+  cardId: string,
+  state: PostprocessViewState,
+  userId?: number | null,
+  examId?: number | null,
+  examSource?: ExamOriginSource | null,
+  examServerUrl?: string,
+): void {
+  writeJson(viewKey(cardId, userId, examId, examSource, examServerUrl), { ...state, at: Date.now() });
 }
 
 /** 正常离开后处理页时清掉停留位置；只有闪退/进程崩溃不会走到这里，才会在下次打开时恢复。 */
-export function clearPostprocessView(cardId: string, userId?: number | null): void {
-  try { localStorage.removeItem(viewKey(cardId, userId)); } catch { /* ignore */ }
+export function clearPostprocessView(
+  cardId: string,
+  userId?: number | null,
+  examId?: number | null,
+  examSource?: ExamOriginSource | null,
+  examServerUrl?: string,
+): void {
+  try { localStorage.removeItem(viewKey(cardId, userId, examId, examSource, examServerUrl)); } catch { /* ignore */ }
 }
 
-function viewKey(cardId: string, userId?: number | null): string {
-  return `${VIEW_PREFIX}/${typeof userId === "number" ? userId : "anon"}/${encodeURIComponent(cardId)}`;
+function viewKey(
+  cardId: string,
+  userId?: number | null,
+  examId?: number | null,
+  examSource?: ExamOriginSource | null,
+  examServerUrl?: string,
+): string {
+  const base = `${VIEW_PREFIX}/${typeof userId === "number" ? userId : "anon"}/${encodeURIComponent(cardId)}`;
+  return `${base}${normalizeExamOriginSegment(examId, examSource, examServerUrl)}`;
 }

@@ -5,14 +5,20 @@ import {
 } from "../../../../server/services/scannerSubmissions";
 import { scannerLegacyRecoveryRouter } from "../../../../server/routes/scanner-legacy-recovery";
 import {
+  enforceScannerCardScope,
   filterRecognitionJson,
+  parseOptionalPositiveExamId,
   requireScannerCardScope,
   requireScannerExamScope,
   requireScannerRecordScope,
   scanPageAllowed,
   scanPageScopeOf,
-  scanRecordLayoutPage
+  scanRecordLayoutPage,
 } from "../../../../server/middleware/scanner-scope";
+import { objectiveQuestionNumbers } from "../../../../shared/grading";
+import { buildLayout } from "../../../../shared/layout";
+import { mapScanPageToLayout } from "../../../../shared/scanPages";
+import type { AnswerCard } from "../../../../shared/types";
 import { parseIdentityMode } from "../../../../shared/cardIdentity";
 import { resolveScannerExam } from "../../../../server/services/scannerExam";
 import { parseRecognitionDpi } from "../helpers";
@@ -26,6 +32,7 @@ import { isScanWorkerActive } from "./scanWorkers";
 import {
   listScanRecords,
   listScanRecordsByCard,
+  listRecognitionResultsBySession,
   getScanRecordWithResult,
   deleteScanRecord,
   deleteScanRecordInTransaction,
@@ -186,8 +193,36 @@ export function createScannerRouter(twainEnabled = true): Router {
           return;
         }
 
+        const parsedExam = parseOptionalPositiveExamId(body.examId);
+        if (!parsedExam.ok) {
+          res.status(400).json({ message: parsedExam.message });
+          return;
+        }
+        const examId = parsedExam.examId;
+        const rawOrigin: unknown = (body as { examOrigin?: unknown }).examOrigin;
+        let examOrigin: "remote" | "local" | null = null;
+        if (rawOrigin !== undefined && rawOrigin !== null && rawOrigin !== "") {
+          if (rawOrigin !== "remote" && rawOrigin !== "local") {
+            res.status(400).json({ message: "examOrigin 必须为 remote 或 local" });
+            return;
+          }
+          examOrigin = rawOrigin;
+        }
+        if (examOrigin === "remote" && examId !== null) {
+          res.status(400).json({ message: "远端考试暂存会话不能绑定本机 examId" });
+          return;
+        }
+
+        const cardId = safeId(body.cardId);
+        // 审查 P2-2：无论是否显式传入 examId，均走与上传会话创建一致的卡片/考试归属授权校验
+        // （未绑定本机答题卡会正常放行，无权访问所属考试的教师则被 403 拒绝）。
+        const allowed = await enforceScannerCardScope(req, res, cardId, { examId });
+        if (!allowed) return;
+
         const config: ScanSessionConfig = {
-          cardId: safeId(body.cardId),
+          cardId,
+          examId,
+          examOrigin,
           identityMode: parseIdentityMode(body.identityMode),
           sessionName: body.sessionName || `扫描_${new Date().toLocaleDateString("zh-CN")}`,
           sourceName: body.sourceName || "",
@@ -289,6 +324,36 @@ export function createScannerRouter(twainEnabled = true): Router {
           res.write(`data: ${JSON.stringify({ sessionId, type: "warning", message: text })}\n\n`);
         };
 
+        // 审查 P1-1：题块级教师订阅 SSE 时，按该连接自身的 scanPageScope 过滤每一条页面/识别事件，
+        // 避免越权收到他人题块的作答摘要或整卷分数。
+        const scope = scanPageScopeOf(res);
+        let scopeCard: AnswerCard | null = null;
+        let allowedObjectiveQuestions: Set<number> | null = null;
+
+        const filterEventForScope = (event: ScanProgressEvent): ScanProgressEvent | null => {
+          if (!scope?.restricted) return event;
+          if (event.type !== "page_done" && event.type !== "ocr_page_done") return event;
+          const layoutPage = typeof event.layoutPage === "number" && event.layoutPage > 0
+            ? event.layoutPage
+            : scanRecordLayoutPage(scopeCard, event.pageNum ?? 0, event.side === "back" ? "back" : "front");
+          if (!scanPageAllowed(scope, layoutPage)) return null;
+          if (event.type === "ocr_page_done") {
+            const filteredAnswers = allowedObjectiveQuestions && Array.isArray(event.objectiveAnswers)
+              ? event.objectiveAnswers.filter((item) => allowedObjectiveQuestions!.has(item.q))
+              : undefined;
+            return {
+              ...event,
+              objectiveAnswers: filteredAnswers && filteredAnswers.length > 0 ? filteredAnswers : undefined,
+              objectiveScore: null,
+              subjectiveScore: null,
+              totalScore: null,
+              maxScore: null,
+              needsReviewCount: undefined,
+            };
+          }
+          return event;
+        };
+
         // 初始化要先排空告警队列并补发旧告警。监听器必须提前注册，防止这段窗口漏掉实时事件；
         // 但终态在初始化完成前不能关流，否则补发会被 writableEnded 直接跳过。
         let bootstrapped = false;
@@ -301,8 +366,10 @@ export function createScannerRouter(twainEnabled = true): Router {
             return;
           }
           if (terminalSent) return;
-          res.write(`data: ${JSON.stringify(event)}\n\n`);
-          if (event.type === "done" || event.type === "error" || event.type === "cancelled") {
+          const filtered = filterEventForScope(event);
+          if (!filtered) return;
+          res.write(`data: ${JSON.stringify(filtered)}\n\n`);
+          if (filtered.type === "done" || filtered.type === "error" || filtered.type === "cancelled") {
             terminalSent = true;
             // 终态即移除自己（不依赖 close 事件的延迟清理），缩小竞态窗口
             removeHandler();
@@ -333,6 +400,17 @@ export function createScannerRouter(twainEnabled = true): Router {
         // 同一时点，否则读到旧 warnings_json 就补发、关流，稍后落库的告警永久丢失。
         await flushSessionWarnings(sessionId);
         const session = await getSession(sessionId);
+        if (scope?.restricted && session?.card_id) {
+          scopeCard = await findCardForLayout(session.card_id);
+          allowedObjectiveQuestions = new Set<number>();
+          if (scopeCard) {
+            for (const block of scopeCard.bodyBlocks) {
+              if (block.type === "objective" && scope.blocks.has(block.id)) {
+                for (const qNum of objectiveQuestionNumbers(block)) allowedObjectiveQuestions.add(qNum);
+              }
+            }
+          }
+        }
         if (res.writableEnded || res.destroyed) return;
         // 断线重连或订阅过晚时，先把落在会话行上的告警补回来，再补终态；
         // 否则「本次批次一张红笔都没采纳」这类结论只在断开前那一瞬存在过。
@@ -365,35 +443,106 @@ export function createScannerRouter(twainEnabled = true): Router {
 
   router.get("/scan/:sessionId", async (req, res, next) => {
     try {
-      const session = await getSession(safeId(req.params.sessionId));
+      const sid = safeId(req.params.sessionId);
+      // 审查 P1-4：在读取 session/records 之前捕获 worker 活跃态；若读取期间 worker 刚完成磁盘补录并退出，
+      // 立刻重读一次 session/records/recognition，确保返回给前端的「终态 + 空页 + workerActive=false」不会错位。
+      const workerActiveBefore = isScanWorkerActive(sid);
+      let session = await getSession(sid);
       if (!session) {
         res.status(404).json({ message: "扫描会话不存在" });
         return;
       }
 
-      const records = await listScanRecords(session.id);
-      // 安全（PR #312 CR5）：题块教师只保留含本人题块的排版页。
+      let records = await listScanRecords(session.id);
+      let recognitionRows = await listRecognitionResultsBySession(session.id);
+      let workerActive = isScanWorkerActive(session.id);
+      if (workerActiveBefore && !workerActive) {
+        session = (await getSession(session.id)) ?? session;
+        records = await listScanRecords(session.id);
+        recognitionRows = await listRecognitionResultsBySession(session.id);
+        workerActive = isScanWorkerActive(session.id);
+      }
+      const recognitionByRecordId = new Map(recognitionRows.map((row) => [row.scan_record_id, row]));
+      // 安全（PR #312 CR5）：题块教师只保留含本人题块的排版页；同时用于计算重连所需的学生分组元数据（审查 P2-4）。
       const scope = scanPageScopeOf(res);
-      const card = scope?.restricted ? await findCardForLayout(session.card_id) : null;
-      // 后处理页改考号要按考试查花名册；考试归属不定（未绑定或绑定多个考试）时为 null，前端降级为纯手输。
-      const { exam } = await resolveScannerExam(session.card_id, session.id);
+      const card = await findCardForLayout(session.card_id);
+      const layoutPageCount = card ? buildLayout(card).pages.length : 1;
+      const sidesPerSheet = card?.sided === "single" ? 1 : 2;
+      const sheetsPerStudent = Math.max(1, Math.ceil(layoutPageCount / sidesPerSheet));
+      const mapPageToLayout = mapScanPageToLayout;
+      const allowedObjectiveQuestions = scope?.restricted && card
+        ? new Set(
+            card.bodyBlocks
+              .filter((b): b is Extract<typeof b, { type: "objective" }> => b.type === "objective" && scope.blocks.has(b.id))
+              .flatMap((b) => objectiveQuestionNumbers(b))
+          )
+        : null;
+      // 后处理页改考号要按考试查花名册；远端暂存会话或本机考试归属不定（未绑定或绑定多个考试）时为 null，前端降级为纯手输。
+      const { exam } = session.exam_origin === "remote"
+        ? { exam: undefined }
+        : await resolveScannerExam(session.card_id, session.id);
+
+      const visibleRecords = records.filter(r => scanPageAllowed(scope,
+        scanRecordLayoutPage(card, r.page_num, r.side === "back" ? "back" : "front")));
+
+      const parseObjectiveSummary = (rawJson: string | null | undefined) => {
+        if (!rawJson) return undefined;
+        try {
+          const arr = JSON.parse(rawJson) as Array<{ questionNumber?: unknown; selectedOptions?: unknown }>;
+          if (!Array.isArray(arr) || arr.length === 0) return undefined;
+          const mapped = arr
+            .filter((item) => item && typeof item.questionNumber === "number"
+              && (!allowedObjectiveQuestions || allowedObjectiveQuestions.has(Number(item.questionNumber))))
+            .sort((a, b) => Number(a.questionNumber) - Number(b.questionNumber))
+            .map((item) => ({
+              q: Number(item.questionNumber),
+              a: Array.isArray(item.selectedOptions) && item.selectedOptions.length > 0
+                ? item.selectedOptions.map(String).join("")
+                : "-"
+            }));
+          return mapped.length > 0 ? mapped : undefined;
+        } catch {
+          return undefined;
+        }
+      };
+
       res.json({
         session,
         examId: exam?.id ?? null,
+        totalLayoutPages: layoutPageCount,
+        sheetsPerStudent,
         // 面板离开时据此判断「这一批还会不会有页落进来」：取消后 worker 还没收尾时不能撤占位。
-        workerActive: isScanWorkerActive(session.id),
+        workerActive,
+        stats: {
+          totalPages: visibleRecords.length,
+          recognizedCount: visibleRecords.filter((r) => r.ocr_status === "done" || r.ocr_status === "review").length,
+          reviewCount: visibleRecords.filter((r) => r.ocr_status === "review").length,
+          failedCount: visibleRecords.filter((r) => r.ocr_status === "failed").length,
+          pendingCount: visibleRecords.filter((r) => r.ocr_status === "pending" || r.ocr_status === "processing").length,
+        },
         // 安全（R04）：不再回传服务端绝对路径；预览走 /api/scanner/scan-image/:recordId
-        records: records.filter(r => scanPageAllowed(scope,
-          scanRecordLayoutPage(card, r.page_num, r.side === "back" ? "back" : "front"))).map((r) => ({
-          id: r.id,
-          pageNum: r.page_num,
-          side: r.side,
-          studentId: r.student_id,
-          studentConf: r.student_conf,
-          ocrStatus: r.ocr_status,
-          scanQuality: r.scan_quality,
-          hasImage: Boolean(r.image_path && !String(r.image_path).startsWith("pending:"))
-        }))
+        records: visibleRecords.map((r) => {
+          const rec = recognitionByRecordId.get(r.id);
+          const sideNorm = r.side === "back" ? "back" : "front";
+          const mapping = card ? mapPageToLayout(r.page_num, sideNorm, layoutPageCount, card.sided) : null;
+          return {
+            id: r.id,
+            pageNum: r.page_num,
+            side: r.side,
+            layoutPage: mapping?.layoutPage ?? (sideNorm === "back" ? 2 : 1),
+            groupIndex: mapping?.groupIndex ?? Math.floor(Math.max(0, (r.page_num || 1) - 1) / sheetsPerStudent),
+            sheetsPerStudent,
+            studentId: r.student_id,
+            studentConf: r.student_conf,
+            ocrStatus: r.ocr_status,
+            ocrError: r.ocr_error ?? null,
+            scanQuality: r.scan_quality,
+            hasImage: Boolean(r.image_path && !String(r.image_path).startsWith("pending:")),
+            totalScore: scope?.restricted ? null : (rec?.grade_status === "done" ? (rec.total_score ?? null) : null),
+            maxScore: scope?.restricted ? null : (rec?.grade_status === "done" ? (rec.max_score ?? null) : null),
+            objectiveAnswers: parseObjectiveSummary(rec?.objective_json),
+          };
+        })
       });
     } catch (error) {
       next(error);
@@ -712,7 +861,7 @@ export function createScannerRouter(twainEnabled = true): Router {
     const card = await findCardForLayout(session.card_id);
     if (!card) { res.status(404).json({ message: "答题卡不存在" }); return; }
     const result = await processScannerSession(
-      card, sessionId, previewOnly ? "preview" : save ? "save" : validate ? "validate" : "preview",
+      card, sessionId, previewOnly ? "batch_preview" : save ? "save" : validate ? "validate" : "preview",
       undefined, saveGroupIds,
     );
     res.json(warnings?.length ? { ...result, warnings } : result);
@@ -729,8 +878,9 @@ export function createScannerRouter(twainEnabled = true): Router {
         if (!await sessionReadyForResults(sessionId, session.status)) { res.status(409).json({ message: "请等待扫描和识别全部完成" }); return; }
         const card = await findCardForLayout(session.card_id);
         if (!card) { res.status(404).json({ message: "答题卡不存在" }); return; }
+        const previewOnly = (req.body ?? {}).previewOnly === true || session.exam_origin === "remote";
         const records = (await listScanRecordsGroupedByStudent(sessionId)).flatMap(g => g.records);
-        const preview = await processScannerSession(card, sessionId);
+        const preview = await processScannerSession(card, sessionId, previewOnly ? "batch_preview" : "validate");
         const groupId = String(req.body?.groupId ?? "");
         if (!preview.failures.some(f => f.groupId === groupId)
           && !preview.reviewCards?.some(c => c.sessionId === sessionId && c.groupId === groupId)) {
@@ -742,16 +892,24 @@ export function createScannerRouter(twainEnabled = true): Router {
         }
         const rows = groupSessionPages(card, records).groups.get(groupId)!;
         const retryWarnings: string[] = [];
-        await runOcrOnSession(sessionId, session.card_id, (event) => {
-          emitProgress(sessionId, event);
-          const message = event.type === "warning" ? event.message?.trim() : "";
-          if (message && !retryWarnings.includes(message)) retryWarnings.push(message);
-        }, {
-          recordIds: new Set(rows.map(r => r.record.id)), studentId,
-        });
+        try {
+          await runOcrOnSession(sessionId, session.card_id, (event) => {
+            emitProgress(sessionId, event);
+            const message = event.type === "warning" ? event.message?.trim() : "";
+            if (message && !retryWarnings.includes(message)) retryWarnings.push(message);
+          }, {
+            recordIds: new Set(rows.map(r => r.record.id)), studentId, previewOnly,
+          });
+        } catch (err) {
+          const status = (err as { status?: number })?.status;
+          if (status === 409) {
+            res.status(409).json({ message: err instanceof Error ? err.message : "此卷不能在远端预览模式下重新识别" });
+            return;
+          }
+          throw err;
+        }
         await flushSessionWarnings(sessionId);
-        // 远端后处理读结果用 preview。重新识别后再 validate 会给同会话其余组写回执。
-        const previewOnly = (req.body ?? {}).previewOnly === true;
+        // 远端后处理读结果用 batch_preview。重新识别后再 validate 会给同会话其余组写回执。
         await sessionResults(sessionId, false, res, true, previewOnly, retryWarnings);
       });
     } catch (error) { next(error); }
@@ -766,9 +924,9 @@ export function createScannerRouter(twainEnabled = true): Router {
       const card = await findCardForLayout(session.card_id);
       if (!card) { res.status(404).json({ message: "答题卡不存在" }); return; }
       await discardScannerGroup(card, sessionId, String(req.params.groupId));
-      // 远端后处理只读 preview：作废后再 validate 会给同会话其余组写回执，甚至 withdraw 已有成绩。
-      const previewOnly = (req.body ?? {}).previewOnly === true;
-      res.json(await processScannerSession(card, sessionId, previewOnly ? "preview" : "validate"));
+      // 远端后处理只读 batch_preview：作废后再 validate 会给同会话其余组写回执，甚至 withdraw 已有成绩。
+      const previewOnly = (req.body ?? {}).previewOnly === true || session.exam_origin === "remote";
+      res.json(await processScannerSession(card, sessionId, previewOnly ? "batch_preview" : "validate"));
     } catch (error) { next(error); }
   });
 
@@ -812,8 +970,8 @@ export function createScannerRouter(twainEnabled = true): Router {
           return;
         }
         if (twainEnabled) await removeLocalScanImages(card.id, sessionId, decision.imagePaths);
-        // 远端后处理读结果用 previewOnly。删除后若 validate，会给留下来的组写回执，并可能 withdraw 已有成绩。
-        const refresh = body.previewOnly === true ? "preview" : "validate";
+        // 远端后处理读结果用 batch_preview。删除后若 validate，会给留下来的组写回执，并可能 withdraw 已有成绩。
+        const refresh = body.previewOnly === true || session.exam_origin === "remote" ? "batch_preview" : "validate";
         const result = await processScannerSession(card, sessionId, refresh);
         res.json({ ...result, deletedGroups: decision.deletable.length - decision.missing.length, missingGroups: decision.missing });
       });

@@ -1291,6 +1291,12 @@ export async function runMariadbMigrations(conn: mariadb.Connection | mariadb.Po
     "ALTER TABLE subjective_question_images ADD COLUMN IF NOT EXISTS placement_json TEXT",
   ] });
 
+  mariadbMigrations.push({ version: 73, name: "scanner-session-exam-id", sqls: [
+    "ALTER TABLE twain_scan_sessions ADD COLUMN IF NOT EXISTS exam_id INT NULL",
+    "ALTER TABLE twain_scan_sessions ADD COLUMN IF NOT EXISTS exam_origin VARCHAR(16) NULL",
+    "CREATE INDEX IF NOT EXISTS idx_twain_sessions_exam ON twain_scan_sessions(exam_id)",
+  ] });
+
   for (const m of mariadbMigrations) {
     if (applied.has(m.version)) continue;
     for (const sql of m.sqls) {

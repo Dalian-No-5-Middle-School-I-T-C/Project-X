@@ -9,6 +9,9 @@ const MODE_KEY = "projectx_scanner_mode";
 
 // v2.5.1 审查遗留：服务器地址 key 与 auth/api.ts 的 getRemoteScannerBase 同源，收敛为具名常量
 export const SERVER_URL_KEY = "projectx_server_url";
+export const API_KEYS_BY_SERVER_KEY = "projectx_api_keys_by_server";
+export const API_KEY_OWNER_KEY = "projectx_api_key_server";
+export const LEGACY_API_KEY_UNOWNED_SENTINEL = "__unowned__";
 
 /**
  * v2.5.6：服务器地址归一化——所有读写该 key 的位置必须走这里。
@@ -61,6 +64,52 @@ export function readServerUrl(): string {
 export function writeServerUrl(raw: string): string {
   const normalized = normalizeServerUrl(raw);
   try {
+    const previous = normalizeServerUrl(localStorage.getItem(SERVER_URL_KEY));
+    const rawLegacy = localStorage.getItem("projectx_api_key");
+    const existingOwner = localStorage.getItem(API_KEY_OWNER_KEY);
+    if (previous !== normalized && rawLegacy && !existingOwner) {
+      if (previous) {
+        // 切服时把旧版单槽密钥迁入原服务器独立槽位，并标注归属；
+        // 后续保存新服密钥覆盖单槽时，旧服密钥依然保留在独立槽中。
+        let legacyEntry: { v: 1; k: string; exp: number } | null = null;
+        try {
+          const parsed = JSON.parse(rawLegacy) as { v?: number; k?: string; exp?: number };
+          if (parsed?.v === 1 && typeof parsed.k === "string") {
+            if (typeof parsed.exp !== "number" || Date.now() <= parsed.exp) {
+              legacyEntry = {
+                v: 1,
+                k: parsed.k,
+                exp: typeof parsed.exp === "number" ? parsed.exp : Date.now() + 30 * 24 * 60 * 60 * 1000,
+              };
+            }
+          } else {
+            legacyEntry = { v: 1, k: rawLegacy, exp: Date.now() + 30 * 24 * 60 * 60 * 1000 };
+          }
+        } catch {
+          legacyEntry = { v: 1, k: rawLegacy, exp: Date.now() + 30 * 24 * 60 * 60 * 1000 };
+        }
+        if (legacyEntry) {
+          let map: Record<string, { v: 1; k: string; exp: number }> = {};
+          try {
+            const rawMap = localStorage.getItem(API_KEYS_BY_SERVER_KEY);
+            const parsedMap = rawMap ? JSON.parse(rawMap) : null;
+            if (parsedMap && typeof parsedMap === "object" && !Array.isArray(parsedMap)) {
+              map = parsedMap as Record<string, { v: 1; k: string; exp: number }>;
+            }
+          } catch {
+            map = {};
+          }
+          if (!map[previous]) {
+            map[previous] = legacyEntry;
+            localStorage.setItem(API_KEYS_BY_SERVER_KEY, JSON.stringify(map));
+          }
+        }
+        localStorage.setItem(API_KEY_OWNER_KEY, previous);
+      } else {
+        // 原服务器地址为空时遗留的无主旧密钥不得被首次配置的新服务器自动认领。
+        localStorage.setItem(API_KEY_OWNER_KEY, LEGACY_API_KEY_UNOWNED_SENTINEL);
+      }
+    }
     localStorage.setItem(SERVER_URL_KEY, normalized);
   } catch {
     /* ignore storage failures */

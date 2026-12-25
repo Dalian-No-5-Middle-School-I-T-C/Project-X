@@ -21,6 +21,7 @@ import { getScannerMode, isRemoteServerConfigured, readServerUrl, useScannerMode
 import { canSendCredentialsToConfiguredServer, isInsecureRemoteTarget } from "../lib/remoteCredentialTransport";
 import { downloadGradingCsv } from "../lib/gradingCsv";
 import { scannerUploadManager } from "../lib/scannerUploadManager";
+import type { ExamOriginSource } from "../lib/postprocessResume";
 import { ScannerPanel } from "./ScannerPanel";
 import { ServerConfigDialog } from "./ServerConfigDialog";
 import { ServerStatusIndicator } from "./ServerStatusIndicator";
@@ -52,6 +53,12 @@ import {
 interface Props {
   cardId: string;
   cardTitle: string;
+  /** #392: 按考试入口进入时显式传入的考试上下文 */
+  examId?: number | null;
+  examSource?: ExamOriginSource | null;
+  examServerUrl?: string;
+  examName?: string;
+  participantCount?: number;
   onBack: () => void;
   /** v2.5.0: 受控皮肤（由 ScannerApp 下发；未传时不渲染切换器，保持组件独立可用） */
   skin?: string;
@@ -62,7 +69,7 @@ interface Props {
   onScansComplete?: (sessionId: string, pageCount: number) => void;
   /** 继续扫描前先归档当前会话：部分中断的批次离开面板后仍能在后处理页找到。 */
   onBatchArchived?: (cardId: string, sessionId: string, pageCount: number) => void;
-  onScanSessionStarted?: (sessionId: string) => void;
+  onScanSessionStarted?: (sessionId: string, opts?: { stale?: boolean }) => void;
   onScanSessionAbandoned?: (cardId: string, sessionId: string) => void;
   /** 从后处理页点「继续扫描」进入时自动开扫。 */
   autoStartScan?: boolean;
@@ -81,7 +88,7 @@ function isImageFile(file: File): boolean {
   return file.type.startsWith("image/") || /\.(png|jpe?g|bmp|webp|tiff?)$/i.test(file.name);
 }
 
-export function ScannerWorkspace({ cardId, cardTitle, onBack, skin, onSkinChange, cardVersionNote, onScansComplete, onBatchArchived, onScanSessionStarted, onScanSessionAbandoned, autoStartScan, onAutoStartConsumed, postprocessBatchCount = 0, onOpenPostprocess }: Props) {
+export function ScannerWorkspace({ cardId, cardTitle, examId = null, examSource = null, examServerUrl = "", examName = "", participantCount = 0, onBack, skin, onSkinChange, cardVersionNote, onScansComplete, onBatchArchived, onScanSessionStarted, onScanSessionAbandoned, autoStartScan, onAutoStartConsumed, postprocessBatchCount = 0, onOpenPostprocess }: Props) {
   const [cfgOpen, setCfgOpen] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [status, setStatus] = useState("");
@@ -182,10 +189,13 @@ export function ScannerWorkspace({ cardId, cardTitle, onBack, skin, onSkinChange
           groups.set(pages[index].groupId, group);
         });
         const jobs: typeof gradingJobs = [];
+        const normalizedExamId = typeof examId === "number" && Number.isSafeInteger(examId) && examId > 0 ? examId : null;
+        const remoteExamId = examSource === "remote" ? normalizedExamId : null;
+        const remoteExamServerUrl = examSource === "remote" ? examServerUrl.trim().replace(/\/+$/, "") : "";
         for (const [groupId, group] of groups) {
           const id = scannerUploadManager.startUpload({
             trackResults: true, kind: "import", identityMode: legacyIdentity ? "legacy" : "strict",
-            cardId, cardVersion: cardFingerprint(card), name: `导入_${cardTitle}_第${Number(groupId) + 1}份`,
+            cardId, examId: remoteExamId, remoteExamId, remoteExamServerUrl, cardVersion: cardFingerprint(card), name: `导入_${examName || cardTitle}_第${Number(groupId) + 1}份`,
             paperSize: uploadCard.paper.size,
             pages: group.map(({ file, page, uploadPayloadUrl }) => ({ ...page, uploadPayloadUrl, getBlob: async () => file })),
           });
@@ -210,8 +220,16 @@ export function ScannerWorkspace({ cardId, cardTitle, onBack, skin, onSkinChange
   return (
     <main className="paper-grid flex h-screen min-w-0 flex-col overflow-hidden bg-background">
         <header className="flex h-page-header shrink-0 items-center gap-3 border-b border-border-subtle bg-card px-5">
-          <Button variant="ghost" size="icon-sm" onClick={onBack} aria-label="返回答题卡列表"><ArrowLeft size={18} /></Button>
-          <div className="flex min-w-0 flex-1 flex-col"><strong className="truncate text-base font-semibold">{cardTitle}</strong><span className="truncate text-xs text-muted-foreground">扫描仪直扫或导入图片进行阅卷判分 · ID:{cardId}</span></div>
+          <Button variant="ghost" size="icon-sm" onClick={onBack} aria-label="返回考试列表"><ArrowLeft size={18} /></Button>
+          <div className="flex min-w-0 flex-1 flex-col">
+            <div className="flex min-w-0 items-center gap-2">
+              <strong className="truncate text-base font-semibold">{examName || cardTitle}</strong>
+              {participantCount > 0 && <Badge tone="neutral">应考 {participantCount} 人</Badge>}
+            </div>
+            <span className="truncate text-xs text-muted-foreground">
+              {examName ? `答题卡：${cardTitle} · ID:${cardId}` : `扫描仪直扫或导入图片进行阅卷判分 · ID:${cardId}`}
+            </span>
+          </div>
           {skin !== undefined && onSkinChange && (
             <div className="ml-auto flex shrink-0 items-center gap-2">
               <ServerStatusIndicator />
@@ -248,6 +266,13 @@ export function ScannerWorkspace({ cardId, cardTitle, onBack, skin, onSkinChange
             {scanning ? (
               <ScannerPanel
                 cardId={cardId}
+                examId={examId}
+                examSource={examSource}
+                examServerUrl={examServerUrl}
+                examName={examName}
+                participantCount={participantCount}
+                postprocessBatchCount={postprocessBatchCount}
+                onOpenPostprocess={onOpenPostprocess}
                 autoStartScan={shouldAutoStart}
                 onAutoStartConsumed={() => {
                   setContinueRequested(false);
@@ -258,7 +283,6 @@ export function ScannerWorkspace({ cardId, cardTitle, onBack, skin, onSkinChange
                 onScanSessionStarted={onScanSessionStarted}
                 onScanSessionAbandoned={onScanSessionAbandoned}
                 onScansComplete={(sid, pageCount) => {
-                  // v2.5.1: 保持面板挂在 done 视图；v2.7.2: 同时上抛给 ScannerApp 自动跳后处理页
                   setStatus(`扫描完成：${pageCount} 张`);
                   onScansComplete?.(sid, pageCount);
                 }}

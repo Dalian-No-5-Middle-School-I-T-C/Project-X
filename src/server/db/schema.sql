@@ -480,6 +480,8 @@ CREATE TABLE IF NOT EXISTS twain_scan_sessions (
     warnings_json TEXT,
     id          TEXT PRIMARY KEY,
     card_id     TEXT NOT NULL,
+    exam_id     INTEGER,
+    exam_origin TEXT,
     name        TEXT NOT NULL DEFAULT '',
     dpi         INTEGER NOT NULL DEFAULT 300,
     duplex      INTEGER NOT NULL DEFAULT 1,
@@ -534,6 +536,7 @@ CREATE TABLE IF NOT EXISTS twain_student_grading_results (
 );
 
 CREATE INDEX IF NOT EXISTS idx_twain_sessions_card ON twain_scan_sessions(card_id);
+CREATE INDEX IF NOT EXISTS idx_twain_sessions_exam ON twain_scan_sessions(exam_id);
 CREATE INDEX IF NOT EXISTS idx_twain_records_session ON twain_scan_records(session_id);
 CREATE INDEX IF NOT EXISTS idx_twain_records_card ON twain_scan_records(card_id);
 CREATE INDEX IF NOT EXISTS idx_twain_records_student ON twain_scan_records(student_id);

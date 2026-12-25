@@ -18,7 +18,7 @@ import { PostprocessResultsView } from "./scanner-postprocess/PostprocessResults
 import { PostprocessCorrectionView } from "./scanner-postprocess/PostprocessCorrectionView";
 import { PostprocessQueueView, type ScanMeta } from "./scanner-postprocess/PostprocessQueueView";
 import { getScannerMode, isRemoteServerConfigured } from "../lib/scannerMode";
-import { clearPostprocessView, readPostprocessView, writePostprocessView, type PostprocessSessionRef } from "../lib/postprocessResume";
+import { clearPostprocessView, readPostprocessView, writePostprocessView, type ExamOriginSource, type PostprocessSessionRef } from "../lib/postprocessResume";
 
 type View = "results" | "correction" | "queue";
 
@@ -26,6 +26,10 @@ export interface ScannerPostprocessPageProps {
   onUploadRegion?: (node: HTMLDivElement | null) => void;
   cardId: string;
   cardTitle: string;
+  /** #392：按考试入口进入时的显式考试 ID 及来源，用于远端补传绑定、花名册隔离与恢复槽位隔离 */
+  examId?: number | null;
+  examSource?: ExamOriginSource | null;
+  examServerUrl?: string;
   sessions: PostprocessSessionRef[];
   onSessionsEmptied?: (sessionIds: ReadonlySet<string>) => void;
   onBack: () => void;
@@ -35,7 +39,23 @@ export interface ScannerPostprocessPageProps {
   userId?: number | null;
 }
 
-export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onSessionsEmptied, onBack, onContinueScan, userId, onUploadRegion }: ScannerPostprocessPageProps) {
+export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examSource = null, examServerUrl = "", sessions, onSessionsEmptied, onBack, onContinueScan, userId, onUploadRegion }: ScannerPostprocessPageProps) {
+  const normalizedExamId = typeof examId === "number" && Number.isSafeInteger(examId) && examId > 0 ? examId : null;
+  const normalizedExamSource: ExamOriginSource | null =
+    normalizedExamId !== null && (examSource === "remote" || examSource === "local") ? examSource : null;
+  const normalizedExamServerUrl = normalizedExamSource === "remote"
+    ? examServerUrl.trim().replace(/\/+$/, "")
+    : "";
+  const localBoundExamId = normalizedExamSource === "local" ? normalizedExamId : null;
+  const remoteBoundExamId = normalizedExamSource === "remote" ? normalizedExamId : null;
+  const enrichSessionMeta = useCallback((meta: SessionMeta): SessionMeta => ({
+    ...meta,
+    // 审查 P2-5：花名册查询走本机 /api/exams/:id/participants，远端来源考试绝不混用本机考试 ID
+    examId: normalizedExamSource === "remote" ? null : (localBoundExamId ?? meta.examId),
+    // 审查 P1-1：只有明确来自远端的考试才附带 remoteExamId 与服务器地址
+    remoteExamId: remoteBoundExamId,
+    remoteExamServerUrl: normalizedExamServerUrl,
+  }), [localBoundExamId, normalizedExamServerUrl, normalizedExamSource, remoteBoundExamId]);
   const [view, setView] = useState<View>("results");
   const [localCard, setLocalCard] = useState<AnswerCard | null>(null);
   const [remoteCard, setRemoteCard] = useState<AnswerCard | null>(null);
@@ -75,9 +95,16 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onSessions
   /** setView 还没提交时，结果页的清理不能先把刚读到的崩溃标记清掉。 */
   const pendingRestoredView = useRef<View | null>(null);
 
-  // 通道唯一为本地（spec §5 通道裁定）：远端语义只经 queueGroupUpload 补传承担
-  const channel: PostprocessChannel = useMemo(() => localChannel(), []);
-  // 图片去向按调用时读取：渲染闭包里缓存的档位会在切换后失效，补传判定必须用当场值
+  // 通道唯一为本地（spec §5 通道裁定）：远端语义只经 queueGroupUpload 补传承担；
+  // 审查 P1-2：选中远端考试时无论当前存储模式为何，本机一律走 previewOnly，禁止推断或改写本机考试。
+  const isRemoteSelectedExam = normalizedExamSource === "remote";
+  const channel: PostprocessChannel = useMemo(
+    () => localChannel({ forcePreviewOnly: isRemoteSelectedExam }),
+    [isRemoteSelectedExam]
+  );
+  // 图片去向按调用时读取：区分「用户选了远端模式」和「服务器地址当前可用」；
+  // 远端模式下地址被清空或非法时只能阻断上传并提示配置，绝不能退回写入本机考试成绩。
+  const isRemoteModeSelected = useCallback(() => getScannerMode() === "remote", []);
   const isRemoteUploadOn = useCallback(() => getScannerMode() === "remote" && isRemoteServerConfigured(), []);
 
   /** 返回本轮拉到的快照：补传判定必须用重拉后的数据，闭包里的旧 batches 会漏掉刚处理好的组 */
@@ -105,7 +132,8 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onSessions
         try {
           const batch = omitPreviewDiscardedGroups(await channel.results(sessionId), discarded, sessionId);
           nextBatches[sessionId] = batch;
-          nextMetas[sessionId] = await loadSessionMeta(sessionId);
+          const meta = await loadSessionMeta(sessionId);
+          nextMetas[sessionId] = enrichSessionMeta(meta);
         } catch (e) {
           // 409 = 会话还没收尾（崩溃后仍在扫描 / 识别）。这不是加载失败：等它结束再进来，
           // 否则现场只剩一个怎么也打不开的失败页，还没法停掉那台还在送纸的扫描仪。
@@ -160,7 +188,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onSessions
     } finally {
       if (revision === reloadRevision.current) setLoading(false);
     }
-  }, [cardId, sessions, channel, abnormalKey, isRemoteUploadOn]);
+  }, [cardId, sessions, channel, abnormalKey, isRemoteUploadOn, enrichSessionMeta]);
 
   useEffect(() => { if (sessions.length) void reload(); }, [reload, sessions.length]);
 
@@ -262,7 +290,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onSessions
   useEffect(() => {
     if (resumeAppliedRef.current || groups.length === 0) return;
     resumeAppliedRef.current = true;
-    const saved = readPostprocessView(cardId, userId);
+    const saved = readPostprocessView(cardId, userId, normalizedExamId, normalizedExamSource, normalizedExamServerUrl);
     if (!saved) return;
     const group = groups.find(entry => entry.sessionId === saved.sessionId && entry.groupId === saved.groupId);
     if (!group) return;
@@ -271,7 +299,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onSessions
     setView(saved.view);
     if (saved.view === "queue") setFocusIssue({ sessionId: saved.sessionId, groupId: saved.groupId, itemId: saved.itemId });
     setResumedFromCrash(true);
-  }, [groups, cardId, userId]);
+  }, [groups, cardId, userId, normalizedExamId, normalizedExamSource, normalizedExamServerUrl]);
 
   // 只记住具体卷和队列当前位置。停在扫描结果时清掉，避免下次重载误报「已恢复上次停留的卷」。
   // 结果页的首次渲染发生在恢复读完之前，那时不能清，否则崩溃标记会被自己抹掉。
@@ -280,7 +308,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onSessions
     if (view === "results") {
       if (!resumeAppliedRef.current) return;
       if (pendingRestoredView.current && pendingRestoredView.current !== "results") return;
-      clearPostprocessView(cardId, userId);
+      clearPostprocessView(cardId, userId, normalizedExamId, normalizedExamSource, normalizedExamServerUrl);
       return;
     }
     if (pendingRestoredView.current === view) pendingRestoredView.current = null;
@@ -290,8 +318,8 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onSessions
       sessionId: resumeTarget.sessionId,
       groupId: resumeTarget.groupId,
       ...("itemId" in resumeTarget && resumeTarget.itemId ? { itemId: resumeTarget.itemId } : {}),
-    }, userId);
-  }, [cardId, view, resumeTarget, userId]);
+    }, userId, normalizedExamId, normalizedExamSource, normalizedExamServerUrl);
+  }, [cardId, view, resumeTarget, userId, normalizedExamId, normalizedExamSource, normalizedExamServerUrl]);
 
   // 定位请求是一次性的：离开队列视图后就过期了，再回来应停在刚才那一条（queueCurrent），
   // 而不是最初点开的那条。
@@ -320,6 +348,14 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onSessions
    * 否则一批正常卷看起来「正常」却从未写进成绩表（validate 只演算不落库）。
    */
   async function saveAllLocal() {
+    if (isRemoteSelectedExam || isRemoteModeSelected()) {
+      notify.error(
+        isRemoteModeSelected()
+          ? "当前为上传服务器模式，请先配置有效的远端服务器地址后再上传，不会写入本机考试成绩"
+          : "当前选中远端考试，本地存储仅作暂存预览，不会写入本机考试成绩；请切换为上传服务器或返回选择本机考试"
+      );
+      return;
+    }
     setSavingAll(true);
     try {
       let failures = 0;
@@ -392,7 +428,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onSessions
     let deleted = 0;
     const changedBatches: Record<string, ScanBatchResponse> = {};
     const emptiedSessions = new Set<string>();
-    const previewOnly = isRemoteUploadOn();
+    const previewOnly = isRemoteModeSelected() || isRemoteSelectedExam;
     try {
       // 分批释放与删除：前一批请求失败时，后续批次的上传保持原状态。
       for (const { sessionId, groupIds } of targets) {
@@ -438,7 +474,9 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onSessions
       }
       keys.forEach(key => deletingGroups.current.delete(key));
       if (emptiedSessions.size) {
-        if (resumeTarget && emptiedSessions.has(resumeTarget.sessionId)) clearPostprocessView(cardId, userId);
+        if (resumeTarget && emptiedSessions.has(resumeTarget.sessionId)) {
+          clearPostprocessView(cardId, userId, normalizedExamId, normalizedExamSource, normalizedExamServerUrl);
+        }
         setActive(current => current && emptiedSessions.has(current.sessionId) ? null : current);
         onSessionsEmptied?.(emptiedSessions);
       }
@@ -462,7 +500,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onSessions
     if (!batch || !meta) {
       try {
         batch = omitPreviewDiscardedGroups(await channel.results(sessionId), readPreviewDiscards(cardId), sessionId);
-        meta = await loadSessionMeta(sessionId);
+        meta = enrichSessionMeta(await loadSessionMeta(sessionId));
       } catch (error) {
         notify.error(error instanceof Error ? error.message : "读取保留卷失败，未能补传");
         return;
@@ -497,7 +535,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onSessions
 
   function continueScan() {
     // 主动去扫下一批时清掉停留位置，避免新批次完成后跳回旧卷。
-    clearPostprocessView(cardId, userId);
+    clearPostprocessView(cardId, userId, normalizedExamId, normalizedExamSource, normalizedExamServerUrl);
     onContinueScan?.();
   }
 
@@ -596,15 +634,17 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onSessions
           groups={groups}
           channel={channel}
           onDelete={handleDelete}
-          onSaveAll={isRemoteUploadOn()
-            ? (remoteCancelledUploadCount > 0 ? saveAllRemote : undefined)
-            : saveAllLocal}
+          onSaveAll={isRemoteModeSelected()
+            ? (isRemoteUploadOn() && remoteCancelledUploadCount > 0 ? saveAllRemote : undefined)
+            : (isRemoteSelectedExam ? undefined : saveAllLocal)}
           saveAllBusy={savingAll}
-          saveAllLabel={isRemoteUploadOn() ? "上传正常卷" : "保存成绩入库"}
-          saveAllTip={isRemoteUploadOn()
-            ? `把 ${remoteCancelledUploadCount} 份取消批次中的正常卷加入远端上传队列`
+          saveAllLabel={isRemoteModeSelected() ? "上传正常卷" : "保存成绩入库"}
+          saveAllTip={isRemoteModeSelected()
+            ? (isRemoteUploadOn()
+                ? `把 ${remoteCancelledUploadCount} 份取消批次中的正常卷加入远端上传队列`
+                : "请先配置有效的远端服务器地址后再上传")
             : undefined}
-          saveAllCount={isRemoteUploadOn() ? remoteCancelledUploadCount : undefined}
+          saveAllCount={isRemoteModeSelected() ? remoteCancelledUploadCount : undefined}
           onOpen={group => {
             setActive(group);
             if (group.issues.length) {
@@ -623,8 +663,8 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onSessions
             channel={channel}
             sessionId={active.sessionId}
             groupId={active.groupId}
-            initialSaved={isRemoteUploadOn() ? false : active.saved}
-            draftOnly={isRemoteUploadOn()}
+            initialSaved={(isRemoteModeSelected() || isRemoteSelectedExam) ? false : active.saved}
+            draftOnly={isRemoteModeSelected() || isRemoteSelectedExam}
             highlightQuestion={highlight}
             visible={view === "correction"}
             onUploadAbandoned={() => queuedByPage.current.delete(`${active.sessionId}/${active.groupId}`)}
@@ -639,7 +679,8 @@ export function ScannerPostprocessPage({ cardId, cardTitle, sessions, onSessions
         <PostprocessQueueView
           queue={queue}
           channel={channel}
-          examIdForSession={sessionId => metas[sessionId]?.examId ?? null}
+          forcePreviewOnly={isRemoteSelectedExam || isRemoteModeSelected()}
+          examIdForSession={sessionId => (normalizedExamSource === "remote" ? null : (localBoundExamId ?? metas[sessionId]?.examId ?? null))}
           scans={scans}
           layoutPageCountFor={sessionId => sessionLayouts[sessionId]?.pageCount ?? 0}
           focus={focusIssue ?? queueCurrent}
