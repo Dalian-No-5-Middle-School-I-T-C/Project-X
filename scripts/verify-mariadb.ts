@@ -38,6 +38,9 @@ async function main(): Promise<void> {
       "含分数格告警必须能落到会话行");
     assert.ok(await db.get("SHOW COLUMNS FROM twain_scan_records LIKE 'identity_json'"));
     assert.ok(await db.get("SHOW COLUMNS FROM scan_correction_pages LIKE 'recovery_fingerprint'"));
+    assert.ok(await db.get("SHOW COLUMNS FROM subjective_question_images LIKE 'placement_json'"));
+    await db.exec("ALTER TABLE subjective_question_images DROP COLUMN placement_json");
+    await db.run("DELETE FROM schema_migrations WHERE version = 72");
     // Upgrade an existing v61 database without relying on fresh-schema CREATEs.
     await db.exec("DROP TABLE scan_correction_pages");
     // Dropping the table also removes the column added by v64; replay both migrations.
@@ -156,8 +159,17 @@ async function main(): Promise<void> {
       const { applySubjectTemplate } = await import("../src/shared/cardTemplates");
       const decimalCard = applySubjectTemplate(createDefaultCard("MARIA_DECIMAL_CI", "yuwen"), {});
       const decimalRepo = new CardRepository();
+      const answer = decimalCard.bodyBlocks.find(block => block.type === "subjective");
+      assert.ok(answer?.type === "subjective");
+      answer.questions[0].images = [{
+        assetId: "chart.png", originalName: "chart.png", widthMm: 34, heightMm: 17, align: "right",
+        placement: { offsetXmm: 21.75, offsetYmm: 12, lockAspectRatio: true }
+      }];
       await decimalRepo.createCard(decimalCard);
       await decimalRepo.updateCard(decimalCard);
+      const saved = (await decimalRepo.findById(decimalCard.id))?.bodyBlocks.find(block => block.id === answer.id);
+      assert.ok(saved?.type === "subjective");
+      assert.deepEqual(saved.questions[0].images, answer.questions[0].images);
       const decimalNumbers = await db.all<{ number: number }>(
         `SELECT q.number FROM subjective_questions q
          JOIN subjective_blocks b ON b.id = q.block_id

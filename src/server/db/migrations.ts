@@ -1426,6 +1426,10 @@ MIGRATIONS.push({ version: 71, name: "invalidate-unverified-crop-revisions", up(
   db.exec("UPDATE answer_block_crops SET correction_revision = NULL WHERE correction_revision IS NOT NULL");
 } });
 
+MIGRATIONS.push({ version: 72, name: "question-image-placement", up(db) {
+  addColumnIfMissing(db, "subjective_question_images", "placement_json", "TEXT");
+} });
+
 export function runMigrations(db: Database.Database): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS schema_migrations (

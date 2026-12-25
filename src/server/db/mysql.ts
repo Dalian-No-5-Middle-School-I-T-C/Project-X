@@ -1287,6 +1287,10 @@ export async function runMariadbMigrations(conn: mariadb.Connection | mariadb.Po
     "UPDATE answer_block_crops SET correction_revision = NULL WHERE correction_revision IS NOT NULL",
   ] });
 
+  mariadbMigrations.push({ version: 72, name: "question-image-placement", sqls: [
+    "ALTER TABLE subjective_question_images ADD COLUMN IF NOT EXISTS placement_json TEXT",
+  ] });
+
   for (const m of mariadbMigrations) {
     if (applied.has(m.version)) continue;
     for (const sql of m.sqls) {

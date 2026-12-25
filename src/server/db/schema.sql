@@ -253,6 +253,7 @@ CREATE TABLE IF NOT EXISTS subjective_question_images (
     asset_id       TEXT NOT NULL,
     original_name  TEXT,
     width_mm       REAL,
+    placement_json TEXT,
     height_mm      REAL,
     align          TEXT DEFAULT 'left',         -- left / center / right
     sort_order     INTEGER DEFAULT 0

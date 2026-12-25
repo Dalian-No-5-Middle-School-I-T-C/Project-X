@@ -1177,7 +1177,7 @@ function App() {
 
   function updateCard(mutator: (draft: AnswerCard) => void) {
     if (!card) return;
-    const draft = cloneCard(card);
+    const draft = cloneCard(latestCardRef.current?.id === card.id ? latestCardRef.current : card);
     mutator(draft);
     // v1.4.7: 自动为题块生成序号标题
     autoNameBlocks(draft);
@@ -1322,12 +1322,31 @@ function App() {
 
   async function uploadImage(blockId: string, questionId: string, file: File) {
     if (!card) return;
+    // PDFKit 直接嵌入 PNG/JPEG，浏览器能解码的其他格式会在导出时失败。
+    const header = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+    if (!(header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) &&
+        !(header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47)) {
+      setStatus("答题卡图片仅支持 PNG 或 JPEG，以便导出 PDF");
+      return;
+    }
+    const source = new Image();
+    source.src = URL.createObjectURL(file);
+    try {
+      await source.decode();
+    } catch {
+      setStatus("无法读取图片，请使用 PNG 或 JPEG 图片");
+      return;
+    } finally {
+      URL.revokeObjectURL(source.src);
+    }
+    const scale = Math.min(48 / source.naturalWidth, 60 / source.naturalHeight);
     const form = new FormData();
     form.append("file", file);
     const uploaded = await fetchJson<{ assetId: string; originalName: string }>(`/api/cards/${card.id}/assets`, {
       method: "POST",
       body: form
     });
+    if (latestCardRef.current?.id !== card.id) return;
     updateBlock(blockId, (block) => {
       if (block.type !== "subjective") return;
       const question = block.questions.find((item) => item.id === questionId);
@@ -1337,8 +1356,9 @@ function App() {
         {
           assetId: uploaded.assetId,
           originalName: uploaded.originalName,
-          widthMm: 48,
-          heightMm: 28,
+          widthMm: source.naturalWidth * scale,
+          heightMm: source.naturalHeight * scale,
+          placement: { lockAspectRatio: true },
           align: "left"
         }
       ];
