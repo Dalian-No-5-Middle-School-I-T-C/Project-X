@@ -266,6 +266,7 @@ CREATE TABLE IF NOT EXISTS subjective_question_images (
     asset_id       VARCHAR(255) NOT NULL,
     original_name  VARCHAR(255),
     width_mm       DOUBLE,
+    placement_json TEXT,
     height_mm      DOUBLE,
     align          VARCHAR(20) DEFAULT 'left',
     sort_order     INT DEFAULT 0,

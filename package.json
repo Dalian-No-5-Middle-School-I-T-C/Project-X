@@ -79,6 +79,7 @@
     "verify:round5-crop-silence": "tsx scripts/verify-round5-crop-silence.ts",
     "verify:block-total": "tsx scripts/block-total-split-smoke.ts",
     "verify:block-total-coverage": "tsx scripts/block-total-coverage-smoke.ts",
+    "verify:question-images": "tsx scripts/verify-question-images.ts",
     "verify:fill-blank-upgrade": "tsx scripts/fill-blank-upgrade-smoke.ts",
     "verify:scoring-mode": "tsx scripts/scoring-mode-consistency-smoke.ts",
     "verify:online-review-scoring-mode": "tsx scripts/online-review-scoring-mode-smoke.ts && tsx scripts/score-pad-smoke.ts",

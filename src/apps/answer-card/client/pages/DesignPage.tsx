@@ -24,6 +24,7 @@ import { CURRENT_LAYOUT_VERSION } from "../../../../shared/defaultCard";
 import type { AnswerCard, LayoutDocument } from "../../../../shared/types";
 import { fetchJson } from "../auth/api";
 import { cn } from "../lib/utils";
+import { editablePlacement } from "./QuestionImageControls";
 import { CardPreview, ObjectiveEditor, SubjectiveEditor } from "./DesignEditors";
 import {
   Button,
@@ -407,7 +408,14 @@ export function DesignPage() {
               包装层，fit-page 的 ResizeObserver 测量会与 SVG 高度互相反馈导致无限放大。 */}
           <div className="flex min-h-0 flex-1 flex-col overflow-auto p-6">
             {card && layout ? (
-              <CardPreview card={card} layout={layout} />
+              <CardPreview card={card} layout={layout} onMoveImage={(blockId, questionId, index, offsetXmm, offsetYmm) => {
+                setSelectedBlockId(blockId);
+                updateBlock(blockId, block => {
+                  if (block.type !== "subjective") return;
+                  const image = block.questions.find(q => q.id === questionId)?.images?.[index];
+                  if (image) image.placement = { ...editablePlacement(image), offsetXmm, offsetYmm };
+                });
+              }} />
             ) : (
               <EmptyState
                 icon={<SquarePen />}

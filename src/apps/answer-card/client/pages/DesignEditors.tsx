@@ -1,3 +1,4 @@
+import { PreviewImage, QuestionImageControls, type MoveImage } from "./QuestionImageControls";
 import { qrDarkRects } from "../../../../shared/cardIdentity";
 // DesignEditors.tsx —— 答题卡设计器的三个编辑器与 SVG 预览子组件。
 // 从 App.tsx 抽出（B1），仅依赖 cardModel（设计 helper）与 props，行为不变。
@@ -43,7 +44,6 @@ import {
   SelectContent,
   SelectItem,
 } from "../components/ui/v2";
-import { apiUrl, authFetch, fetchJson, mediaUrl, urlWithToken } from "../auth/api";
 import { cn } from "../lib/utils";
 import type {
   AnswerCard,
@@ -1111,7 +1111,7 @@ export function SubjectiveEditor({
                 <ImagePlus size={16} /> 插入图片
                 <input
                   type="file"
-                  accept="image/*"
+                  accept="image/png,image/jpeg"
                   className="absolute inset-0 cursor-pointer opacity-0"
                   onChange={(event) => {
                     const file = event.target.files?.[0];
@@ -1121,6 +1121,7 @@ export function SubjectiveEditor({
                 />
               </label>
               {(question.images ?? []).map((image, index) => (
+                <div key={`${image.assetId}_${index}`} className="grid gap-2 rounded-md border border-border-subtle p-2 text-xs text-secondary-foreground">
                   <div
                     draggable
                     onDragStart={(e) => {
@@ -1152,17 +1153,18 @@ export function SubjectiveEditor({
                       });
                     }}
                     className="flex items-center gap-1.5 rounded-md border border-transparent px-1 py-1 text-xs text-secondary-foreground hover:border-border-subtle hover:bg-secondary"
-                    key={`${image.assetId}_${index}`}
                   >
                     <span className="cursor-grab select-none text-muted-foreground" title="拖拽排序">⋮⋮</span>
                     <span className="min-w-0 flex-1 truncate" title={image.originalName ?? image.assetId}>{image.originalName ?? image.assetId}</span>
-                    <Input type="number" min={10} value={image.widthMm} onChange={(event) => updateQuestion(question.id, (draft) => void ((draft.images![index].widthMm = Number(event.target.value))))} className="w-20" />
-                    <Input type="number" min={10} value={image.heightMm} onChange={(event) => updateQuestion(question.id, (draft) => void ((draft.images![index].heightMm = Number(event.target.value))))} className="w-20" />
                     <Button variant="ghost" size="icon-sm" aria-label="上移" disabled={index === 0} onClick={() => updateQuestion(question.id, (draft) => { const arr = draft.images ?? []; if (index>0) { const t=arr[index-1]; arr[index-1]=arr[index]; arr[index]=t; } })}><ArrowUp size={14} /></Button>
                     <Button variant="ghost" size="icon-sm" aria-label="下移" disabled={index === (question.images?.length ?? 0)-1} onClick={() => updateQuestion(question.id, (draft) => { const arr = draft.images ?? []; if (index < arr.length-1) { const t=arr[index+1]; arr[index+1]=arr[index]; arr[index]=t; } })}><ArrowDown size={14} /></Button>
                     <Button variant="ghost" size="icon-sm" aria-label="删除图片" className="text-destructive-fg hover:bg-destructive-soft" onClick={() => updateQuestion(question.id, (draft) => void (draft.images = (draft.images ?? []).filter((_, i) => i !== index)))}><Trash2 size={14} /></Button>
                   </div>
-                ))}
+                  <QuestionImageControls image={image} change={patch => updateQuestion(question.id, draft => {
+                    Object.assign(draft.images![index], patch);
+                  })} />
+                </div>
+              ))}
           </Panel>
         ))}
         {isFillBlankBlock && (
@@ -1263,7 +1265,7 @@ export function SubjectiveEditor({
     </>
   );}
 
-export function CardPreview({ card, layout, firstPageOnly = false }: { card: AnswerCard; layout: LayoutDocument; firstPageOnly?: boolean }) {
+export function CardPreview({ card, layout, onMoveImage, firstPageOnly = false }: { onMoveImage?: MoveImage; card: AnswerCard; layout: LayoutDocument; firstPageOnly?: boolean }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [viewport, setViewport] = useState({ width: 760, height: 560 });
@@ -1383,7 +1385,7 @@ export function CardPreview({ card, layout, firstPageOnly = false }: { card: Ans
             )}
             {page.studentArea && <StudentAreaSvg area={page.studentArea} />}
             {page.blocks.map((block, index) =>
-              block.type === "objective" ? <ObjectiveSvg block={block} key={`${block.blockId}_${index}`} /> : <SubjectiveSvg card={card} block={block} key={`${block.blockId}_${index}`} />
+              block.type === "objective" ? <ObjectiveSvg block={block} key={`${block.blockId}_${index}`} /> : <SubjectiveSvg onMoveImage={onMoveImage} card={card} block={block} key={`${block.blockId}_${index}`} />
             )}
             <text x={page.width / 2} y={page.height - 13} textAnchor="middle" fontSize={3} fill="#1a1a1a">
               第{page.pageNumber}页/共{layout.pages.length}页
@@ -1460,7 +1462,7 @@ export function ObjectiveSvg({ block }: { block: Extract<PageRenderBlock, { type
   );
 }
 
-export function SubjectiveSvg({ card, block }: { card: AnswerCard; block: Extract<PageRenderBlock, { type: "subjective" }> }) {
+export function SubjectiveSvg({ card, block, onMoveImage }: { onMoveImage?: MoveImage; card: AnswerCard; block: Extract<PageRenderBlock, { type: "subjective" }> }) {
   const isV2 = card.layoutVersion >= 2;
 
   // 作文块专用渲染
@@ -1640,12 +1642,11 @@ export function SubjectiveSvg({ card, block }: { card: AnswerCard; block: Extrac
               ))}
             </text>
           ))}
-          {question.images.map((image) => (
-            <g key={image.assetId}>
-              {/* 受控资源路由在 /api 下（#202 移除了公开 /assets 静态目录），少了 /api 前缀会 404 */}
-              <image href={apiUrl(`/api/assets/${card.id}/${image.assetId}`)} x={image.rect.x} y={image.rect.y} width={image.rect.width} height={image.rect.height} preserveAspectRatio="xMidYMid meet" />
-              <rect {...image.rect} fill="none" stroke="#666" strokeWidth="0.18" />
-            </g>
+          {question.images.map((image, index) => (
+            <PreviewImage key={`${image.assetId}_${index}`} cardId={card.id} question={question}
+              grouped={!!block.frameRect} v2={isV2} index={index} move={onMoveImage}
+              placement={originalBlock?.type === "subjective"
+                ? originalBlock.questions.find(q => q.id === question.questionId)?.images?.[index]?.placement : undefined} />
           ))}
         </g>
       ))}
