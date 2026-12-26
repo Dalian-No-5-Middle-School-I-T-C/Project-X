@@ -56,6 +56,8 @@ process.env.PROJECTX_TOKEN_DIR = path.join(tmpDir, "tokens");
 process.env.ANSWER_CARD_DATA_DIR = path.join(tmpDir, "data");
 process.env.PROJECTX_PAPER_MAX_BYTES_PER_CARD_MIB = "1";
 process.env.LLMCLIENT_AUTOSTART = "false";
+// 本脚本会覆盖多组成功、失败和并发请求，小时次数预算单独留足。
+process.env.PROJECTX_AI_MAX_RUNS_PER_HOUR = "100";
 for (const key of Object.keys(process.env)) {
   if (key.startsWith("PROJECTX_MARIADB_") || key.startsWith("PROJECTX_MYSQL_")) delete process.env[key];
 }
@@ -141,6 +143,7 @@ async function verifyPaperAnalysis(base: string, cardId: string, token: string, 
   type Payload = { mode: string; providerId: number; model?: string; providerOverride?: { api_key?: string }; paperText?: string; files?: { mimeType: string; base64: string }[] };
   const received: Payload[] = [];
   let builtinAvailable = true;
+  let responsePoints: Array<{ questionNumber: number; points: string[] }> = [];
   const sidecar = createServer(async (req, res) => {
     if (req.url === "/health") {
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -153,7 +156,7 @@ async function verifyPaperAnalysis(base: string, cardId: string, token: string, 
     for await (const chunk of req) chunks.push(chunk);
     received.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ knowledgePoints: [] }));
+    res.end(JSON.stringify({ knowledgePoints: responsePoints }));
   });
   await new Promise<void>((resolve, reject) => {
     sidecar.once("error", reject);
@@ -246,6 +249,116 @@ async function verifyPaperAnalysis(base: string, cardId: string, token: string, 
     ok(single.status === 200 && singleRequest?.paperText === "X" && singleRequest.providerId === 0 &&
       singleRequest.model === "text" && !singleRequest.providerOverride,
       "系统模型全部无效时，单字符原卷完整交给内置文本模型且不附带系统凭据");
+
+    await upload([await paperPdfFixture(["1. Question one\ncontinued text", "2. Question two must stay private to this request"])], "pdf");
+    const beforePreview = received.length;
+    const preview = await jsonFetch(base, `/api/cards/${cardId}/knowledge-points/analyze`, {
+      method: "POST",
+      body: JSON.stringify({ questionRange: "1" }),
+      signal: AbortSignal.timeout(30000),
+    }, token);
+    const candidate = preview.body.questionTextCandidates?.find((item: { questionNumber: number }) => item.questionNumber === 1);
+    const candidateText = typeof candidate?.text === "string" ? candidate.text : "";
+    ok(preview.status === 200 && preview.body.needsConfirmation === true &&
+      candidate?.text.includes("Question one") && !candidate?.text.includes("Question two") &&
+      preview.body.missingQuestions?.length === 0 && received.length === beforePreview,
+    "自定义范围先只返回逐题文字候选，预览阶段不调用模型且不带入未选题目");
+    const scoped = await jsonFetch(base, `/api/cards/${cardId}/knowledge-points/analyze`, {
+      method: "POST",
+      body: JSON.stringify({
+        questionRange: "1",
+        version: preview.body.version,
+        confirmedQuestionText: { "1": candidateText },
+      }),
+      signal: AbortSignal.timeout(30000),
+    }, token);
+    const scopedInput = received.at(-1);
+    ok(scoped.status === 200 && scoped.body.mode === "text-scoped" &&
+      scopedInput?.mode === "text" && scopedInput.paperText.includes("Question one") &&
+      !scopedInput.paperText.includes("Question two") && !scopedInput.files,
+    "教师确认题干后，纯文本模型只收到所选题目文字，不收到整页图片或其他题");
+    await db.run(
+      "INSERT INTO knowledge_points (card_id, question_number, point_text, sort_order) VALUES (?, 1, '并发改动', 0)",
+      cardId,
+    );
+    const beforeStale = received.length;
+    const staleScope = await jsonFetch(base, `/api/cards/${cardId}/knowledge-points/analyze`, {
+      method: "POST",
+      body: JSON.stringify({
+        questionRange: "1",
+        version: preview.body.version,
+        confirmedQuestionText: { "1": candidateText },
+      }),
+      signal: AbortSignal.timeout(30000),
+    }, token);
+    ok(staleScope.status === 409 && staleScope.body.error === "STALE_ANALYSIS" && received.length === beforeStale,
+      "预览后卡片注释版本变化时，旧题干不会交给模型");
+
+    const longQuestions = Array.from({ length: 100 }, (_, index) =>
+      `${index + 1}. ${`Question${index + 1} evidence `.repeat(30)}`
+    ).join("\n");
+    await upload([await paperPdfFixture([longQuestions])], "pdf");
+    const beforeLongPreview = received.length;
+    const longPreview = await jsonFetch(base, `/api/cards/${cardId}/knowledge-points/analyze`, {
+      method: "POST",
+      body: JSON.stringify({ questionRange: "91-100" }),
+      signal: AbortSignal.timeout(30000),
+    }, token);
+    const longCandidates = longPreview.body.questionTextCandidates ?? [];
+    ok(longPreview.status === 200 && longCandidates.length === 10 &&
+      longCandidates[0].questionNumber === 91 && longCandidates.at(-1).questionNumber === 100 &&
+      received.length === beforeLongPreview,
+    "超过 32,000 字的长卷仍能提取末尾 91–100 题候选，预览不调用模型");
+    responsePoints = [
+      { questionNumber: 91, points: ["确认题目知识点"] },
+      { questionNumber: 100, points: ["末题知识点"] },
+    ];
+    const longConfirmed = await jsonFetch(base, `/api/cards/${cardId}/knowledge-points/analyze`, {
+      method: "POST",
+      body: JSON.stringify({
+        questionRange: "91-100",
+        version: longPreview.body.version,
+        confirmedQuestionText: {
+          "91": longCandidates[0].text,
+          "100": longCandidates.at(-1).text,
+        },
+      }),
+      signal: AbortSignal.timeout(30000),
+    }, token);
+    responsePoints = [];
+    const longModelInput = received.at(-1);
+    ok(longConfirmed.status === 200 && longConfirmed.body.missingQuestions.length === 8 &&
+      longModelInput?.paperText.includes("Question91 evidence") &&
+      longModelInput?.paperText.includes("Question100 evidence") &&
+      !longModelInput?.paperText.includes("Question90 evidence") &&
+      !longModelInput?.paperText.includes("Question92 evidence"),
+    "长卷自定义分析只发送教师选中的 91、100 题，并明确报告其余 8 题未确认");
+
+    const imageOnlyPdf = await paperPdfFixture([images[0]]);
+    await upload([imageOnlyPdf], "pdf");
+    const beforeImagePreview = received.length;
+    const imagePreview = await jsonFetch(base, `/api/cards/${cardId}/knowledge-points/analyze`, {
+      method: "POST",
+      body: JSON.stringify({ questionRange: "1" }),
+      signal: AbortSignal.timeout(30000),
+    }, token);
+    ok(imagePreview.status === 200 && imagePreview.body.needsConfirmation === true &&
+      imagePreview.body.sourceUnavailable === true && imagePreview.body.missingQuestions?.[0] === 1 &&
+      received.length === beforeImagePreview,
+    "扫描件无可用文字层时保留人工逐题补充入口，不回退发送整张图片");
+    const manualText = await jsonFetch(base, `/api/cards/${cardId}/knowledge-points/analyze`, {
+      method: "POST",
+      body: JSON.stringify({
+        questionRange: "1",
+        version: imagePreview.body.version,
+        confirmedQuestionText: { "1": "1. 教师核对后的题干内容" },
+      }),
+      signal: AbortSignal.timeout(30000),
+    }, token);
+    ok(manualText.status === 200 && received.at(-1)?.mode === "text" &&
+      received.at(-1)?.paperText === "第1题：\n1. 教师核对后的题干内容" && !received.at(-1)?.files,
+    "扫描件逐题人工补充后只将确认文字交给模型");
+
     builtinAvailable = false;
     const beforeUnavailable = received.length;
     const unavailable = await analyze();

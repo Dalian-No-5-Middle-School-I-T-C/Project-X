@@ -30,7 +30,12 @@ import {
   readPaperQuota,
 } from "../paperQuota";
 import { requestUploadBudget } from "../../../../server/lib/uploadBudget";
-import { getFileMime, readPaperForAnalysis, validatePaperUpload } from "../paper-ocr";
+import {
+  getFileMime,
+  MAX_SCOPED_PAPER_TEXT_CHARACTERS,
+  readPaperForAnalysis,
+  validatePaperUpload,
+} from "../paper-ocr";
 import { PaperInputError } from "../paper-docx";
 import type { DbAdapter } from "../../../../server/db/mysql";
 import { getMysqlDb } from "../../../../server/db/mysql";
@@ -38,6 +43,7 @@ import { CardRepository } from "../../../../server/repositories/CardRepository";
 import {
   KnowledgePointRepository,
   KnowledgePointValidationError,
+  KnowledgePointVersionConflictError,
   normalizeKnowledgePointInputs,
 } from "../../../../server/repositories/KnowledgePointRepository";
 import type { Request, Response } from "express";
@@ -48,7 +54,12 @@ import { finalizeAiRun } from "../../../../server/services/aiTelemetry";
 // 安全（R11）：AI 计费与并发配额（占位与判定原子完成）；安全（R25）：对外错误摘要脱敏
 import { AiQuotaError, reserveAiCall } from "../../../../server/services/aiQuota";
 import { sanitizeOpsMessage } from "../../../../server/lib/opsErrorMessage";
-import { buildObjectiveContext } from "../objective-context";
+import { buildKnowledgePointContext } from "../objective-context";
+import {
+  contextForQuestions,
+  extractQuestionTextCandidates,
+  parseQuestionRange,
+} from "../knowledge-point-scope";
 
 function decodeMultipartFilename(name: string): string {
   try {
@@ -112,12 +123,30 @@ export function normalizeAnalyzedKnowledgePoints(
     .map(([qn, entry]) => ({ questionNumber: qn, question_number: qn, points: entry.points }));
 }
 
-async function readKnowledgePointResponse(resp: globalThis.Response): Promise<Array<{ questionNumber: number; question_number: number; points: string[] }>> {
+async function readKnowledgePointResponse(
+  resp: globalThis.Response,
+  allowedQuestions: Set<number> | null,
+): Promise<Array<{ questionNumber: number; question_number: number; points: string[] }>> {
   const data = await resp.json().catch(() => ({} as any));
   if (!resp.ok) {
-    const detail = data?.detail || data?.message || data?.error || `LLM 服务返回 ${resp.status}`;
-    if (resp.status === 413) throw new PaperInputError("PAPER_TOO_LARGE", String(detail), 413);
-    throw new Error(String(detail));
+    if (resp.status === 413) {
+      throw new PaperInputError("PAPER_TOO_LARGE", "原卷或题目结构超过单次分析上限，请缩小范围后重试。", 413);
+    }
+    throw new PaperInputError("AI_ANALYSIS_FAILED", "AI 分析服务暂时不可用，请稍后重试。", 502);
+  }
+  if (!Array.isArray(data?.knowledgePoints)) {
+    throw new PaperInputError("AI_RESPONSE_INVALID", "AI 返回格式无效，请重新分析。", 502);
+  }
+  for (const raw of data.knowledgePoints) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw as Record<string, unknown>;
+    const rawQn = item.question_number ?? item.questionNumber;
+    const qn = typeof rawQn === "number"
+      ? rawQn
+      : (typeof rawQn === "string" && rawQn.trim() !== "" ? Number(rawQn.trim()) : NaN);
+    if (!Number.isFinite(qn) || (allowedQuestions && !allowedQuestions.has(qn))) {
+      throw new PaperInputError("AI_QUESTION_OUT_OF_RANGE", "AI 返回了未请求的题号，结果已拦截，请缩小范围后重试。", 502);
+    }
   }
   return normalizeAnalyzedKnowledgePoints(data.knowledgePoints);
 }
@@ -531,74 +560,204 @@ export function paperRoutes(): Router {
     let runId: number | null = null;
     try {
       const cardId = String(req.params.cardId);
-      const { questionRange, extraNotes } = req.body as {
+      const body = (req.body ?? {}) as {
         questionRange?: string;
         extraNotes?: string;
+        version?: string;
+        confirmedQuestionText?: Record<string, unknown>;
       };
-
-      // 1. 获取系统 AI 配置
+      const range = body.questionRange?.trim() || "全部";
+      const notes = typeof body.extraNotes === "string" ? body.extraNotes.trim() : "";
+      const fullRange = range === "全部" || range.toLowerCase() === "all";
       const db = getMysqlDb();
       const provider = await getKnowledgePointProvider(db, req.user?.id);
-
       if (!provider) {
-        res.status(400).json({ error: "AI_NOT_CONFIGURED", message: "未配置可用 AI 服务，请联系管理员在全局设置中配置" });
+        res.status(400).json({ error: "AI_NOT_CONFIGURED", message: "未配置可用 AI 服务，请联系管理员在全局设置中配置。" });
         return;
       }
 
-      // 安全（R11 + PR #312 CR8/CR9）：知识点分析是同步打模型的，它过去只出现在
-      // 计费账本里、不占并发名额——同一用户可以把「单用户在途 ≤2」刷成任意多个并行调用。
-      // 现在判定与占位（一条 success IS NULL 的运行行）在同一临界区里原子完成；
-      // 被拒时事务回滚，不会留下无法结算的幽灵行污染「谁在打模型」的账本。
-      runId = await reserveAiCall(db, req.user?.id ?? null, {
-        feature: "knowledge_points",
-        model: provider.model ?? null,
-        stage: "request"
-      });
-
-      // 2. 判断提供商类型 → 选择分析模式
-      const range = questionRange || "全部";
-      const notes = extraNotes || "";
-      const isMultimodal = provider.supportsVision;
-
-      // 3. 获取答题卡科目
-      const cardRow = await db.get("SELECT subject_label FROM answer_cards WHERE id = ?", cardId);
-      const subject = cardRow?.subject_label || "";
-
-      // 3.5 答题卡客观题结构化上下文（题号/题型/分值/标准答案），供 AI 核对题号与答案
       const card = await new CardRepository().findById(cardId);
-      const objectiveItems = buildObjectiveContext(card);
-      const answerCardJson = objectiveItems.length > 0
-        ? JSON.stringify({ objectiveQuestions: objectiveItems })
-        : "";
+      const context = buildKnowledgePointContext(card);
+      const requestedQuestions = parseQuestionRange(range, context);
+      const repo = new KnowledgePointRepository();
+      let version: string;
+      let scopedQuestionText = new Map<number, string>();
+      let missingQuestions: number[] = [];
 
-      const input = await readPaperForAnalysis(cardId, isMultimodal);
-      const { mode } = input;
-      if (input.mode === "direct" && !input.files.length) {
-        throw new PaperInputError("NO_FILES", "未找到原卷文件");
-      }
-      if (input.mode === "text" && !input.paperText) {
-        throw new PaperInputError("TEXT_EXTRACTION_FAILED", "无法从原卷提取文字。请上传带文字层的 DOCX/PDF，或改用具备视觉能力的模型直读扫描件。");
+      if (!fullRange && !body.confirmedQuestionText) {
+        const before = await repo.getVersion(cardId);
+        let extractedText: string | null = null;
+        try {
+          const extracted = await readPaperForAnalysis(cardId, false, MAX_SCOPED_PAPER_TEXT_CHARACTERS);
+          if (extracted.mode === "text") extractedText = extracted.paperText;
+        } catch (error) {
+          if (!(error instanceof PaperInputError) ||
+            !["PDF_PAGE_NO_TEXT", "PAPER_TOO_LARGE", "PAPER_OCR_BUSY"].includes(error.code)) {
+            throw error;
+          }
+        }
+        const after = await repo.getVersion(cardId);
+        if (before !== after) throw new KnowledgePointVersionConflictError();
+        const extractedQuestions = extractedText
+          ? extractQuestionTextCandidates(extractedText, requestedQuestions)
+          : { candidates: new Map<number, string>(), missing: requestedQuestions };
+        version = after;
+        res.json({
+          needsConfirmation: true,
+          version,
+          questionTextCandidates: Array.from(extractedQuestions.candidates, ([questionNumber, text]) => ({ questionNumber, text })),
+          missingQuestions: extractedQuestions.missing,
+          sourceUnavailable: !extractedText,
+        });
+        return;
       }
 
-      const resp = await fetchLlmClient("/analysis/knowledge-points", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...input, providerId: provider.providerId, model: provider.model, providerOverride: provider.providerOverride,
-          subject, questionRange: range, extraNotes: notes, answerCardJson,
-        }),
-      }, 180_000, { runId, provider: "llmclient", model: provider.model ?? null, stage: "knowledge_points" });
-      const knowledgePoints = await readKnowledgePointResponse(resp);
+      if (!fullRange) {
+        if (typeof body.version !== "string" || body.version.length !== 64) {
+          throw new PaperInputError("ANALYSIS_VERSION_REQUIRED", "请先预览并确认题干，再开始分析。", 409);
+        }
+        version = await repo.getVersion(cardId);
+        if (version !== body.version) throw new KnowledgePointVersionConflictError();
+        const supplied = body.confirmedQuestionText ?? {};
+        for (const [key, rawText] of Object.entries(supplied)) {
+          const questionNumber = Number(key);
+          if (!Number.isFinite(questionNumber) || !requestedQuestions.includes(questionNumber)) {
+            throw new PaperInputError("QUESTION_RANGE_UNKNOWN", `确认题号 ${key} 超出所选范围。`, 422);
+          }
+          const text = typeof rawText === "string" ? rawText.trim() : "";
+          if (!text) continue;
+          if (Array.from(text).length > 12_000) {
+            throw new PaperInputError("QUESTION_TEXT_TOO_LARGE", `第 ${questionNumber} 题题干过长，请删除无关内容后重试。`, 413);
+          }
+          scopedQuestionText.set(questionNumber, text);
+        }
+        if (scopedQuestionText.size === 0) {
+          throw new PaperInputError("QUESTION_TEXT_REQUIRED", "请至少勾选并保留一道题的教师确认题干。", 422);
+        }
+        missingQuestions = requestedQuestions.filter((number) => !scopedQuestionText.has(number));
+      } else {
+        version = await repo.getVersion(cardId);
+      }
+
+      const subjectRow = await db.get<{ subject_label?: string | null }>("SELECT subject_label FROM answer_cards WHERE id = ?", cardId);
+      const subject = subjectRow?.subject_label || "";
+      if (fullRange) {
+        runId = await reserveAiCall(db, req.user?.id ?? null, {
+          feature: "knowledge_points",
+          model: provider.model ?? null,
+          stage: "request",
+        });
+      }
+      let providerInput = fullRange ? await readPaperForAnalysis(cardId, provider.supportsVision) : null;
+      if (providerInput?.mode === "direct" && !providerInput.files.length) {
+        throw new PaperInputError("NO_FILES", "未找到原卷文件。");
+      }
+      if (providerInput?.mode === "text") {
+        if (!providerInput.paperText) {
+          throw new PaperInputError("TEXT_EXTRACTION_FAILED", "无法从原卷提取文字。请上传带文字层的 DOCX/PDF，或使用支持视觉的模型分析扫描件。", 422);
+        }
+        providerInput = { mode: "text", paperText: providerInput.paperText };
+      }
+
+      const contextNumbers = fullRange
+        ? Array.from(new Set([...context.objectiveQuestions, ...context.subjectiveQuestions].map((item) => item.questionNumber)))
+        : Array.from(scopedQuestionText.keys());
+      const contextGroups: number[][] = [];
+      if (contextNumbers.length === 0) contextGroups.push([]);
+      else if (fullRange) {
+        for (let offset = 0; offset < contextNumbers.length; offset += 40) {
+          contextGroups.push(contextNumbers.slice(offset, offset + 40));
+        }
+      } else {
+        let group: number[] = [];
+        let characters = 0;
+        for (const number of contextNumbers) {
+          const size = (scopedQuestionText.get(number)?.length ?? 0) + String(number).length + 12;
+          if (group.length > 0 && (group.length >= 40 || characters + size > 28_000)) {
+            contextGroups.push(group);
+            group = [];
+            characters = 0;
+          }
+          group.push(number);
+          characters += size;
+        }
+        if (group.length > 0) contextGroups.push(group);
+      }
+      const modelResults: Array<{ questionNumber: number; question_number: number; points: string[] }> = [];
+      const allowedByContext = contextNumbers.length > 0;
+      if (runId === null) {
+        runId = await reserveAiCall(db, req.user?.id ?? null, {
+          feature: "knowledge_points",
+          model: provider.model ?? null,
+          stage: "request",
+        });
+      }
+
+      for (let index = 0; index < contextGroups.length; index++) {
+        const questionNumbers = contextGroups[index];
+        const questionContext = contextForQuestions(context, questionNumbers);
+        const answerCardJson = questionContext.objectiveQuestions.length || questionContext.subjectiveQuestions.length
+          ? JSON.stringify(questionContext)
+          : "";
+        if (answerCardJson.length > 7_500) {
+          throw new PaperInputError("ANSWER_CARD_CONTEXT_TOO_LARGE", "单次答题卡题目结构超出安全长度，请缩小题目范围后重试。", 413);
+        }
+        let input: { mode: "text"; paperText: string } | { mode: "direct"; files: Array<{ mimeType: string; base64: string }> };
+        if (fullRange) {
+          const source = providerInput!;
+          if (source.mode === "text") {
+            if (!source.paperText) throw new PaperInputError("TEXT_EXTRACTION_FAILED", "原卷无可分析文字。", 422);
+            input = { mode: "text", paperText: source.paperText };
+          } else {
+            input = source;
+          }
+        } else {
+          const text = questionNumbers.map((number) => `第${number}题：\n${scopedQuestionText.get(number)}`).join("\n\n");
+          input = { mode: "text", paperText: text };
+        }
+        const resp = await fetchLlmClient("/analysis/knowledge-points", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...input,
+            providerId: provider.providerId,
+            model: provider.model,
+            providerOverride: provider.providerOverride,
+            subject,
+            questionRange: questionNumbers.length ? questionNumbers.join(",") : range,
+            extraNotes: notes,
+            answerCardJson,
+          }),
+        }, 180_000, { runId, provider: "llmclient", model: provider.model ?? null, stage: "knowledge_points" });
+        const allowedQuestions = allowedByContext ? new Set(questionNumbers) : null;
+        const analyzed = await readKnowledgePointResponse(resp, allowedQuestions);
+        modelResults.push(...analyzed);
+      }
 
       await finalizeAiRun(runId, { success: true });
-      res.json({ mode, knowledgePoints });
+      runId = null;
+      const knowledgePoints = normalizeAnalyzedKnowledgePoints(modelResults);
+      const found = new Set(knowledgePoints.map((item) => item.questionNumber));
+      const unreturnedQuestions = contextNumbers.filter((number) => !found.has(number));
+      const existingPoints = await repo.findByCardIdGrouped(cardId);
+      res.json({
+        mode: fullRange ? providerInput?.mode : "text-scoped",
+        version,
+        knowledgePoints,
+        existingPoints,
+        missingQuestions: Array.from(new Set([...missingQuestions, ...unreturnedQuestions])).sort((a, b) => a - b),
+      });
     } catch (err: any) {
       if (err instanceof PaperInputError) {
         await finalizeAiRun(runId, { success: false, errorCode: err.code });
         res.status(err.status).json({ error: err.code, message: err.message });
         return;
       }
-      // 安全（R11）：配额拒绝原样 429 + Retry-After，不当成「分析失败」的 500 处理
+      if (err instanceof KnowledgePointVersionConflictError) {
+        await finalizeAiRun(runId, { success: false, errorCode: "STALE_ANALYSIS" });
+        res.status(409).json({ error: "STALE_ANALYSIS", message: err.message });
+        return;
+      }
       if (err instanceof AiQuotaError) {
         res.setHeader("Retry-After", String(err.retryAfterSeconds));
         res.status(429).json({ error: err.code, message: err.message, retryAfterSeconds: err.retryAfterSeconds });
@@ -606,18 +765,16 @@ export function paperRoutes(): Router {
       }
       console.error("[knowledge-points] analyze failed:", err);
       await finalizeAiRun(runId, { success: false, errorCode: "EXCEPTION" });
-      // 安全（R25）：异常消息可能带本机绝对路径（读原卷文件失败时常见），对外只给脱敏文案
       res.status(500).json({ error: "ANALYZE_FAILED", message: sanitizeOpsMessage(err?.message, { fallback: "分析失败，请查看服务端日志中的 [knowledge-points] 记录" }) });
     }
   });
-
   // GET /api/cards/:cardId/knowledge-points — 获取已保存知识点
   router.get("/api/cards/:cardId/knowledge-points", async (req: Request, res: Response) => {
     try {
       const cardId = String(req.params.cardId);
       const repo = new KnowledgePointRepository();
       const points = await repo.findByCardIdGrouped(cardId);
-      res.json({ points });
+      res.json({ points, version: await repo.getVersion(cardId) });
     } catch (err: any) {
       console.error("[knowledge-points] get failed:", err);
       res.status(500).json({ error: err.message || "获取失败" });
@@ -627,12 +784,18 @@ export function paperRoutes(): Router {
   // PUT /api/cards/:cardId/knowledge-points — 保存教师编辑后的知识点
   router.put(
     "/api/cards/:cardId/knowledge-points",
+    answerCardDataOperation(
     refreshAuthenticatedUser,
     recheckWritePermission(PERMISSIONS.GRADE_WRITE),
     async (req: Request, res: Response) => {
     try {
       const cardId = String(req.params.cardId);
-      const points = (req.body as { points?: unknown } | null | undefined)?.points;
+      const body = (req.body as {
+        points?: unknown;
+        confirmedQuestions?: unknown;
+        version?: unknown;
+      } | null | undefined) ?? {};
+      const points = body.points;
 
       if (!Array.isArray(points)) {
         res.status(400).json({ error: "points 必须为数组" });
@@ -648,6 +811,30 @@ export function paperRoutes(): Router {
       }
 
       const repo = new KnowledgePointRepository();
+      if (body.confirmedQuestions !== undefined || body.version !== undefined) {
+        if (!Array.isArray(body.confirmedQuestions) || typeof body.version !== "string") {
+          res.status(400).json({ error: "version 与 confirmedQuestions 必须一起提供" });
+          return;
+        }
+        const confirmedQuestions = body.confirmedQuestions.map((value) => {
+          if (typeof value === "number") return value;
+          if (typeof value === "string" && value.trim()) return Number(value.trim());
+          return NaN;
+        });
+        const added = await repo.addConfirmedQuestions(
+          cardId,
+          body.version,
+          confirmedQuestions,
+          normalized.map((point) => ({
+            question_number: point.question_number,
+            point_text: point.point_text,
+            category: point.category,
+            sort_order: point.sort_order,
+          })),
+        );
+        res.json({ success: true, ...added });
+        return;
+      }
       const count = await repo.replaceAll(cardId, normalized, { syncCardTextBackup: true });
 
       res.json({ success: true, count });
@@ -656,10 +843,16 @@ export function paperRoutes(): Router {
         res.status(400).json({ error: err.message });
         return;
       }
+      if (err instanceof KnowledgePointVersionConflictError) {
+        res.status(409).json({ error: "STALE_ANALYSIS", message: err.message });
+        return;
+      }
       console.error("[knowledge-points] save failed:", err);
       res.status(500).json({ error: sanitizeOpsMessage(err?.message, { fallback: "保存失败" }) });
     }
-  });
+    }
+    ),
+  );
 
   return router;
 }

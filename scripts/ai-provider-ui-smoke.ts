@@ -1,4 +1,4 @@
-/** Mount actual selectors and inspect submitted HTTP payloads for both teacher analysis contexts. */
+/** Exercise teacher provider choices and the student's statistics overview through mounted components. */
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 import { act, createElement } from "react";
@@ -22,6 +22,13 @@ install("fetch", async (url: string, init?: RequestInit) => {
   const path = new URL(url, dom.window.location.href).pathname;
   const body = init?.body ? JSON.parse(String(init.body)) : undefined;
   requests.push({ path, body });
+  if (path === "/api/scores/me/ai-analysis") {
+    return Response.json({
+      generatedAt: "2026-12-20T10:00:00.000Z", model: "system-statistics-v1",
+      report: { overallJudgement: "统计结果已更新", distributionInsight: "根据已公布成绩计算。",
+        weakPoints: [], teachingSuggestions: ["复习已确认的失分题。"], caveats: [] },
+    });
+  }
   if (path.endsWith("/status")) {
     return Response.json({ available: true, defaultModel: "builtin-gemini",
       providers: [{ id: 9, name: "Shared DeepSeek", providerType: "deepseek", models: ["campus-model"], isActive: true }],
@@ -62,9 +69,14 @@ try {
   }
   const before = requests.length;
   await act(async () => root.render(createElement(StudentAiPanel)));
-  assert.ok(requests.slice(before).some(item => item.path === "/api/ai/providers/status"));
-  assert.ok(!requests.slice(before).some(item => item.path === "/api/analysis/ai/status"));
-  assert.ok(document.body.textContent?.includes("Shared DeepSeek"));
+  assert.equal(requests.length, before, "Opening the statistics overview needs no model configuration");
+  assert.equal(document.querySelector('[aria-label="AI 服务商"]'), null);
+  const overview = [...document.querySelectorAll<HTMLButtonElement>("button")]
+    .find(item => item.textContent?.trim() === "生成成绩概览");
+  assert.ok(overview && !overview.disabled);
+  await act(async () => overview.click());
+  assert.deepEqual(requests.slice(before), [{ path: "/api/scores/me/ai-analysis", body: {} }]);
+  assert.ok(document.body.textContent?.includes("统计结果已更新"));
   checks++;
   console.log(`PASS ${checks} mounted AI provider UI checks`);
 } finally {

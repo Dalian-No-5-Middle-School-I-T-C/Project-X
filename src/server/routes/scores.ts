@@ -38,6 +38,13 @@ import {
   normalizeAnswerKeyMode,
   type AnswerKeyMode,
 } from "../../shared/answerKeyMode";
+import {
+  getStudentMistake,
+  getStudentMistakes,
+  updateStudentMistakeProgress,
+  type MistakeProgressStatus,
+  type StudentMistakeListFilters,
+} from "../services/studentMistakes";
 
 /**
  * 成绩查询 API
@@ -54,6 +61,22 @@ const scoreRepo = new ScoreRepository();
 const userRepo = new UserRepository();
 
 router.use(authMiddleware);
+
+function studentMistakesEnabled(): boolean {
+  return process.env.PROJECTX_MISTAKES !== "0";
+}
+
+function canUseStudentMistakes(req: Request, res: Response): boolean {
+  if (!studentMistakesEnabled()) {
+    res.status(404).json({ message: "错题本暂不可用" });
+    return false;
+  }
+  if (req.user?.role_name !== "student") {
+    res.status(403).json({ message: "仅学生可以使用个人错题本" });
+    return false;
+  }
+  return true;
+}
 
 /**
  * 学科进退步方向：取该学科最近两场考试，按**得分率变化（百分点）**判定（issue #345）。
@@ -169,7 +192,105 @@ async function resolveStudentPrimaryClassId(studentId: number): Promise<number |
 /** GET /api/scores/me — 当前登录用户（学生）的全部考试成绩 */
 router.get("/me", async (req: Request, res: Response) => {
   const scores = await scoreRepo.getStudentScores(req.user!.id);
-  res.json({ studentId: req.user!.id, name: req.user!.name, scores });
+  res.json({
+    studentId: req.user!.id,
+    name: req.user!.name,
+    scores,
+    features: { mistakesEnabled: studentMistakesEnabled() },
+  });
+});
+
+/** GET /api/scores/me/mistakes — 当前学生本人已公布考试的逐题失分清单 */
+router.get("/me/mistakes", async (req: Request, res: Response) => {
+  if (!canUseStudentMistakes(req, res)) return;
+
+  const examId = typeof req.query.examId === "string" ? Number(req.query.examId) : undefined;
+  if (examId != null && (!Number.isInteger(examId) || examId <= 0)) {
+    res.status(400).json({ message: "无效的考试 ID" });
+    return;
+  }
+  const page = typeof req.query.page === "string" ? Number(req.query.page) : 1;
+  const pageSize = typeof req.query.pageSize === "string" ? Number(req.query.pageSize) : 30;
+  if (!Number.isInteger(page) || page <= 0 || !Number.isInteger(pageSize) || pageSize <= 0) {
+    res.status(400).json({ message: "分页参数无效" });
+    return;
+  }
+  const rawStatus = typeof req.query.status === "string" ? req.query.status : "review";
+  const allowedStatuses = new Set(["all", "review", "corrected", "mastered", "pending"]);
+  if (!allowedStatuses.has(rawStatus)) {
+    res.status(400).json({ message: "无效的复习状态" });
+    return;
+  }
+  const scoreType = req.query.scoreType;
+  if (scoreType !== undefined && scoreType !== "objective" && scoreType !== "subjective") {
+    res.status(400).json({ message: "无效的题型筛选" });
+    return;
+  }
+  const rawKnowledgePoint = req.query.knowledgePoint;
+  if (rawKnowledgePoint !== undefined && (typeof rawKnowledgePoint !== "string"
+    || !rawKnowledgePoint.trim() || Array.from(rawKnowledgePoint.trim()).length > 50)) {
+    res.status(400).json({ message: "无效的知识点筛选" });
+    return;
+  }
+  const filters: StudentMistakeListFilters = {
+    examId,
+    scoreType,
+    knowledgePoint: typeof rawKnowledgePoint === "string" ? rawKnowledgePoint.trim() : undefined,
+    subject: typeof req.query.subject === "string" && req.query.subject.trim()
+      ? req.query.subject.trim()
+      : undefined,
+    status: rawStatus as StudentMistakeListFilters["status"],
+  };
+  const result = await getStudentMistakes(getMysqlDb(), req.user!.id, filters);
+  const boundedPageSize = Math.min(pageSize, 100);
+  const start = (page - 1) * boundedPageSize;
+  res.json({
+    ...result,
+    items: result.items.slice(start, start + boundedPageSize),
+    page,
+    pageSize: boundedPageSize,
+    pageCount: Math.ceil(result.total / boundedPageSize),
+  });
+});
+
+/** GET /api/scores/me/mistakes/:itemKey — 重新核验后读取本人仍有效的失分事实 */
+router.get("/me/mistakes/:itemKey", async (req: Request, res: Response) => {
+  if (!canUseStudentMistakes(req, res)) return;
+  const itemKey = typeof req.params.itemKey === "string" ? req.params.itemKey : "";
+  const item = await getStudentMistake(getMysqlDb(), req.user!.id, itemKey);
+  if (!item) {
+    res.status(404).json({ message: "未找到当前有效的错题记录" });
+    return;
+  }
+  res.json(item);
+});
+
+/** PUT /api/scores/me/mistakes/:itemKey/progress — 保存本人复习自评，不改写考试成绩 */
+router.put("/me/mistakes/:itemKey/progress", async (req: Request, res: Response) => {
+  if (!canUseStudentMistakes(req, res)) return;
+  const itemKey = typeof req.params.itemKey === "string" ? req.params.itemKey : "";
+  const version = typeof req.body?.version === "string" ? req.body.version : "";
+  const status = req.body?.status as MistakeProgressStatus;
+  if (!/^[0-9a-f]{64}$/.test(version) || !["review", "corrected", "mastered"].includes(status)) {
+    res.status(400).json({ message: "复习状态或题目版本无效" });
+    return;
+  }
+  const result = await updateStudentMistakeProgress(
+    getMysqlDb(),
+    req.user!.id,
+    itemKey,
+    version,
+    status,
+  );
+  if (result.kind === "missing") {
+    res.status(404).json({ message: "未找到当前有效的错题记录" });
+    return;
+  }
+  if (result.kind === "stale") {
+    res.status(409).json({ code: "MISTAKE_VERSION_CONFLICT", message: "题目成绩或材料已更新，请刷新错题本后重试" });
+    return;
+  }
+  res.json({ itemKey: result.item.itemKey, version: result.item.version, status: result.item.progress });
 });
 
 /** GET /api/scores/me/exams/:examId — 当前用户某场考试的逐题明细（含班级均分与原卷图块） */
@@ -367,7 +488,7 @@ router.post("/me/exams/:examId/ai-analysis", async (req: Request, res: Response)
 
 // ── 学生个人 AI 整体分析 ──
 
-/** POST /api/scores/me/ai-analysis — 学生整体成绩分析 */
+/** POST /api/scores/me/ai-analysis — 基于成绩数据生成的学生系统统计概览 */
 router.post("/me/ai-analysis", async (req: Request, res: Response) => {
   const trends = await scoreRepo.getStudentTrendData(req.user!.id);
   if (trends.length === 0) {
@@ -433,11 +554,11 @@ router.post("/me/ai-analysis", async (req: Request, res: Response) => {
     caveats.push(overall);
   }
   caveats.push(`共参与 ${trends.length} 场考试，涵盖 ${subjectSummaries.length} 个学科。`);
-  caveats.push("本报告为系统基于成绩数据自动生成，仅供参考。若需更深入的分析，请联系管理员在全局设置中配置 AI 服务。");
+  caveats.push("本报告根据已公布成绩与班级统计生成，不调用 AI，也不判断具体题目的失分原因。");
 
   res.json({
     generatedAt: new Date().toISOString(),
-    model: "server-side-v1",
+    model: "system-statistics-v1",
     report: {
       overallJudgement: weakSubject
         ? `需重点关注 ${weakSubject}，这是当前最薄弱学科`

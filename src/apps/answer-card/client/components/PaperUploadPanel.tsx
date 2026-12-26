@@ -12,6 +12,7 @@ import {
   DialogHeader,
   DialogTitle,
   Input,
+  Checkbox,
   RadioGroup,
   RadioGroupItem,
   Textarea,
@@ -39,6 +40,7 @@ interface PaperPage {
 
 type PaperInfo = { pages?: PaperPage[]; question_range?: string | null; extra_notes?: string | null };
 type KnowledgePointResponse = { questionNumber?: number; question_number?: number; points: string[] };
+type QuestionTextCandidate = { questionNumber: number; text: string };
 
 function normalizeKnowledgePoints(items: KnowledgePointResponse[] | undefined): KnowledgePointItem[] {
   return (items ?? []).flatMap(item => {
@@ -59,6 +61,15 @@ export function PaperUploadPanel({ cardId, open, onClose, onUploaded }: Props) {
   const [analyzing, setAnalyzing] = useState(false);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
   const [knowledgePoints, setKnowledgePoints] = useState<KnowledgePointItem[]>([]);
+  const [existingKnowledgePoints, setExistingKnowledgePoints] = useState<KnowledgePointItem[]>([]);
+  const [questionTextCandidates, setQuestionTextCandidates] = useState<QuestionTextCandidate[]>([]);
+  const [candidateVersion, setCandidateVersion] = useState<string | null>(null);
+  const [confirmedCandidateNumbers, setConfirmedCandidateNumbers] = useState<Set<number>>(new Set());
+  const [analysisVersion, setAnalysisVersion] = useState<string | null>(null);
+  const [confirmedKnowledgeNumbers, setConfirmedKnowledgeNumbers] = useState<Set<number>>(new Set());
+  const [missingQuestions, setMissingQuestions] = useState<number[]>([]);
+  const [manualQuestionNumber, setManualQuestionNumber] = useState("");
+  const [manualQuestionText, setManualQuestionText] = useState("");
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
@@ -69,6 +80,24 @@ export function PaperUploadPanel({ cardId, open, onClose, onUploaded }: Props) {
   const analyzeAbortRef = useRef<AbortController | null>(null);
 
   const cardUrl = `/api/cards/${cardId}`;
+  const resetAnalysis = () => {
+    setKnowledgePoints([]);
+    setQuestionTextCandidates([]);
+    setCandidateVersion(null);
+    setConfirmedCandidateNumbers(new Set());
+    setAnalysisVersion(null);
+    setConfirmedKnowledgeNumbers(new Set());
+    setMissingQuestions([]);
+    setManualQuestionNumber("");
+    setManualQuestionText("");
+    setAnalyzeError(null);
+  };
+
+  const toggleQuestion = (current: Set<number>, number: number, checked: boolean) => {
+    const next = new Set(current);
+    if (checked) next.add(number); else next.delete(number);
+    return next;
+  };
 
   async function loadPages(session: number) {
     const info = await fetchJson<PaperInfo>(`${cardUrl}/paper/info`);
@@ -95,6 +124,15 @@ export function PaperUploadPanel({ cardId, open, onClose, onUploaded }: Props) {
     setAnalyzeError(null);
     setSaveError(null);
     setKnowledgePoints([]);
+    setExistingKnowledgePoints([]);
+    setQuestionTextCandidates([]);
+    setCandidateVersion(null);
+    setConfirmedCandidateNumbers(new Set());
+    setAnalysisVersion(null);
+    setConfirmedKnowledgeNumbers(new Set());
+    setMissingQuestions([]);
+    setManualQuestionNumber("");
+    setManualQuestionText("");
 
     void Promise.all([
       fetchJson<PaperInfo>(`${cardUrl}/paper/info`, { signal }),
@@ -107,7 +145,7 @@ export function PaperUploadPanel({ cardId, open, onClose, onUploaded }: Props) {
       setQuestionRange(custom ? "custom" : "all");
       setCustomRange(custom ? range : "");
       setExtraNotes(info.extra_notes ?? "");
-      setKnowledgePoints(normalizeKnowledgePoints(saved.points));
+      setExistingKnowledgePoints(normalizeKnowledgePoints(saved.points));
     }).catch((error) => {
       if (!signal.aborted && sessionRef.current === session) {
         setLoadError(error instanceof Error ? error.message : "读取原卷信息失败");
@@ -186,6 +224,16 @@ export function PaperUploadPanel({ cardId, open, onClose, onUploaded }: Props) {
         return;
       }
 
+      const confirming = questionRange === "custom" && candidateVersion !== null;
+      if (confirming && confirmedCandidateNumbers.size === 0) {
+        setAnalyzeError("请至少勾选一道教师确认题干");
+        return;
+      }
+      const confirmedQuestionText = confirming
+        ? Object.fromEntries(questionTextCandidates
+          .filter((candidate) => confirmedCandidateNumbers.has(candidate.questionNumber))
+          .map((candidate) => [String(candidate.questionNumber), candidate.text]))
+        : undefined;
       const res = await authFetch(`/api/cards/${cardId}/knowledge-points/analyze`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -193,16 +241,28 @@ export function PaperUploadPanel({ cardId, open, onClose, onUploaded }: Props) {
         body: JSON.stringify({
           questionRange: range,
           extraNotes: extraNotes.trim(),
+          ...(confirming ? { version: candidateVersion, confirmedQuestionText } : {}),
         }),
       });
 
       if (!res.ok) {
         const err = await res.json();
+        if (res.status === 409) resetAnalysis();
         throw new Error(err.message || err.error || "分析失败");
       }
 
       const data = await res.json();
       if (controller.signal.aborted || sessionRef.current !== session) return;
+
+      if (data.needsConfirmation) {
+        setQuestionTextCandidates(data.questionTextCandidates ?? []);
+        setCandidateVersion(data.version ?? null);
+        setConfirmedCandidateNumbers(new Set());
+        setMissingQuestions(data.missingQuestions ?? []);
+        setKnowledgePoints([]);
+        setAnalysisVersion(null);
+        return;
+      }
 
       // Check if backend returned a placeholder (AI not fully implemented)
       if (data.message && data.knowledgePoints?.length === 0) {
@@ -210,7 +270,17 @@ export function PaperUploadPanel({ cardId, open, onClose, onUploaded }: Props) {
         return;
       }
 
-      setKnowledgePoints(normalizeKnowledgePoints(data.knowledgePoints));
+      const suggestions = normalizeKnowledgePoints(data.knowledgePoints);
+      setKnowledgePoints(suggestions);
+      const existing = normalizeKnowledgePoints(data.existingPoints);
+      setConfirmedKnowledgeNumbers(new Set(suggestions
+        .filter((item) => !existing.some((old) => old.question_number === item.question_number))
+        .map((item) => item.question_number)));
+      setAnalysisVersion(data.version ?? null);
+      setExistingKnowledgePoints(existing);
+      setQuestionTextCandidates([]);
+      setCandidateVersion(null);
+      setMissingQuestions(data.missingQuestions ?? []);
     } catch (err: any) {
       if (!controller.signal.aborted && sessionRef.current === session) {
         setAnalyzeError(err.message || "分析失败");
@@ -241,8 +311,11 @@ export function PaperUploadPanel({ cardId, open, onClose, onUploaded }: Props) {
       }
 
       // Save knowledge points
-      if (knowledgePoints.length > 0) {
-        const flatPoints = knowledgePoints.flatMap((q) =>
+      const confirmedKnowledgePoints = knowledgePoints.filter((question) =>
+        confirmedKnowledgeNumbers.has(question.question_number));
+      if (confirmedKnowledgePoints.length > 0) {
+        if (!analysisVersion) throw new Error("分析结果已过期，请重新分析并确认");
+        const flatPoints = confirmedKnowledgePoints.flatMap((q) =>
           q.points.map((p) => ({
             question_number: q.question_number,
             point_text: p,
@@ -252,12 +325,19 @@ export function PaperUploadPanel({ cardId, open, onClose, onUploaded }: Props) {
         const kpRes = await authFetch(`/api/cards/${cardId}/knowledge-points`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ points: flatPoints }),
+          body: JSON.stringify({
+            version: analysisVersion,
+            confirmedQuestions: confirmedKnowledgePoints.map((question) => question.question_number),
+            points: flatPoints,
+          }),
         });
         if (!kpRes.ok) {
           const err = await kpRes.json().catch(() => ({} as { error?: string; message?: string }));
+          if (kpRes.status === 409) resetAnalysis();
           throw new Error(err.error || err.message || "保存知识点失败");
         }
+        const saved = await fetchJson<{ points: KnowledgePointResponse[] }>(`${cardUrl}/knowledge-points`);
+        setExistingKnowledgePoints(normalizeKnowledgePoints(saved.points));
       }
 
       if (sessionRef.current === session) onClose();
@@ -345,8 +425,11 @@ export function PaperUploadPanel({ cardId, open, onClose, onUploaded }: Props) {
             </h4>
             <RadioGroup
               value={questionRange}
-              disabled={loading || !!loadError}
-              onValueChange={(value) => setQuestionRange(value as "all" | "custom")}
+              disabled={loading || !!loadError || analyzing || saving}
+              onValueChange={(value) => {
+                setQuestionRange(value as "all" | "custom");
+                resetAnalysis();
+              }}
             >
               <ControlRow
                 htmlFor="paper-range-all"
@@ -362,10 +445,11 @@ export function PaperUploadPanel({ cardId, open, onClose, onUploaded }: Props) {
             {questionRange === "custom" && (
               <Input
                 type="text"
-                placeholder="如：第1-15题、选择题部分"
+                placeholder="请用明确题号，如：1-15、18、13.1"
                 aria-label="自定义题目范围"
                 value={customRange}
-                onChange={(e) => setCustomRange(e.target.value)}
+                disabled={analyzing || saving}
+                onChange={(e) => { setCustomRange(e.target.value); resetAnalysis(); }}
               />
             )}
           </section>
@@ -387,6 +471,77 @@ export function PaperUploadPanel({ cardId, open, onClose, onUploaded }: Props) {
           <section className="flex flex-col gap-2">
             <h4 className="m-0 text-base font-medium text-foreground">AI 知识点分析</h4>
             {analyzeError && <p className="m-0 text-xs text-destructive-fg">{analyzeError}</p>}
+            {missingQuestions.length > 0 && (
+              <p className="m-0 text-xs text-muted-foreground">
+                未识别到题干或未确认题号：{missingQuestions.join("、")}
+              </p>
+            )}
+            {questionTextCandidates.length > 0 && (
+              <div className="flex flex-col gap-3 rounded-md border border-border p-3">
+                <h4 className="m-0 text-sm font-semibold">核对原卷文字后，勾选要分析的题目</h4>
+                {questionTextCandidates.map((candidate) => (
+                  <label key={candidate.questionNumber} className="flex flex-col gap-1 text-sm">
+                    <span className="flex items-center gap-2">
+                      <Checkbox
+                        checked={confirmedCandidateNumbers.has(candidate.questionNumber)}
+                        onCheckedChange={(checked) => setConfirmedCandidateNumbers((current) =>
+                          toggleQuestion(current, candidate.questionNumber, checked === true))}
+                      />
+                      第 {candidate.questionNumber} 题
+                    </span>
+                    <Textarea
+                      aria-label={`第${candidate.questionNumber}题题干`}
+                      value={candidate.text}
+                      onChange={(event) => setQuestionTextCandidates((current) => current.map((item) =>
+                        item.questionNumber === candidate.questionNumber
+                          ? { ...item, text: event.target.value }
+                          : item))}
+                      rows={4}
+                    />
+                  </label>
+                ))}
+              </div>
+            )}
+            {questionRange === "custom" && candidateVersion && (
+              <div className="flex flex-col gap-2 rounded-md border border-border p-3">
+                <h4 className="m-0 text-sm font-semibold">补充教师确认题干</h4>
+                <div className="flex gap-2">
+                  <Input
+                    aria-label="补充题号"
+                    type="number"
+                    min="0"
+                    step="0.1"
+                    placeholder="题号"
+                    value={manualQuestionNumber}
+                    onChange={(event) => setManualQuestionNumber(event.target.value)}
+                  />
+                  <Button type="button" variant="outline" onClick={() => {
+                    const number = Number(manualQuestionNumber);
+                    const text = manualQuestionText.trim();
+                    if (!Number.isFinite(number) || number <= 0 || !text) return;
+                    setQuestionTextCandidates((current) => current.some((item) => item.questionNumber === number)
+                      ? current.map((item) => item.questionNumber === number ? { ...item, text } : item)
+                      : [...current, { questionNumber: number, text }].sort((a, b) => a.questionNumber - b.questionNumber));
+                    setConfirmedCandidateNumbers((current) => toggleQuestion(current, number, true));
+                    setManualQuestionNumber("");
+                    setManualQuestionText("");
+                  }}>添加并确认</Button>
+                </div>
+                <Textarea
+                  aria-label="补充题干"
+                  placeholder="粘贴或输入该题完整题干"
+                  value={manualQuestionText}
+                  onChange={(event) => setManualQuestionText(event.target.value)}
+                  rows={4}
+                />
+              </div>
+            )}
+            {existingKnowledgePoints.length > 0 && (
+              <div>
+                <p className="m-0 mb-2 text-xs text-muted-foreground">勾选已有标注题目的新结果后，保存时会替换该题知识点。</p>
+                <KnowledgeTagList questions={existingKnowledgePoints} onChange={() => {}} editable={false} />
+              </div>
+            )}
             <Button
               variant="primary"
               className="self-start"
@@ -395,8 +550,30 @@ export function PaperUploadPanel({ cardId, open, onClose, onUploaded }: Props) {
               disabled={loading || !!loadError || pages.length === 0}
               onClick={() => void handleAnalyze()}
             >
-              {analyzing ? "分析中..." : "开始分析"}
+              {analyzing ? "分析中..." : candidateVersion ? "确认题干并分析" : questionRange === "custom" ? "查看题目候选" : "开始分析"}
             </Button>
+            {knowledgePoints.length > 0 && (
+              <div className="flex flex-col gap-2 rounded-md border border-border p-3">
+                <h4 className="m-0 text-sm font-semibold">勾选要保存的建议</h4>
+                {knowledgePoints.map((suggestion) => (
+                  <label key={suggestion.question_number} className="flex items-start gap-2 text-sm">
+                    <Checkbox
+                      checked={confirmedKnowledgeNumbers.has(suggestion.question_number)}
+                      onCheckedChange={(checked) => setConfirmedKnowledgeNumbers((current) =>
+                        toggleQuestion(current, suggestion.question_number, checked === true))}
+                    />
+                    <span>
+                      第 {suggestion.question_number} 题：{suggestion.points.join("、")}
+                      {existingKnowledgePoints.some((item) => item.question_number === suggestion.question_number) && (
+                        <span className="block text-xs text-muted-foreground">
+                          已有标注：{existingKnowledgePoints.find((item) => item.question_number === suggestion.question_number)?.points.join("、")}；勾选后才会替换
+                        </span>
+                      )}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            )}
             {knowledgePoints.length > 0 && (
               <div className="mt-1 flex flex-col gap-2">
                 <KnowledgeTagList

@@ -1297,6 +1297,71 @@ export async function runMariadbMigrations(conn: mariadb.Connection | mariadb.Po
     "CREATE INDEX IF NOT EXISTS idx_twain_sessions_exam ON twain_scan_sessions(exam_id)",
   ] });
 
+  mariadbMigrations.push({ version: 74, name: "student-mistake-progress", sqls: [
+    `CREATE TABLE IF NOT EXISTS student_mistake_progress (
+      student_id INT NOT NULL,
+      item_key CHAR(64) NOT NULL,
+      version CHAR(64) NOT NULL,
+      status VARCHAR(16) NOT NULL DEFAULT 'review',
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (student_id, item_key),
+      INDEX idx_student_mistake_progress_status (student_id, status, updated_at),
+      FOREIGN KEY (student_id) REFERENCES users(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  ] });
+
+  mariadbMigrations.push({ version: 75, name: "student-mistake-explanations", sqls: [
+    `CREATE TABLE IF NOT EXISTS student_mistake_explanations (
+    job_id CHAR(36) PRIMARY KEY,
+    student_id INT NOT NULL,
+    exam_id INT NOT NULL,
+    item_key CHAR(64) NOT NULL,
+    item_version CHAR(64) NOT NULL,
+    evidence_version CHAR(64) NOT NULL,
+    cache_key CHAR(64) UNIQUE,
+    model VARCHAR(255) NOT NULL,
+    prompt_version VARCHAR(64) NOT NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'running',
+    result_json LONGTEXT,
+    error_code VARCHAR(64),
+    run_id INT,
+    created_at_ms BIGINT NOT NULL,
+    deadline_at_ms BIGINT NOT NULL,
+    expires_at_ms BIGINT NOT NULL,
+    completed_at_ms BIGINT,
+    feedback_reason VARCHAR(32),
+    feedback_comment TEXT,
+    feedback_at_ms BIGINT,
+    INDEX idx_mistake_explanations_item (student_id, item_key, created_at_ms),
+    INDEX idx_mistake_explanations_expiry (status, expires_at_ms),
+    FOREIGN KEY (student_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (exam_id) REFERENCES exams(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  ] });
+
+  mariadbMigrations.push({ version: 76, name: "exam-question-sources", sqls: [
+    `CREATE TABLE IF NOT EXISTS exam_question_sources (
+    exam_id INT NOT NULL,
+    question_number DOUBLE NOT NULL,
+    score_type VARCHAR(16) NOT NULL,
+    question_id VARCHAR(128) NOT NULL DEFAULT '',
+    card_id VARCHAR(128) NOT NULL,
+    card_revision INT NOT NULL,
+    paper_version CHAR(64) NOT NULL,
+    segments_json LONGTEXT NOT NULL,
+    source_version BIGINT NOT NULL DEFAULT 1,
+    confirmed_by INT NOT NULL,
+    confirmed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (exam_id, question_number, score_type, question_id),
+    FOREIGN KEY (exam_id) REFERENCES exams(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  ] });
+
+  mariadbMigrations.push({ version: 77, name: "decimal-exam-answer-question-numbers", sqls: [
+    "ALTER TABLE exam_answer_keys MODIFY question_number DOUBLE NOT NULL",
+  ] });
+
   for (const m of mariadbMigrations) {
     if (applied.has(m.version)) continue;
     for (const sql of m.sqls) {

@@ -110,6 +110,7 @@ const MIGRATION_ORDER: Array<{ table: string; primaryKey: string; optionalInSour
 
   // 用户与权限层
   { table: "users", primaryKey: "id" },
+  { table: "student_mistake_progress", primaryKey: "student_id, item_key", optionalInSource: true },
   { table: "teacher_permissions", primaryKey: "id" },
   { table: "wechat_subscription_bindings", primaryKey: "id" },
   // v66：旧 SQLite 源库可能没有这两张表，有则一并迁移
@@ -144,6 +145,8 @@ const MIGRATION_ORDER: Array<{ table: string; primaryKey: string; optionalInSour
   // v59 adds this table without backfilling historical classes. Pre-v59 sources
   // have no snapshot data to copy and must remain read-only, including dry-run.
   { table: "exam_class_memberships", primaryKey: "exam_id, student_id, class_id", optionalInSource: true },
+  { table: "student_mistake_explanations", primaryKey: "job_id", optionalInSource: true },
+  { table: "exam_question_sources", primaryKey: "exam_id, question_number, score_type, question_id", optionalInSource: true },
   { table: "exam_answer_keys", primaryKey: "exam_id, question_number" },
   { table: "exam_answer_key_pages", primaryKey: "id" },
   { table: "wechat_grade_release_notifications", primaryKey: "exam_id" },

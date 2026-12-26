@@ -11,37 +11,19 @@ logger = logging.getLogger("llmclient")
 
 
 def clip_answer_card_json(raw: str, char_limit: int = 8000) -> str:
-    """按完整题目保持 JSON 合法地压缩答题卡客观题结构。
-
-    旧实现硬截断 [:8000]，较长答题卡会切出畸形 JSON 且后半段题号丢失；
-    这里按 objectiveQuestions 数组逐题保留，超出预算即裁掉剩余题目，
-    输出始终是合法 JSON（长卡被裁剪属于预期降级）。
-    """
+    """Validate scoped card context; callers must batch before exceeding the budget."""
     raw = (raw or "").strip()
-    if len(raw) <= char_limit:
+    if not raw:
         return raw
     try:
         data = json.loads(raw)
-    except Exception:
-        return raw[:char_limit]
-    items = data.get("objectiveQuestions")
-    if not isinstance(items, list):
-        return raw[:char_limit]
-    # 统一紧凑分隔符（默认 ", " 带空格，预算会漏算）
-    separators = (",", ":")
-    header_len = len('{"objectiveQuestions":[]}')
-    kept = []
-    used = header_len
-    for item in items:
-        item_json = json.dumps(item, ensure_ascii=False, separators=separators)
-        # 数组元素间有一个分隔逗号;首元素无
-        sep = 1 if kept else 0
-        if used + len(item_json) + sep > char_limit:
-            break
-        kept.append(item)
-        used += len(item_json) + sep
-    data["objectiveQuestions"] = kept
-    return json.dumps(data, ensure_ascii=False, separators=separators)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="answerCardJson must be valid JSON") from exc
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="answerCardJson must be an object")
+    if len(raw) > char_limit:
+        raise HTTPException(status_code=413, detail="答题卡题目结构超出单次分析长度，请按题目分批后重试。")
+    return raw
 
 from llmclient.config import (
     MODEL_CATALOG,
