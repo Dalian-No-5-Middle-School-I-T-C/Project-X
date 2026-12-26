@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback } from "react";
 import { AlertTriangle, CheckCircle2, FileText, ShieldCheck } from "lucide-react";
 import { retryMediaTicketImage } from "../lib/mediaTicketRetry";
 import { authFetch, fetchJson, mediaUrl } from "../auth/api";
+import type { ReviewSubmitResult } from "../../../../shared/types";
 import type { ArbitrationDisputeItem, ArbitrationDisputesResponse, ArbitrationQuestionRule } from "../../../../shared/arbitration";
 import { arbitrationScoreError, validateArbitrationScores } from "../../../../shared/arbitration";
 import {
@@ -138,7 +139,9 @@ export function DisputeManagePage({ examId }: Props) {
     setErrorMsg("");
     setSuccessMsg("");
     try {
-      await fetchJson(`/api/review-arbitration/crops/${encodeURIComponent(current.cropId)}/resolve`, {
+      const result = await fetchJson<Pick<ReviewSubmitResult,
+        "rankingsRecalculated" | "rankingError" | "assignedScoresRecalculated" | "assignedScoreError"
+      >>(`/api/review-arbitration/crops/${encodeURIComponent(current.cropId)}/resolve`, {
         method: "POST",
         body: JSON.stringify({ questionScores: checked.values }),
       });
@@ -156,6 +159,13 @@ export function DisputeManagePage({ examId }: Props) {
         // Keep this DialogBody mounted so a successful submission does not reset scroll.
         setSelectedDispute({ ...current, status: "arbitrated" });
         setSuccessMsg("仲裁已提交。可继续查看原卷，或点击“仲裁并下一份”。");
+      }
+      const warnings = [];
+      if (result.rankingsRecalculated === false) warnings.push(`排名重算失败${result.rankingError ? `（${result.rankingError}）` : ""}`);
+      if (result.assignedScoresRecalculated === false) warnings.push(`赋分重算失败${result.assignedScoreError ? `（${result.assignedScoreError}）` : ""}`);
+      if (warnings.length) {
+        setSuccessMsg("");
+        setErrorMsg(`${current.studentName}（${current.studentNumber}）的仲裁分数已保存，${warnings.join("、")}。请联系管理员重新计算。`);
       }
       void load(true);
     } catch (err) {
@@ -226,6 +236,7 @@ export function DisputeManagePage({ examId }: Props) {
           <DialogContent size={selectedDispute.reviewImages?.length || selectedDispute.originalPages.length ? "lg" : "sm"}>
             <DialogHeader>
               <DialogTitle>仲裁 — {selectedDispute.studentName} · {selectedDispute.blockTitle}</DialogTitle>
+              {errorMsg && <div role="alert" className="rounded-md border border-destructive-border bg-destructive-soft px-3 py-2 text-sm text-destructive-fg">{errorMsg}</div>}
             </DialogHeader>
             <DialogBody className="flex flex-col gap-4">
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-secondary p-3">
@@ -241,7 +252,6 @@ export function DisputeManagePage({ examId }: Props) {
                 ))}
               </div>
 
-              {errorMsg && <div role="alert" className="rounded-md border border-destructive-border bg-destructive-soft px-3 py-2 text-sm text-destructive-fg">{errorMsg}</div>}
               {successMsg && <div role="status" className="rounded-md border border-success-border bg-success-soft px-3 py-2 text-sm text-success-foreground">{successMsg}</div>}
               {selectedDispute.reviewIssue && <p role="alert" className="text-sm text-destructive-fg">{selectedDispute.reviewIssue}</p>}
 

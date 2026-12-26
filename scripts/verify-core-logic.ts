@@ -1,3 +1,4 @@
+import { parseScoreDraft } from "../src/apps/answer-card/client/lib/scoreDraft";
 import "./verify-subjective-identity";
 /**
  * 核心业务逻辑单元验证（纯函数 + 请求校验，不依赖数据库/服务器）。
@@ -34,7 +35,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { gradeCombinedRecognition, gradeObjectiveQuestion, gradeObjectiveRecognition, gradeSessionStudentResults, gradeSubjectiveRecognition, isLegalObjectiveScore, normalizeObjectiveQuestions, objectiveBlockTotalScore, objectiveQuestionDefinitions, objectiveScoreCandidates, objectiveScoringStep } from "../src/shared/grading";
 import { applyScorePerQuestion } from "../src/apps/answer-card/client/cardModel";
-import { findQuestionNumberConflicts, nextFreeQuestionNumber, parseObjectiveAnswerBlock } from "../src/shared/objectiveAnswerInput";
+import { findQuestionNumberConflicts, nextFreeQuestionNumber, parseObjectiveAnswerBlock, shiftedObjectiveQuestions, shiftObjectiveQuestionStart } from "../src/shared/objectiveAnswerInput";
 import { buildExamGroupExportOverview, rankExportClasses } from "../src/server/services/examGroupExport";
 import { createDefaultCard } from "../src/shared/defaultCard";
 import { gradingVersion, layoutFingerprint } from "../src/shared/cardVersion";
@@ -646,6 +647,20 @@ section("15. objectiveAnswerInput —— 单行空白分题与整卡题号冲突
     JSON.stringify(findQuestionNumberConflicts(conflictCard, "obj", [2])) === "[2]" &&
     findQuestionNumberConflicts(conflictCard, "obj", [3]).length === 0);
 
+  const gap = objectiveBlock(2, 2, [2, 2]);
+  gap.questions![1].questionNumber = 3;
+  const neighbor = { ...objectiveBlock(1, 2), id: "neighbor", questionStart: 4 };
+  const gapCard = card("yuwen", [gap, neighbor]);
+  const preview = shiftedObjectiveQuestions(gap, 2).map(q => q.questionNumber);
+  check("平移预览保留空号，发现跨块第 4 题冲突且未修改原题",
+    JSON.stringify(findQuestionNumberConflicts(gapCard, gap.id, preview)) === "[4]" &&
+    gap.questions![1].questionNumber === 3);
+  neighbor.questionStart = 3;
+  check("空号不误报冲突", findQuestionNumberConflicts(gapCard, gap.id, preview).length === 0);
+  shiftObjectiveQuestionStart(gap, 2);
+  check("预览和实际平移均为 2、4", JSON.stringify(preview) === "[2,4]" &&
+    JSON.stringify(gap.questions!.map(q => q.questionNumber)) === JSON.stringify(preview));
+
   // 新增题号要同时避开本块已占用的空洞题号和其他题块的占用。
   const holed = objectiveBlock(3, 2, [2, 2, 2]);
   holed.questions![2].questionNumber = 4; // 本块题号：1、2、4
@@ -705,6 +720,20 @@ section("17. 客观题人工改分步进 —— 按计分规则的实际分值�
     score: 6, optionCount: 4, scoringRule: { type: "per_selected_count", partialScores: { 1: 2, 2: 4 } },
   });
   check("分组给分规则取 2/4 的公约数 2，而不是 6÷4", perSelectedStep === 2);
+  const preciseMax = 2.0001;
+  const selectedMax = objectiveScoreCandidates(preciseMax, preciseMax / 4).at(-1);
+  const parsedMax = parseScoreDraft(String(selectedMax), true, preciseMax);
+  check("旧卡高精度满分可选择并提交，普通改分仍限三位小数",
+    parsedMax === preciseMax && isLegalObjectiveScore(parsedMax, preciseMax, preciseMax / 4) &&
+    parseScoreDraft("1.0001", true, preciseMax) === null && parseScoreDraft("2.0001", true) === null);
+  const tiny = objectiveScoringStep({ score: 4, optionCount: 4, scoringRule: { type: "fixed_partial", partialScore: 1e-12 } });
+  check("极小部分分按千分位校验，超长候选切换到手输",
+    isLegalObjectiveScore(0, 4, tiny) && isLegalObjectiveScore(4, 4, tiny) &&
+    isLegalObjectiveScore(0.001, 4, tiny) && !isLegalObjectiveScore(0.0005, 4, tiny) &&
+    objectiveScoreCandidates(4, tiny).length === 0 && objectiveScoreCandidates(1e12, 1).length === 0);
+  check("三等分按每个结果取整，候选与改分校验一致",
+    JSON.stringify(objectiveScoreCandidates(1, 1 / 3)) === "[0,0.333,0.667,1]" &&
+    isLegalObjectiveScore(0.667, 1, 1 / 3) && !isLegalObjectiveScore(0.666, 1, 1 / 3));
   check("规则给出的 2 分与 4 分都是合法分值", isLegalObjectiveScore(2, 6, perSelectedStep) && isLegalObjectiveScore(4, 6, perSelectedStep));
   check("候选仍包含 0 与满分 6", JSON.stringify(objectiveScoreCandidates(6, perSelectedStep)) === JSON.stringify([0, 2, 4, 6]));
   check("按选对项数给分同样按规则分值计算", objectiveScoringStep({

@@ -1,3 +1,4 @@
+import { parseScoreDraft } from "../lib/scoreDraft";
 import { CardCorrectionButton } from "./CardCorrectionEditor";
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ImageOff, ListChecks, Pencil, Save, Search } from "lucide-react";
@@ -5,7 +6,7 @@ import { fetchJson } from "../auth/api";
 import { cn } from "../lib/utils";
 import { isManuallyModified } from "../util/score";
 import { isMultiSelectMode, objectiveModeLabel } from "../../../../shared/objectiveMode";
-import { isLegalObjectiveScore, objectiveMinimumScore, objectiveScoreCandidates } from "../../../../shared/grading";
+import { isLegalObjectiveScore, objectiveMinimumScore, objectiveScoreCandidates, objectiveScoreHint } from "../../../../shared/grading";
 import {
   Button,
   Checkbox,
@@ -148,13 +149,6 @@ function sameOptions(left: string[], right: string[]): boolean {
   const a = [...left].sort();
   const b = [...right].sort();
   return a.length === b.length && a.every((option, index) => option === b[index]);
-}
-
-function parseScoreDraft(value: string, allowThousandths = false): number | null {
-  const normalized = value.trim();
-  if (!/^\d+(?:\.\d{1,3})?$/.test(normalized) || (!allowThousandths && /\.\d{3}$/.test(normalized))) return null;
-  const score = Number(normalized);
-  return Number.isFinite(score) ? score : null;
 }
 
 function roundClientScore(value: number): number {
@@ -386,7 +380,7 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
     for (const [key, draft] of Object.entries(scoreEdits)) {
       const [qNum, scoreType] = key.split("_");
       const question = student.questionScores.find((item) => `${item.question_number}_${item.score_type}` === key);
-      const score = parseScoreDraft(draft, true);
+      const score = parseScoreDraft(draft, true, question?.score_type === "objective" ? question.max_score : undefined);
       if (!question || score == null) {
         setSaveState({ status: "error", message: `第 ${qNum} 题请输入非负分数，最多三位小数` });
         return;
@@ -397,8 +391,8 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
       }
       if (question.score_type === "objective" &&
           !isLegalObjectiveScore(score, question.max_score, question.step || question.max_score, question.mode === "single" ? "single" : "multiple")) {
-        const candidates = objectiveScoreCandidates(question.max_score, question.step || question.max_score, question.mode === "single" ? "single" : "multiple");
-        setSaveState({ status: "error", message: `第 ${qNum} 题合法分值为 ${candidates.join("、")}` });
+        const hint = objectiveScoreHint(question.max_score, question.step || question.max_score, question.mode === "single" ? "single" : "multiple");
+        setSaveState({ status: "error", message: `第 ${qNum} 题合法分值为 ${hint}` });
         return;
       }
       updates.push({ questionNumber: Number(qNum), scoreType, score });
@@ -981,14 +975,14 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
                                   {rec ? rec.selectedOptions.join(",") : "—"}
                                 </TableCell>
                                 <TableCell onClick={(e) => e.stopPropagation()}>
-                                  {isObj ? (() => {
+                                  {(() => {
                                     const step = qs.step || qs.max_score;
-                                    const options = objectiveScoreCandidates(
+                                    const options = isObj ? objectiveScoreCandidates(
                                       qs.max_score,
                                       step,
                                       qs.mode === "single" ? "single" : "multiple"
-                                    );
-                                    return (
+                                    ) : [];
+                                    return options.length ? (
                                       <Select
                                         value={String(cur)}
                                         onValueChange={(v) => setScoreEdit(qs.question_number, qs.score_type, v)}
@@ -1005,17 +999,17 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
                                           ))}
                                         </SelectContent>
                                       </Select>
+                                    ) : (
+                                      <Input
+                                        type="text"
+                                        inputMode="decimal"
+                                        value={cur}
+                                        aria-label={`第 ${qs.question_number} 题得分`}
+                                        onChange={(e) => setScoreEdit(qs.question_number, qs.score_type, e.target.value)}
+                                        className="h-control-sm w-20 text-sm tabular-nums"
+                                      />
                                     );
-                                  })() : (
-                                    <Input
-                                      type="text"
-                                      inputMode="decimal"
-                                      value={cur}
-                                      aria-label={`第 ${qs.question_number} 题得分`}
-                                      onChange={(e) => setScoreEdit(qs.question_number, qs.score_type, e.target.value)}
-                                      className="h-control-sm w-20 text-sm tabular-nums"
-                                    />
-                                  )}
+                                  })()}
                                 </TableCell>
                               </TableRow>
                             );

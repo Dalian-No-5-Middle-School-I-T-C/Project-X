@@ -75,12 +75,17 @@ export function applyObjectiveAnswerPreview(block: ObjectiveBlock, preview: Obje
   return true;
 }
 
-/** 整体平移物化题号，并按原逐题定义迁移答案，避免只改块字段后旧答案串题。 */
-export function shiftObjectiveQuestionStart(block: ObjectiveBlock, nextStart: number): void {
-  if (!Number.isInteger(nextStart) || nextStart < 1) return;
+export function shiftedObjectiveQuestions(block: ObjectiveBlock, nextStart: number) {
   const questions = normalizeObjectiveQuestions(block);
   const delta = nextStart - (questions[0]?.questionNumber ?? block.questionStart);
   for (const question of questions) question.questionNumber += delta;
+  return questions;
+}
+
+/** 整体平移物化题号，并按原逐题定义迁移答案，避免只改块字段后旧答案串题。 */
+export function shiftObjectiveQuestionStart(block: ObjectiveBlock, nextStart: number): void {
+  if (!Number.isInteger(nextStart) || nextStart < 1) return;
+  const questions = shiftedObjectiveQuestions(block, nextStart);
   block.questions = questions;
   block.questionStart = questions[0]?.questionNumber ?? nextStart;
   block.questionCount = questions.length;

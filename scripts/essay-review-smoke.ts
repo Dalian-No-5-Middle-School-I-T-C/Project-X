@@ -511,6 +511,29 @@ try {
       assert.equal(block!.remainingForMe, 1, `${name} 首评完成后仍能看到对方学生的二评待办`);
       assert.equal(block!.canEnter, true, `${name} 可以进入题块承接二评`);
     }
+    await db.run("UPDATE answer_block_crops SET question_numbers='[2]' WHERE id='slice-a'");
+    await db.run("UPDATE answer_block_crops SET status='reviewed' WHERE id='slice-b'");
+    await insertSliceCrop("slice-a-next", student, b);
+    await db.run("UPDATE answer_block_crops SET question_numbers='[3]', status='ready', review_round=0, score_breakdown='[]' WHERE id='slice-a-next'");
+    const progress = async () => (await getAvailableBlocksForTeacher(sliceExam, a, db)).find(item => item.blockId === normalId)!;
+    const split = await progress();
+    assert.equal(split.assignedToMe, 2);
+    assert.equal(split.remainingForMe, 1, "同一学生第 2 题已评，第 3 题还待评");
+    assert.equal(split.claimableCount, 1);
+    assert.equal(split.canEnter, true);
+    await db.run("UPDATE answer_block_crops SET claimed_by=? WHERE id='slice-a-next'", a);
+    assert.equal((await progress()).remainingForMe, 1, "持有的切图只算一次");
+    await upsertBlockConfig(sliceExam, normalId, { reviewMode: 2, autoReassignNoArb: 1 }, db);
+    await db.run("UPDATE answer_block_crops SET status='reviewed' WHERE id='slice-a'");
+    await db.run("UPDATE answer_block_crops SET claimed_by=NULL, status='disputed', review_round=2, score_breakdown=? WHERE id='slice-a-next'",
+      JSON.stringify([{ reviewerId: a }, { reviewerId: b }]));
+    assert.equal((await progress()).remainingForMe, 1, "无人仲裁时首评教师可进入回派争议卷");
+    const second = (await getAvailableBlocksForTeacher(sliceExam, b, db)).find(item => item.blockId === normalId)!;
+    assert.equal(second.canEnter, false, "次评教师不能重复领卷");
+    assert.equal((await claimNextPaper(sliceExam, normalId, a, db)).id, "slice-a-next");
+    await releasePaper(sliceExam, normalId, "slice-a-next", a, db);
+    await upsertBlockConfig(sliceExam, normalId, { autoReassignNoArb: 0 }, db);
+    assert.equal((await progress()).remainingForMe, 0, "关闭自动改派后首评教师不再有待办");
   }
   // 提高评阅轮数后原老师在限时窗口改票，第二位老师仍能提交第二评，不被轮次计数卡死。
   {

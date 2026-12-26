@@ -98,25 +98,42 @@ export function objectiveBlockTotalScore(block: ObjectiveBlock): number {
   return Math.round(sum * 100) / 100;
 }
 
-/** 客观题人工改分的合法候选值：步进值始终不超过满分，并保留满分。 */
+// 分值精确到千分位。保留 1/3 等步长的原始精度，逐个结果取整，避免累积误差。
+function objectiveScoreRange(maxScore: number, step: number) {
+  const max = Number.isFinite(maxScore) ? Math.max(0, maxScore) : 0;
+  const interval = Number.isFinite(step) && step > 0 ? Math.max(step, 0.001) : max;
+  return { max, interval };
+}
+
+function roundCandidate(value: number): number {
+  return value > Number.MAX_SAFE_INTEGER / 1000 ? value : Math.round(value * 1000) / 1000;
+}
+
+/** 候选过多时返回空数组，界面改用直接输入，校验不依赖枚举。 */
 export function objectiveScoreCandidates(
   maxScore: number,
   step: number,
   mode: ObjectiveMode = "multiple"
 ): number[] {
-  const max = Number.isFinite(maxScore) ? Math.max(0, maxScore) : 0;
+  const { max, interval } = objectiveScoreRange(maxScore, step);
   if (max === 0) return [0];
   if (mode === "single") return [0, max];
-  const interval = Number.isFinite(step) && step > 0 ? step : max;
+  if (max / interval > 512) return [];
   const values = new Set<number>([0]);
   for (let index = 1; index * interval < max; index += 1) {
-    values.add(Math.round(index * interval * 1000) / 1000);
+    values.add(Math.min(max, roundCandidate(index * interval)));
   }
-  values.add(Math.round(max * 1000) / 1000);
-  return [...values].sort((left, right) => left - right);
+  values.add(max);
+  return [...values];
 }
 
-/** 后端与前端共用同一合法分值规则，避免界面可选但接口拒绝。 */
+export function objectiveScoreHint(maxScore: number, step: number, mode: ObjectiveMode): string {
+  const options = objectiveScoreCandidates(maxScore, step, mode);
+  if (options.length && options.length <= 32) return options.join("、");
+  const { max, interval } = objectiveScoreRange(maxScore, step);
+  return `0 至 ${max} 分，按 ${interval} 分递增（四舍五入到千分位），也可给满分`;
+}
+
 export function isLegalObjectiveScore(
   score: number,
   maxScore: number,
@@ -124,8 +141,16 @@ export function isLegalObjectiveScore(
   mode: ObjectiveMode = "multiple"
 ): boolean {
   if (!Number.isFinite(score)) return false;
-  return objectiveScoreCandidates(maxScore, step, mode)
-    .some((candidate) => Math.abs(candidate - score) < 1e-9);
+  const { max, interval } = objectiveScoreRange(maxScore, step);
+  const matches = (value: number) => Math.abs(value - score) < 1e-9;
+  if (matches(0) || matches(max)) return true;
+  if (mode === "single" || score < 0 || score > max) return false;
+  // 四舍五入可能使候选落在原始倍数两侧，检查相邻两个倍数即可。
+  const lower = Math.floor(score / interval);
+  return [lower, lower + 1].some(index => {
+    const value = index * interval;
+    return value < max && matches(roundCandidate(value));
+  });
 }
 
 function scaledGcd(left: number, right: number): number {

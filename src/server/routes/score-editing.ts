@@ -33,7 +33,7 @@ import { PERMISSIONS } from "../auth/permissions";
 import { markScoreMutated } from "../services/examPublishEvents";
 import {
   objectiveQuestionDefinitions,
-  objectiveScoreCandidates,
+  objectiveScoreHint,
   objectiveScoringStep,
   objectiveMinimumScore,
   gradeObjectiveQuestion,
@@ -422,8 +422,8 @@ router.put(
         return;
       }
       if (!isLegalObjectiveScore(u.score, max, objectiveScoringStep(target.definition), target.definition.mode)) {
-        const candidates = objectiveScoreCandidates(max, objectiveScoringStep(target.definition), target.definition.mode);
-        res.status(400).json({ message: `题号 ${u.questionNumber} 的合法分值为 ${candidates.join("、")}` });
+        const hint = objectiveScoreHint(max, objectiveScoringStep(target.definition), target.definition.mode);
+        res.status(400).json({ message: `题号 ${u.questionNumber} 的合法分值为 ${hint}` });
         return;
       }
     }
@@ -644,9 +644,9 @@ router.post(
           if (objectiveDefinition) {
             const step = objectiveScoringStep(objectiveDefinition);
             if (!isLegalObjectiveScore(targetScore, maxScore, step, objectiveDefinition.mode)) {
-              const candidates = objectiveScoreCandidates(maxScore, step, objectiveDefinition.mode);
+              const hint = objectiveScoreHint(maxScore, step, objectiveDefinition.mode);
               throw new ScoreBatchValidationError(400,
-                `学生 ${studentId} 的题号 ${operation.questionNumber} 目标分不属于合法分值：${candidates.join("、")}`);
+                `学生 ${studentId} 的题号 ${operation.questionNumber} 目标分不属于合法分值：${hint}`);
             }
           }
           plannedChanges.push({

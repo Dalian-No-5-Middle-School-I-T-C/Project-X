@@ -108,6 +108,7 @@ import {
   applyObjectiveMultipleScoringRule,
   findQuestionNumberConflicts,
   nextFreeQuestionNumber,
+  shiftedObjectiveQuestions,
   shiftObjectiveQuestionStart,
 } from "../../../../shared/objectiveAnswerInput";
 
@@ -385,7 +386,8 @@ export function ObjectiveEditor({ block, card, onChange }: {
             value={block.questionStart}
             validate={(next) => {
               if (next < 1 || next > 200) return "题号须在 1-200 之间";
-              const numbers = Array.from({ length: block.questionCount }, (_, index) => next + index);
+              const numbers = shiftedObjectiveQuestions(block, next).map(question => question.questionNumber);
+              if (numbers.some(number => number < 1 || number > 200)) return "平移后题号须在 1-200 之间";
               const conflicts = findQuestionNumberConflicts(card, block.id, numbers);
               return conflicts.length > 0 ? `与整卡其他题号冲突：${conflicts.join("、")}` : null;
             }}
