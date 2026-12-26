@@ -4,7 +4,7 @@ import path from "node:path";
 import { assertScanImageDimensions } from "../lib/scanImageBudget";
 import { z } from "zod";
 import type { DbAdapter } from "../db";
-import { layoutFingerprint, stableVersionStringify } from "../../shared/cardVersion";
+import { canonicalRecognitionLayout, layoutFingerprint, stableVersionStringify } from "../../shared/cardVersion";
 import { buildLayout } from "../../shared/layout";
 import { parseIdentityMode } from "../../shared/cardIdentity";
 import { parseRecognitionDpi } from "../../apps/answer-card/server/helpers";
@@ -57,7 +57,8 @@ export async function recoverySource(db: DbAdapter, card: AnswerCard, sourceId: 
     const recognition = typeof row.correction_recognition_json === "string" ? JSON.parse(row.correction_recognition_json) : row.correction_recognition_json;
     const expected = buildLayout(card).pages.find((page) => page.pageNumber === recognition?.pageNumber);
     const storedLayout = typeof row.layout_json === "string" ? JSON.parse(row.layout_json) : row.layout_json;
-    if (!expected || stableVersionStringify(expected) !== stableVersionStringify(storedLayout)) {
+    if (!expected || stableVersionStringify(canonicalRecognitionLayout(expected))
+      !== stableVersionStringify(canonicalRecognitionLayout(storedLayout))) {
       throw new Error("答题卡版式已变化，请重新识别，无需重新扫描");
     }
   }

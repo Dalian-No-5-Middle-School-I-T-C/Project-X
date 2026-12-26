@@ -157,7 +157,10 @@ async function recognizeCorrectionDocument(load: () => Promise<CorrectionDocumen
           "SELECT layout_fingerprint,layout_json,revision,recognition_json,modified_by,recovery_fingerprint FROM scan_correction_pages WHERE source_type=? AND source_id=?",page.sourceType,page.sourceId);
         const previousLayout = previous && (typeof previous.layout_json === "string" ? JSON.parse(previous.layout_json) : previous.layout_json);
         if (previous && Number(previous.revision)===page.revision && previous.modified_by!==null && !previous.recovery_fingerprint
-          && (previous.layout_fingerprint ? previous.layout_fingerprint===document.layoutFingerprint : stableVersionStringify(previousLayout)===stableVersionStringify(page.layout))) {
+          && (previous.layout_fingerprint
+            ? previous.layout_fingerprint === document.layoutFingerprint
+            : stableVersionStringify(canonicalRecognitionLayout(previousLayout))
+              === stableVersionStringify(canonicalRecognitionLayout(page.layout)))) {
           const selected = recognizedCells(page.layout,JSON.parse(previous.recognition_json)).selected;
           result.recognition = correctionState(card,result,selected).recognition;
           Object.assign(result,recognizedCells(page.layout,result.recognition));
