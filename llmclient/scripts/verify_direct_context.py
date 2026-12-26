@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
 
 from llmclient import providers_knowledge_points as pkp
 from llmclient.server import clip_answer_card_json
+from fastapi import HTTPException
 
 CARD_JSON = '{"objectiveQuestions":[{"questionNumber":1,"options":["A","B","C","D"]}]}'
 
@@ -128,22 +129,30 @@ class AnswerCardJsonClipTest(unittest.TestCase):
         raw = self._make_card_json(3)
         self.assertEqual(clip_answer_card_json(raw), raw)
 
-    def test_long_json_clips_by_complete_items(self):
+    def test_long_json_is_rejected_instead_of_dropping_late_questions(self):
         raw = self._make_card_json(500)  # 远超 8000 字符
-        clipped = clip_answer_card_json(raw)
-        self.assertLessEqual(len(clipped), 8000)
-        parsed = json.loads(clipped)  # 必须仍是合法 JSON
-        questions = parsed["objectiveQuestions"]
-        self.assertGreater(len(questions), 0)
-        # 被裁掉的必须是完整题目:裁剪点不应切在题目中间
-        for item in questions:
-            self.assertIsInstance(item["questionNumber"], int)
-            self.assertIsInstance(item["points"], list)
+        with self.assertRaises(HTTPException) as caught:
+            clip_answer_card_json(raw)
+        self.assertEqual(caught.exception.status_code, 413)
 
-    def test_invalid_json_falls_back_to_hard_clip(self):
+    def test_invalid_json_is_rejected(self):
         raw = "{" + "x" * 9000
-        clipped = clip_answer_card_json(raw)
-        self.assertLessEqual(len(clipped), 8000)
+        with self.assertRaises(HTTPException) as caught:
+            clip_answer_card_json(raw)
+        self.assertEqual(caught.exception.status_code, 400)
+
+    def test_fractional_question_numbers_survive_normalization(self):
+        result = pkp._parse_knowledge_points(
+            '{"knowledgePoints":[{"questionNumber":13.1,"points":["函数单调性"]},'
+            '{"questionNumber":13.2,"points":["导数应用"]}]}'
+        )
+        self.assertEqual(
+            result["knowledgePoints"],
+            [
+                {"questionNumber": 13.1, "points": ["函数单调性"]},
+                {"questionNumber": 13.2, "points": ["导数应用"]},
+            ],
+        )
 
 
 if __name__ == "__main__":

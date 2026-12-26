@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from typing import Any
 
 from llmclient.config import ModelConfig
@@ -25,7 +26,7 @@ KP_SCHEMA: dict[str, Any] = {
             "items": {
                 "type": "object",
                 "properties": {
-                    "questionNumber": {"type": "integer"},
+                    "questionNumber": {"type": "number"},
                     "points": {
                         "type": "array",
                         "items": {"type": "string"}
@@ -80,17 +81,18 @@ def _parse_knowledge_points(text: str) -> dict[str, Any]:
             continue
         qn = item.get("questionNumber")
         pts = item.get("points")
-        if not isinstance(qn, (int, float)) or qn < 1:
+        if isinstance(qn, bool) or not isinstance(qn, (int, float)) or not math.isfinite(qn) or qn < 1:
             continue
         if not isinstance(pts, list) or len(pts) == 0:
             continue
         cleaned_pts = [
-            str(p).strip()[:10]  # truncate to 10 chars
-            for p in pts if str(p).strip()
+            p.strip()
+            for p in pts
+            if isinstance(p, str) and p.strip() and len(p.strip()) <= 50
         ]
         if cleaned_pts:
             cleaned.append({
-                "questionNumber": int(qn),
+                "questionNumber": int(qn) if float(qn).is_integer() else qn,
                 "points": cleaned_pts,
             })
 

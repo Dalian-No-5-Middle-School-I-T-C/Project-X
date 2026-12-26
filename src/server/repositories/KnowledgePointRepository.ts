@@ -4,6 +4,7 @@ import { examClassPredicate } from "../services/examClassMemberships";
 import { getAnalysisThresholds } from "../services/analysisConfig";
 import { discriminationByExtremeGroup } from "../../shared/stats";
 import type { KnowledgeSeverity, KnowledgeWeaknessItem } from "../../shared/types";
+import { createHash } from "node:crypto";
 
 export interface KnowledgePointRow {
   id: number;
@@ -20,6 +21,13 @@ export interface KnowledgePointInput {
   point_text: string;
   category?: string | null;
   sort_order?: number;
+}
+
+export class KnowledgePointVersionConflictError extends Error {
+  constructor() {
+    super("原卷、答题卡或已保存知识点已发生变化，请重新分析并确认。");
+    this.name = "KnowledgePointVersionConflictError";
+  }
 }
 
 export class KnowledgePointValidationError extends Error {
@@ -150,6 +158,84 @@ export class KnowledgePointRepository {
     return Array.from(map.entries()).map(([question_number, points]) => ({ question_number, points }));
   }
 
+  private async snapshotVersion(cardId: string, tx: DbAdapter = this.db): Promise<string> {
+    const card = await tx.get<{ revision?: number | null }>("SELECT revision FROM answer_cards WHERE id = ?", cardId);
+    if (!card) throw new KnowledgePointValidationError("答题卡不存在");
+    const paperPages = await tx.all(
+      "SELECT id, page_index, filename FROM original_paper_pages WHERE card_id = ? ORDER BY page_index, id",
+      cardId,
+    );
+    const points = await tx.all(
+      "SELECT id, question_number, point_text, category, sort_order FROM knowledge_points WHERE card_id = ? ORDER BY question_number, sort_order, id",
+      cardId,
+    );
+    return createHash("sha256")
+      .update(JSON.stringify([Number(card.revision ?? 0), paperPages, points]))
+      .digest("hex");
+  }
+
+  async getVersion(cardId: string): Promise<string> {
+    return this.db.transaction((tx) => this.snapshotVersion(cardId, tx), "readSnapshot");
+  }
+
+  /**
+   * Replace annotations only for teacher-confirmed questions; other questions stay intact.
+   * The version check and writes share one transaction on both supported databases.
+   */
+  async addConfirmedQuestions(
+    cardId: string,
+    expectedVersion: string,
+    confirmedQuestions: number[],
+    points: KnowledgePointInput[],
+  ): Promise<{ count: number; version: string }> {
+    const confirmed = Array.from(new Set(confirmedQuestions));
+    if (!expectedVersion || confirmed.length === 0) {
+      throw new KnowledgePointValidationError("请确认至少一道题，并重新分析过期结果");
+    }
+    if (confirmed.some((number) => !Number.isFinite(number) || number <= 0 || number > MAX_QUESTION_NUMBER)) {
+      throw new KnowledgePointValidationError("已确认题号无效");
+    }
+    const normalized = normalizeKnowledgePointInputs(points);
+    const allowed = new Set(confirmed);
+    if (normalized.some((point) => !allowed.has(point.question_number))) {
+      throw new KnowledgePointValidationError("知识点题号超出已确认范围");
+    }
+
+    return this.db.transaction(async (tx) => {
+      const lock = tx.dialect === "mariadb" ? " FOR UPDATE" : "";
+      const card = await tx.get("SELECT id FROM answer_cards WHERE id = ?" + lock, cardId);
+      if (!card) throw new KnowledgePointValidationError("答题卡不存在");
+      if (await this.snapshotVersion(cardId, tx) !== expectedVersion) {
+        throw new KnowledgePointVersionConflictError();
+      }
+      await tx.run(
+        `DELETE FROM knowledge_points WHERE card_id = ? AND question_number IN (${confirmed.map(() => "?").join(",")})`,
+        cardId, ...confirmed,
+      );
+      let count = 0;
+      for (const point of normalized) {
+        await tx.run(
+          "INSERT INTO knowledge_points (card_id, question_number, point_text, category, sort_order) VALUES (?, ?, ?, ?, ?)",
+          cardId, point.question_number, point.point_text, point.category, point.sort_order,
+        );
+        count += 1;
+      }
+      const allPoints = await tx.all<{ question_number: number; point_text: string }>(
+        "SELECT question_number, point_text FROM knowledge_points WHERE card_id = ? ORDER BY question_number, sort_order, id",
+        cardId,
+      );
+      const textBackup = truncateUtf8Bytes(
+        allPoints.map((point) => `${point.question_number}. ${point.point_text}`).join("\n"),
+        MAX_KNOWLEDGE_POINTS_TEXT_BYTES,
+      );
+      await tx.run(
+        "UPDATE answer_cards SET knowledge_points_text = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        textBackup, cardId,
+      );
+      return { count, version: await this.snapshotVersion(cardId, tx) };
+    });
+  }
+
   async replaceAll(
     cardId: string,
     points: KnowledgePointInput[],
@@ -157,6 +243,8 @@ export class KnowledgePointRepository {
   ): Promise<number> {
     const normalized = normalizeKnowledgePointInputs(points);
     await this.db.transaction(async (tx) => {
+      const lock = tx.dialect === "mariadb" ? " FOR UPDATE" : "";
+      await tx.get("SELECT id FROM answer_cards WHERE id = ?" + lock, cardId);
       await tx.run("DELETE FROM knowledge_points WHERE card_id = ?", cardId);
       for (const p of normalized) {
         await tx.run(
@@ -193,6 +281,8 @@ export class KnowledgePointRepository {
     );
     // 逐题去重、计数可作为 sort_order 的有序复现；已有相同 point 会被 IGNORE 跳过
     await this.db.transaction(async (tx) => {
+      const lock = tx.dialect === "mariadb" ? " FOR UPDATE" : "";
+      await tx.get("SELECT id FROM answer_cards WHERE id = ?" + lock, cardId);
       for (const p of normalized) {
         await tx.run(
           insert,

@@ -18,7 +18,8 @@
  * 隔离：临时数据目录、临时 token 目录、本地随机端口。
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -325,6 +326,46 @@ section("2. Excel 工作表名清洗与去重");
     const afterMerge = await kpRepo.findByCardIdGrouped(cardId);
     ok(afterMerge.some((g) => g.question_number === 17.1 && g.points[0] === "文言断句"), "mergeByCard 支持小数题号 17.1 追加");
 
+    await kpRepo.replaceAll(cardId, Array.from({ length: 100 }, (_, index) => ({
+      question_number: index + 1,
+      point_text: `原人工标注${index + 1}`,
+    })), { syncCardTextBackup: true });
+    const scopedVersion = await kpRepo.getVersion(cardId);
+    const scopedPut = await fetch(`${base}/api/cards/${cardId}/knowledge-points`, {
+      method: "PUT",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        version: scopedVersion,
+        confirmedQuestions: [91, 100],
+        points: [
+          { question_number: 91, point_text: "教师确认新建议" },
+          { question_number: 100, point_text: "教师确认末题建议" },
+        ],
+      }),
+    });
+    const scopedBody = await scopedPut.json() as { count?: number; version?: string };
+    const scopedRows = await kpRepo.findByCardIdGrouped(cardId);
+    const beforeNinety = scopedRows.filter((row) => row.question_number <= 90);
+    ok(scopedPut.status === 200 && scopedBody.count === 2 && scopedBody.version !== scopedVersion &&
+      beforeNinety.length === 90 &&
+      beforeNinety.every((row, index) => row.question_number === index + 1 && row.points.length === 1 && row.points[0] === `原人工标注${index + 1}`) &&
+      scopedRows.find((row) => row.question_number === 91)?.points.join("|") === "教师确认新建议" &&
+      scopedRows.find((row) => row.question_number === 100)?.points.join("|") === "教师确认末题建议",
+    `100 题卡选择性保存（status=${scopedPut.status}, count=${scopedBody.count}, versionChanged=${scopedBody.version !== scopedVersion}, before90=${beforeNinety.length}, q91=${scopedRows.find((row) => row.question_number === 91)?.points.join("|")}, q100=${scopedRows.find((row) => row.question_number === 100)?.points.join("|")})`);
+
+    const stalePut = await fetch(`${base}/api/cards/${cardId}/knowledge-points`, {
+      method: "PUT",
+      headers: adminHeaders,
+      body: JSON.stringify({
+        version: scopedVersion,
+        confirmedQuestions: [90],
+        points: [{ question_number: 90, point_text: "过期结果" }],
+      }),
+    });
+    ok(stalePut.status === 409 && !(await kpRepo.findByCardIdGrouped(cardId))
+      .find((row) => row.question_number === 90)?.points.includes("过期结果"),
+    "过期版本拒绝保存，不能覆盖并发更新后的知识点");
+
     // 空数组清空知识点
     const clearPut = await fetch(`${base}/api/cards/${cardId}/knowledge-points`, {
       method: "PUT", headers: adminHeaders, body: JSON.stringify({ points: [] }),
@@ -573,7 +614,7 @@ section("2. Excel 工作表名清洗与去重");
     }
   }
   process.chdir(originalCwd);
-  rmSync(tmpDir, { recursive: true, force: true });
+  await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
 }
 
 console.log(`\n总计：通过 ${passed} 项，失败 ${failures} 项`);
