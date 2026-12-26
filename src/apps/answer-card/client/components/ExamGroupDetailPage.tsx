@@ -109,6 +109,7 @@ export function ExamGroupDetailPage({ groupId, onBack, onExport }: Props) {
   const [loading, setLoading] = useState(true);
   const [drill, setDrill] = useState<{ examId: number; questionNumber: string; maxScore: number } | null>(null);
   const [editingGroup, setEditingGroup] = useState<ExamGroupDetail | null>(null);
+  const [analysisRevision, setAnalysisRevision] = useState(0);
 
   useEffect(() => {
     fetchJson<ClassOption[]>("/api/classes").then(setClasses).catch(() => setClasses([]));
@@ -139,7 +140,7 @@ export function ExamGroupDetailPage({ groupId, onBack, onExport }: Props) {
     // 这两个接口都按 track 取数，切换文理后必须重新请求；不能因为已有旧结果就跳过。
     if (subTab === "question-analysis") void loadQuestionAnalysis();
     if (subTab === "class-compare") void loadClassComparison();
-  }, [subTab, trackFilter, groupId]);
+  }, [subTab, trackFilter, groupId, analysisRevision]);
 
   async function loadOverview() {
     setLoading(true);
@@ -338,10 +339,10 @@ export function ExamGroupDetailPage({ groupId, onBack, onExport }: Props) {
             <GroupClassCompareTab cc={classComparison} viewMode={viewMode} subjectFilter={activeSubject} />
           </TabsContent>
           <TabsContent value="overall">
-            <AnalysisOverall kind="group" groupId={groupId} track={trackFilter} bands={bands ?? undefined} />
+            <AnalysisOverall key={`overall:${groupId}:${analysisRevision}`} kind="group" groupId={groupId} track={trackFilter} bands={bands ?? undefined} />
           </TabsContent>
           <TabsContent value="ai">
-            <AnalysisAiPanel groupId={groupId} />
+            <AnalysisAiPanel key={`ai:${groupId}:${analysisRevision}`} groupId={groupId} />
           </TabsContent>
         </div>
       </Tabs>
@@ -353,6 +354,7 @@ export function ExamGroupDetailPage({ groupId, onBack, onExport }: Props) {
           onClose={() => setEditingGroup(null)}
           onCreated={() => {
             setEditingGroup(null);
+            setAnalysisRevision((revision) => revision + 1);
             void loadOverview();
             void loadMetrics();
             void loadRankings();

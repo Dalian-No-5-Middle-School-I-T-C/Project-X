@@ -35,7 +35,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { gradeCombinedRecognition, gradeObjectiveQuestion, gradeObjectiveRecognition, gradeSessionStudentResults, gradeSubjectiveRecognition, isLegalObjectiveScore, normalizeObjectiveQuestions, objectiveBlockTotalScore, objectiveQuestionDefinitions, objectiveScoreCandidates, objectiveScoringStep } from "../src/shared/grading";
 import { applyScorePerQuestion } from "../src/apps/answer-card/client/cardModel";
-import { findQuestionNumberConflicts, nextFreeQuestionNumber, parseObjectiveAnswerBlock, shiftedObjectiveQuestions, shiftObjectiveQuestionStart } from "../src/shared/objectiveAnswerInput";
+import { findQuestionNumberConflicts, newObjectiveQuestionConfig, nextFreeQuestionNumber, parseObjectiveAnswerBlock, shiftedObjectiveQuestions, shiftObjectiveQuestionStart } from "../src/shared/objectiveAnswerInput";
 import { buildExamGroupExportOverview, rankExportClasses } from "../src/server/services/examGroupExport";
 import { createDefaultCard } from "../src/shared/defaultCard";
 import { gradingVersion, layoutFingerprint } from "../src/shared/cardVersion";
@@ -716,6 +716,27 @@ section("16.1 大考导出按科目快照算班排，多班学生计入每个班
 
 section("17. 客观题人工改分步进 —— 按计分规则的实际分值取公约数");
 {
+  const inheritedRule = { type: "fixed_partial", partialScore: 1, wrongOrExtraScore: 0 } as const;
+  const ruleBlock: ObjectiveBlock = {
+    id: "inherit-rule", type: "objective", title: "继承规则", questionStart: 1, questionCount: 1,
+    mode: "multiple", optionCount: 4, scorePerQuestion: 4, density: "normal",
+    answerKey: { 1: ["A", "B"], 2: ["A", "B"] },
+    questions: [{
+      questionNumber: 1, mode: "multiple", optionCount: 4, score: 4,
+      answerKey: ["A", "B"], scoringRule: inheritedRule,
+    }],
+  };
+  ruleBlock.questions!.push(newObjectiveQuestionConfig(ruleBlock, 2, inheritedRule));
+  ruleBlock.questionCount = ruleBlock.questions!.length;
+  const inheritedGrades = gradeObjectiveRecognition({ bodyBlocks: [ruleBlock] } as AnswerCard, "inherit-rule.png", {
+    status: "ok", questions: [
+      { questionNumber: 1, selectedOptions: ["A"], confidence: 1 },
+      { questionNumber: 2, selectedOptions: ["A"], confidence: 1 },
+    ],
+  });
+  check("新增多选题继承块级固定部分分规则，新旧题按同一规则得分",
+    inheritedGrades.questions.length === 2 && inheritedGrades.questions.every((question) => question.score === 1 &&
+      JSON.stringify(objectiveQuestionDefinitions(ruleBlock).find((definition) => definition.questionNumber === question.questionNumber)?.scoringRule) === JSON.stringify(inheritedRule)));
   const perSelectedStep = objectiveScoringStep({
     score: 6, optionCount: 4, scoringRule: { type: "per_selected_count", partialScores: { 1: 2, 2: 4 } },
   });

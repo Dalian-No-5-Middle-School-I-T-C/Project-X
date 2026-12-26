@@ -1,4 +1,4 @@
-import type { AnswerCard, ObjectiveBlock, ObjectiveMode, ObjectiveScoringRule } from "./types";
+import type { AnswerCard, ObjectiveBlock, ObjectiveMode, ObjectiveQuestionConfig, ObjectiveScoringRule } from "./types";
 import { normalizeObjectiveAnswerKey, normalizeObjectiveQuestions, objectiveQuestionDefinitions } from "./grading";
 
 export type ObjectiveAnswerParseRow = {
@@ -106,6 +106,24 @@ export function applyObjectiveMultipleScoringRule(block: ObjectiveBlock, rule: O
       wrongOrExtraScore: rule.wrongOrExtraScore ?? 0
     };
   }
+}
+
+/** 新增逐题配置默认继承当前题型；多选题必须同时继承块级给分规则。 */
+export function newObjectiveQuestionConfig(
+  block: Pick<ObjectiveBlock, "mode" | "optionCount" | "scorePerQuestion">,
+  questionNumber: number,
+  scoringRule?: ObjectiveScoringRule
+): ObjectiveQuestionConfig {
+  const config: ObjectiveQuestionConfig = {
+    questionNumber,
+    mode: block.mode,
+    optionCount: block.optionCount,
+    score: block.scorePerQuestion
+  };
+  if (block.mode !== "single" && scoringRule) {
+    config.scoringRule = JSON.parse(JSON.stringify(scoringRule)) as ObjectiveScoringRule;
+  }
+  return config;
 }
 
 /** 取整卡范围内第一个未占用题号：跳过本块已占用（taken）与其他题块的冲突编号。 */

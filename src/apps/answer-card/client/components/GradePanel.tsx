@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
-import { AlertTriangle, ArrowLeft, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, ZoomIn, ZoomOut, RotateCw, RotateCcw, PenLine, Save } from "lucide-react";
+import { AlertTriangle, ArrowLeft, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, X, ZoomIn, ZoomOut, RotateCw, RotateCcw, PenLine, Save } from "lucide-react";
 import { fetchJson, mediaUrl } from "../auth/api";
 import { ScorePad } from "./ScorePad";
 import { QuestionScorePad } from "./QuestionScorePad";
@@ -43,6 +43,8 @@ function GradeSession({ examId, blockId, onBack }: Props) {
   const [annotations, setAnnotations] = useState<ReviewAnnotation[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [errorTone, setErrorTone] = useState<"success" | "error">("error");
+  /** 分数已经入库后的重算降级告警独立于领卷状态，保留到教师显式关闭。 */
+  const [recalculationWarning, setRecalculationWarning] = useState<string | null>(null);
   const [scoringMode, setScoringMode] = useState<"block_total" | "per_question" | null>(null);
   const imageRef = useRef<HTMLDivElement>(null);
 
@@ -311,11 +313,9 @@ function GradeSession({ examId, blockId, onBack }: Props) {
 
       if (res.ok) {
         if (res.rankingsRecalculated === false) {
-          setError(`分数已保存，但排名/赋分重算失败：${res.rankingError ?? "未知错误"}，请稍后联系管理员重算`);
-          setErrorTone("error");
+          setRecalculationWarning(`分数已保存，但排名/赋分重算失败：${res.rankingError ?? "未知错误"}，请稍后联系管理员重算`);
         } else if (res.assignedScoresRecalculated === false) {
-          setError(`分数已保存，但赋分重算失败：${res.assignedScoreError ?? "未知错误"}，请稍后联系管理员重算`);
-          setErrorTone("error");
+          setRecalculationWarning(`分数已保存，但赋分重算失败：${res.assignedScoreError ?? "未知错误"}，请稍后联系管理员重算`);
         }
         if (res.disputed) {
           setError(`该卷已标记为争议：${res.disputeReason}`);
@@ -372,11 +372,9 @@ function GradeSession({ examId, blockId, onBack }: Props) {
       );
       if (!res.ok) throw new Error("提交失败，请刷新后重试");
       if (res.rankingsRecalculated === false) {
-        setError(`分数已保存，但排名/赋分重算失败：${res.rankingError ?? "未知错误"}，请联系管理员重算`);
-        setErrorTone("error");
+        setRecalculationWarning(`分数已保存，但排名/赋分重算失败：${res.rankingError ?? "未知错误"}，请联系管理员重算`);
       } else if (res.assignedScoresRecalculated === false) {
-        setError(`分数已保存，但赋分重算失败：${res.assignedScoreError ?? "未知错误"}，请联系管理员重算`);
-        setErrorTone("error");
+        setRecalculationWarning(`分数已保存，但赋分重算失败：${res.assignedScoreError ?? "未知错误"}，请联系管理员重算`);
       } else if (res.disputed) {
         setError(`该卷已标记为争议：${res.disputeReason ?? ""}`);
         setErrorTone("error");
@@ -498,6 +496,24 @@ function GradeSession({ examId, blockId, onBack }: Props) {
     </div>
   ) : null;
 
+  const recalculationWarningPanel = recalculationWarning ? (
+    <div
+      className="flex items-start gap-2 rounded-lg border border-warning-border bg-warning-soft px-3 py-2 text-sm text-warning-foreground"
+      role="alert"
+    >
+      <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden />
+      <span className="min-w-0 flex-1">{recalculationWarning}</span>
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        aria-label="关闭重算警告"
+        onClick={() => setRecalculationWarning(null)}
+      >
+        <X />
+      </Button>
+    </div>
+  ) : null;
+
   if (!amendTarget && queue.length === 0) {
     return (
       <div className="p-6">
@@ -507,6 +523,7 @@ function GradeSession({ examId, blockId, onBack }: Props) {
             {claiming ? "领取中..." : "从试卷池领取试卷"}
           </Button>
         </div>
+        {recalculationWarningPanel && <div className="mt-4">{recalculationWarningPanel}</div>}
         <EmptyState
           className="mt-4"
           icon={<ClipboardList />}
@@ -677,6 +694,7 @@ function GradeSession({ examId, blockId, onBack }: Props) {
           )}
 
           {/* 错误提示 */}
+          {recalculationWarningPanel && <div className="mb-3">{recalculationWarningPanel}</div>}
           {error && (
             <div
               className={cn(

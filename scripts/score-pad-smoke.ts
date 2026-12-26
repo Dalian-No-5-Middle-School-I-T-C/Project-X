@@ -62,6 +62,9 @@ try {
   let configDelay: Promise<void> | undefined;
   let configFails = false;
   let sessionWrites = 0;
+  let queueDrained = false;
+  let drainAfterSubmit = false;
+  let submitResult: Record<string, unknown> = { ok: true, data: [] };
   globalThis.fetch = async (input, init) => {
     const url = String(input);
     if (url.includes("/review-session/")) {
@@ -76,7 +79,7 @@ try {
       if (configFails) throw new Error("评分配置暂不可用");
       return Response.json({ ok: true, data: { scoringMode } });
     }
-    if (url.includes("?mine=1")) return Response.json({ data: { entries: [{
+    if (url.includes("?mine=1")) return Response.json({ data: { entries: queueDrained ? [] : [{
       id: "crop", studentName: "待评乙", questionNumbers: [1, 2], maxScore: 10, questionMaxScores: { 1: 5, 2: 5 }, questionScores: { 1: 0, 2: 0 },
     }, { id: "next", questionNumbers: [1], maxScore: 5, questionMaxScores: { 1: 5 } }] } });
     if (url.includes("/recent-reviewed") && scoringMode === "block_total") {
@@ -89,6 +92,11 @@ try {
       }] });
     }
     if (url.endsWith("/submit") || url.endsWith("/amend")) votes.push({ url, ...JSON.parse(String(init?.body)) });
+    if (url.endsWith("/submit")) {
+      if (drainAfterSubmit) queueDrained = true;
+      return Response.json(submitResult);
+    }
+    if (url.endsWith("/claim")) return Response.json({ ok: false, error: "暂无可用试卷" });
     return Response.json({ ok: true, data: [] });
   };
   const mount = async (key: string) => act(async () => {
@@ -161,6 +169,20 @@ try {
   assert.equal(votes.at(-1).blockTotalScore, 13);
   assert.equal(votes.at(-1).expectedVersion, "v1");
   assert.deepEqual(session.draftScores, { crop: 4 }, "保留待评乙的原始草稿");
+  queueDrained = false;
+  drainAfterSubmit = true;
+  submitResult = { ok: true, rankingsRecalculated: false, rankingError: "排名任务超时" };
+  session = { currentIndex: 0, positionJson: { cropId: "crop" }, draftScores: { crop: 4 } };
+  await mount("recalculation-warning");
+  await click("保存并下一份");
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+  assert.ok(host.textContent?.includes("分数已保存，但排名/赋分重算失败：排名任务超时"),
+    `重算警告应保留（最近提交=${JSON.stringify(votes.at(-1))}，页面=${host.textContent}）`);
+  assert.ok(host.textContent?.includes("已全部批完"), `自动续领状态可以单独更新（${host.textContent}）`);
+  const closeWarning = host.querySelector<HTMLButtonElement>('button[aria-label="关闭重算警告"]');
+  assert.ok(closeWarning);
+  await act(() => closeWarning.click());
+  assert.ok(!host.textContent?.includes("分数已保存，但排名/赋分重算失败：排名任务超时"), "重算警告保留到教师显式关闭");
   console.log("GradePanel: explicit zeros, Enter guard and draft restore passed");
   console.log("ScorePad: exact full marks 0.25, 5.5, 5.25, 25.5 and 25.25, permitted partial marks and digit previews passed");
 } finally {

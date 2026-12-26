@@ -107,6 +107,7 @@ import {
   applyObjectiveAnswerPreview,
   applyObjectiveMultipleScoringRule,
   findQuestionNumberConflicts,
+  newObjectiveQuestionConfig,
   nextFreeQuestionNumber,
   shiftedObjectiveQuestions,
   shiftObjectiveQuestionStart,
@@ -418,12 +419,7 @@ export function ObjectiveEditor({ block, card, onChange }: {
                       for (let i = 0; i < toAdd; i++) {
                         candidate = nextFreeQuestionNumber(card, block.id, candidate,
                           normalized.map((question) => question.questionNumber));
-                        normalized.push({
-                          questionNumber: candidate,
-                          mode: objective.mode,
-                          optionCount: objective.optionCount,
-                          score: objective.scorePerQuestion,
-                        });
+                        normalized.push(newObjectiveQuestionConfig(objective, candidate, multipleRule));
                         candidate += 1;
                       }
                       objective.questions = normalized;
@@ -445,7 +441,7 @@ export function ObjectiveEditor({ block, card, onChange }: {
             onChange((draft) => {
               const objective = draft as ObjectiveBlock;
               objective.questions = normalizeObjectiveQuestions(objective);
-              objective.questions.push({ questionNumber: next, mode: objective.mode, optionCount: objective.optionCount, score: objective.scorePerQuestion });
+              objective.questions.push(newObjectiveQuestionConfig(objective, next, multipleRule));
               objective.questionCount = objective.questions.length;
               objective.answerKey = normalizeObjectiveAnswerKey(objective);
             });
