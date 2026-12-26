@@ -44,6 +44,7 @@
     "server": "tsx src/apps/answer-card/server/index.ts",
     "verify:auth": "tsx scripts/verify-auth.ts",
     "verify:ai-providers": "tsx scripts/verify-ai-providers.ts && tsx scripts/ai-provider-ui-smoke.ts",
+    "verify:mistake-fixtures": "tsx scripts/verify-mistake-fixtures.ts",
     "verify:build-info": "tsx scripts/verify-build-info.ts",
     "verify:update-check": "tsx scripts/verify-update-check.ts",
     "verify:update-check-ui": "tsx scripts/update-check-ui-smoke.ts",

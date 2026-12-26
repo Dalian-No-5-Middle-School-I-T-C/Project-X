@@ -11,20 +11,24 @@ export async function getKnowledgePointProvider(
   providerId: number;
   providerType: string;
   supportsVision: boolean;
-  model?: string;
+  model: string;
   providerOverride?: Record<string, string>;
 } | null> {
   const providers = await listSystemAiProviders(db);
 
   for (const provider of providers) {
-    // Administrator-configured models are trusted for image input, including custom model IDs.
     const model = parseSystemAiProviderModels(provider.models)?.[0];
+    if (!model) continue;
+    // The sidecar treats an empty key as a request to use its built-in account.
+    const providerOverride = toSystemAiProviderOverride(provider);
+    if (!providerOverride.api_key.trim()) continue;
     return {
       providerId: provider.id,
       providerType: provider.provider_type,
+      // Administrator-configured models are trusted for image input, including custom model IDs.
       supportsVision: true,
       model,
-      providerOverride: toSystemAiProviderOverride(provider),
+      providerOverride,
     };
   }
 

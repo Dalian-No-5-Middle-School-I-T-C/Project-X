@@ -541,11 +541,12 @@ async function checkClassSummaries(run) {
 
 async function aiScope() {
   const model = "e2e-scope-check";
-  const provider = await call("/api/ai/providers", {
+  const provider = await call("/api/ai/providers/system", {
     method: "POST",
     body: { name: model, providerType: "openai", baseUrl: "http://127.0.0.1:1234/v1", apiKey: "local-fixture", models: [model] },
     statuses: [201],
   });
+  assert.ok(Number.isSafeInteger(provider.id) && provider.id > 0, "Missing system provider ID");
   const run = async (examId, classId) => {
     const { jobId } = await call("/api/analysis/exams/" + examId + "/ai-analysis", {
       method: "POST", body: { classId, model, providerId: provider.id }, statuses: [202],
@@ -578,7 +579,7 @@ async function aiScope() {
     assert.match(calls[2].summary, /^summary count=[1-9]\d*$/);
     evidence.push({ jobId: job.jobId, examId: job.examId, classId: job.classId, status: job.status, calls });
   } finally {
-    await call("/api/ai/providers/" + provider.id, { method: "DELETE" });
+    await call("/api/ai/providers/system/" + provider.id, { method: "DELETE" });
   }
 }
 

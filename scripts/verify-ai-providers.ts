@@ -80,6 +80,12 @@ try {
   const app = await createApp();
   const { getMysqlDb } = await import("../src/server/db/mysql");
   const db = getMysqlDb();
+  assert.equal(db.dialect, useMaria ? "mariadb" : "sqlite", "AI regression must use the requested database engine");
+  if (useMaria) {
+    const active = await db.get<{ dbName: string; version: string }>("SELECT DATABASE() AS dbName, VERSION() AS version");
+    assert.equal(active?.dbName, process.env.PROJECTX_MARIADB_DATABASE, "Application must use the isolated test database");
+    console.log(`AI provider regression: ${active?.dbName} on ${active?.version}`);
+  }
   const { UserRepository } = await import("../src/server/repositories/UserRepository");
   const { authService } = await import("../src/server/services/AuthService");
   const users = new UserRepository();

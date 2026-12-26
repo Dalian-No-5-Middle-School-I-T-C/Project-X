@@ -17,8 +17,8 @@
  *
  * 运行：npm run verify:exam-paper
  */
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createServer, type Server } from "node:http";
@@ -138,13 +138,14 @@ async function paperPdfFixture(pages: (string | Buffer)[]): Promise<Buffer> {
 async function verifyPaperAnalysis(base: string, cardId: string, token: string, dir: string) {
   const { getMysqlDb } = await import("../src/server/db/mysql");
   const db = getMysqlDb();
-  type Payload = { mode: string; model?: string; providerOverride?: { api_key?: string }; paperText?: string; files?: { mimeType: string; base64: string }[] };
+  type Payload = { mode: string; providerId: number; model?: string; providerOverride?: { api_key?: string }; paperText?: string; files?: { mimeType: string; base64: string }[] };
   const received: Payload[] = [];
+  let builtinAvailable = true;
   const sidecar = createServer(async (req, res) => {
     if (req.url === "/health") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ internalAuthConfigured: true, defaultModel: "text", models: [
-        { id: "text", provider: "deepseek", available: true, vision: false },
+        { id: "text", provider: "deepseek", available: builtinAvailable, vision: false },
       ] }));
       return;
     }
@@ -166,6 +167,21 @@ async function verifyPaperAnalysis(base: string, cardId: string, token: string, 
     "INSERT INTO ai_providers (user_id, name, provider_type, base_url, api_key, models, is_system, is_active, sort_order) VALUES (1, '原卷测试', 'openai', '', 'paper-system-fixture', ?, 1, 0, -100)",
     JSON.stringify(["text"])
   );
+  const invalidProviders = [];
+  for (const [models, key] of [
+    [null, "unused-fixture-key"],
+    ["[]", "unused-fixture-key"],
+    [JSON.stringify(["  ", { id: " " }]), "unused-fixture-key"],
+    ["broken-json", "unused-fixture-key"],
+    [JSON.stringify(["text"]), "enc:v1:invalid"],
+    [JSON.stringify(["text"]), "   "],
+  ]) {
+    const invalid = await db.run(
+      "INSERT INTO ai_providers (user_id, name, provider_type, base_url, api_key, models, is_system, is_active, sort_order) VALUES (1, '无效系统配置', 'openai', 'https://unused.invalid/v1', ?, ?, 1, 1, -101)",
+      key, models
+    );
+    invalidProviders.push(invalid.lastInsertRowid);
+  }
   const paperPath = `/api/cards/${cardId}/paper`;
   const analyze = () => jsonFetch(base, `/api/cards/${cardId}/knowledge-points/analyze`, {
     method: "POST", body: JSON.stringify({ questionRange: "全部" }), signal: AbortSignal.timeout(30000),
@@ -213,19 +229,29 @@ async function verifyPaperAnalysis(base: string, cardId: string, token: string, 
     }
     await upload(images, "png", false);
     await db.run("UPDATE ai_providers SET is_active = 1, models = ? WHERE id = ?",
-      JSON.stringify(["campus-custom-model"]), provider.lastInsertRowid);
+      JSON.stringify([" ", { id: " campus-custom-model " }, "other-model"]), provider.lastInsertRowid);
     const direct = await analyze();
     const actual = received.at(-1)?.files ?? [];
     const originals = [sixPages, shortPage, ...images.map((_, i) => readFileSync(path.join(dir, `original-${i + 3}.jpg`)))];
-    ok(direct.status === 200 && received.at(-1)?.model === "campus-custom-model" &&
+    ok(direct.status === 200 && received.at(-1)?.providerId === provider.lastInsertRowid &&
+      received.at(-1)?.model === "campus-custom-model" && received.at(-1)?.mode === "direct" &&
       received.at(-1)?.providerOverride?.api_key === "paper-system-fixture" && actual.length === originals.length &&
       originals.every((file, i) => actual[i].base64 === file.toString("base64") && actual[i].mimeType === (i < 2 ? "application/pdf" : "image/jpeg")),
-      "管理员自定义模型直接接收两份独立 PDF 和第 3 至 10 页图片，每页仅发送一次");
+      "原卷跳过模型或密钥无效的配置，使用后续服务商的首个有效自定义模型与密钥，每份 PDF 和图片仅发送一次");
     await db.run("UPDATE ai_providers SET is_active = 0 WHERE id = ?", provider.lastInsertRowid);
 
     await upload([shortPage], "pdf");
     const single = await analyze();
-    ok(single.status === 200 && received.at(-1)?.paperText === "X", "整卷只有一个字符时完整交给文本模型");
+    const singleRequest = received.at(-1);
+    ok(single.status === 200 && singleRequest?.paperText === "X" && singleRequest.providerId === 0 &&
+      singleRequest.model === "text" && !singleRequest.providerOverride,
+      "系统模型全部无效时，单字符原卷完整交给内置文本模型且不附带系统凭据");
+    builtinAvailable = false;
+    const beforeUnavailable = received.length;
+    const unavailable = await analyze();
+    ok(unavailable.status === 400 && unavailable.body.error === "AI_NOT_CONFIGURED" && received.length === beforeUnavailable,
+      "原卷没有可用系统或内置模型时明确提示配置问题，且不发起分析请求");
+    builtinAvailable = true;
     const beforeIncomplete = received.length;
     const scannedQuestion = await sharp(Buffer.from(
       '<svg width="1000" height="220" xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="white"/><text x="30" y="125" font-size="62">Question 2: calculate 3 + 4.</text></svg>'
@@ -249,6 +275,7 @@ async function verifyPaperAnalysis(base: string, cardId: string, token: string, 
       "两份普通 PDF 合计 42 页时返回 413，超额原卷均未送达模型");
   } finally {
     await db.run("DELETE FROM ai_providers WHERE id = ?", provider.lastInsertRowid);
+    for (const id of invalidProviders) await db.run("DELETE FROM ai_providers WHERE id = ?", id);
     sidecar.closeAllConnections();
     await new Promise<void>(resolve => sidecar.close(() => resolve()));
   }
@@ -270,13 +297,14 @@ async function verifyAnswerKeyAi(base: string, examId: number, token: string, pn
   };
   const requests: ModelRequest[] = [];
   let fail = false;
+  let visionAvailable = true;
   const apiKey = "answer-ocr-regression-key";
   const sidecar = createServer(async (req, res) => {
     res.setHeader("Content-Type", "application/json");
     if (req.url === "/health") {
       res.end(JSON.stringify({ internalAuthConfigured: true, defaultModel: "deepseek-v4-flash", models: [
         { id: "deepseek-v4-flash", provider: "deepseek", available: true, vision: false },
-        { id: "gemini-3.1-flash-lite", provider: "gemini", available: true, vision: true },
+        { id: "gemini-3.1-flash-lite", provider: "gemini", available: visionAvailable, vision: true },
       ] }));
       return;
     }
@@ -378,6 +406,10 @@ async function verifyAnswerKeyAi(base: string, examId: number, token: string, pn
         admin.id, "系统文本模型", "deepseek", "text-fixture-key", JSON.stringify(["deepseek-chat"])),
       db.run("INSERT INTO ai_providers (user_id, name, provider_type, api_key, models, is_system) VALUES (?, ?, ?, ?, ?, 0)",
         admin.id, "个人视觉模型", "openai", "vision-fixture-key", JSON.stringify(["text", { id: "qwen2.5-vl" }])),
+      db.run("INSERT INTO ai_providers (user_id, name, provider_type, api_key, models, is_system, sort_order) VALUES (?, ?, ?, ?, ?, 1, -1)",
+        admin.id, "未填写模型", "openai", "unused-fixture-key", "[]"),
+      db.run("INSERT INTO ai_providers (user_id, name, provider_type, api_key, models, is_system, sort_order) VALUES (?, ?, ?, ?, ?, 1, -1)",
+        admin.id, "凭据不可用", "gemini", "", JSON.stringify(["gemini-3.1-flash-lite"])),
     ]);
     try {
       const system = await retry(1);
@@ -385,12 +417,19 @@ async function verifyAnswerKeyAi(base: string, examId: number, token: string, pn
       ok(system.status === 200 && system.body.engine === "ai-vision" &&
         request?.providerId === providers[0].lastInsertRowid &&
         request.model === "deepseek-chat" && request.providerOverride?.api_key === "text-fixture-key",
-      "图片使用管理员系统模型，不通过名称猜测视觉能力，也不使用个人 API");
+      "答案图片跳过模型或密钥缺失的服务商，使用后续管理员模型及对应密钥，不凭名称判断视觉能力");
       await db.run("UPDATE ai_providers SET is_active = 0 WHERE id = ?", providers[0].lastInsertRowid);
       const builtin = await retry(1);
       ok(builtin.status === 200 && requests.at(-1)?.providerId === 0 &&
         requests.at(-1)?.model === "gemini-3.1-flash-lite" && !requests.at(-1)?.providerOverride,
-      "系统服务商停用后使用内置视觉模型，不回落到个人 API");
+      "仅剩无效系统配置时，答案图片使用内置视觉模型，不回落到个人 API");
+      visionAvailable = false;
+      const beforeOffline = requests.length;
+      const withoutVision = await retry(1);
+      ok(withoutVision.status === 200 && withoutVision.body.engine === "local-ocr" &&
+        withoutVision.body.drafts?.map((draft: { answerText: string }) => draft.answerText).join("") === "BACDB" &&
+        requests.length === beforeOffline,
+      "仅有内置文本模型可用时，图片通过本地 OCR 提取答案，不向文本模型或个人 API 发送图片");
     } finally {
       for (const provider of providers) await db.run("DELETE FROM ai_providers WHERE id = ?", provider.lastInsertRowid);
     }
@@ -1264,7 +1303,10 @@ async function main() {
   await new Promise<void>((resolve) => server.close(() => resolve()));
   closeDatabase();
   process.chdir(tmpdir());
-  rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  // Windows 上 OCR 和图片读写的文件句柄可能稍后才释放，重试时让出事件循环。
+  for (const dir of [tmpDir, dirtyCwd]) {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+  }
   if (failed > 0) process.exitCode = 1;
 }
 
