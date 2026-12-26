@@ -8,6 +8,7 @@ import sharp from "sharp";
 import { buildLayout } from "../src/shared/layout";
 import { createDefaultCard } from "../src/shared/defaultCard";
 
+const originalCwd = process.cwd();
 const temp = await mkdtemp(path.join(tmpdir(), "projectx-essay-review-"));
 process.chdir(temp);
 process.env.PROJECTX_DB_PATH = path.join(temp, "review.db");
@@ -315,5 +316,6 @@ try {
   await once(server, "close");
   if (mariadb) await (await import("../src/server/db/mysql")).closeAdapter();
   else closeDatabase();
-  await rm(temp, { recursive: true, force: true });
+  process.chdir(originalCwd);
+  await rm(temp, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
 }

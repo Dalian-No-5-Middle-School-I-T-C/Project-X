@@ -126,12 +126,16 @@ export async function verifyPaperOcrInputs(dir: string, ok: Check): Promise<void
     ["deepseek-chat", "deepseek-reasoner", "deepseek-v4-flash", "text"].every(model => !isVisionProvider("openai", model)),
   "兼容服务商按模型名识别视觉能力，纯文本模型走文字路径");
 
-  const emptyModelsGeminiDb = {
-    all: async () => [{ id: 9, provider_type: "gemini", base_url: "", api_key: "k", models: null }],
+  const geminiDb = {
+    all: async () => [
+      { id: 9, provider_type: "gemini", base_url: "", api_key: "unused-key", models: null },
+      { id: 10, provider_type: "gemini", base_url: "", api_key: "gemini-key", models: JSON.stringify(["campus-vision"]) },
+    ],
   } as unknown as DbAdapter;
-  const pickedDefaultVision = await getKnowledgePointProvider(emptyModelsGeminiDb, 1, { visionOnly: true });
-  ok(pickedDefaultVision?.providerId === 9 && pickedDefaultVision.providerType === "gemini",
-    "models 为空的 Gemini 服务商在 visionOnly 模式下仍按默认视觉能力选用");
+  const pickedVision = await getKnowledgePointProvider(geminiDb, 1, { visionOnly: true });
+  ok(pickedVision?.providerId === 10 && pickedVision.providerType === "gemini" && pickedVision.supportsVision &&
+    pickedVision.model === "campus-vision" && pickedVision.providerOverride?.api_key === "gemini-key",
+    "视觉识别跳过无模型的 Gemini 配置，沿用下一项 Gemini 自定义模型和对应凭据");
 
   const emptyDb = { all: async () => [] } as unknown as DbAdapter;
   const prevUrl = process.env.LLMCLIENT_URL;

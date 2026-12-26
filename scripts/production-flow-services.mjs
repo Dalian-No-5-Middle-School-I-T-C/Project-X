@@ -541,11 +541,12 @@ async function checkClassSummaries(run) {
 
 async function aiScope() {
   const model = "e2e-scope-check";
-  const provider = await call("/api/ai/providers", {
+  const provider = await call("/api/ai/providers/system", {
     method: "POST",
     body: { name: model, providerType: "openai", baseUrl: "http://127.0.0.1:1234/v1", apiKey: "local-fixture", models: [model] },
     statuses: [201],
   });
+  assert.ok(Number.isSafeInteger(provider.id) && provider.id > 0, "Missing system provider ID");
   const run = async (examId, classId) => {
     const { jobId } = await call("/api/analysis/exams/" + examId + "/ai-analysis", {
       method: "POST", body: { classId, model, providerId: provider.id }, statuses: [202],
@@ -578,7 +579,7 @@ async function aiScope() {
     assert.match(calls[2].summary, /^summary count=[1-9]\d*$/);
     evidence.push({ jobId: job.jobId, examId: job.examId, classId: job.classId, status: job.status, calls });
   } finally {
-    await call("/api/ai/providers/" + provider.id, { method: "DELETE" });
+    await call("/api/ai/providers/system/" + provider.id, { method: "DELETE" });
   }
 }
 
@@ -1935,7 +1936,7 @@ async function pdfKnowledge() {
           Authorization: "Bearer " + teacher,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ questionRange: "1" }),
+        body: JSON.stringify({ questionRange: "全部" }),
       }).then(async (r) => ({ status: r.status, body: await r.json() }));
     const empty = await standaloneCard("知识点失败后释放配额");
     const failed = await analyze("/api/cards/" + empty.id);
@@ -1956,7 +1957,7 @@ async function pdfKnowledge() {
     assert.equal(denied[0].body.error || denied[0].body.code, "AI_QUOTA_EXCEEDED");
     for (const r of success) {
       assert.equal(r.body.mode, "direct");
-      assert.equal(r.body.knowledgePoints[0].points[0], "一二三四五六七八九十");
+      assert.equal(r.body.knowledgePoints[0].points[0], "一二三四五六七八九十甲乙");
     }
     const next = await analyze();
     assert.equal(next.status, 200);

@@ -956,7 +956,7 @@ CREATE TABLE IF NOT EXISTS wechat_grade_release_notifications (
 -- v54: 逐题「文字」正确答案（考试级，跟随考试而非答题卡；仅原样展示，不参与判分）
 CREATE TABLE IF NOT EXISTS exam_answer_keys (
     exam_id         INT NOT NULL,
-    question_number INT NOT NULL,
+    question_number DOUBLE NOT NULL,
     answer_text     TEXT NOT NULL,
     page_index      INT,                      -- 归属原卷页码，可空
     updated_by      INT,
@@ -1019,4 +1019,62 @@ CREATE TABLE IF NOT EXISTS feedback_attachments (
     created_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
     INDEX idx_feedback_attachments_feedback (feedback_id),
     FOREIGN KEY (feedback_id) REFERENCES feedback_reports(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- v74: 学生错题复习状态只保存本人自评；实时成绩仍以 question_scores 为准。
+CREATE TABLE IF NOT EXISTS student_mistake_progress (
+    student_id INT NOT NULL,
+    item_key CHAR(64) NOT NULL,
+    version CHAR(64) NOT NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'review',
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (student_id, item_key),
+    INDEX idx_student_mistake_progress_status (student_id, status, updated_at),
+    FOREIGN KEY (student_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+
+-- v75-v76: Per-student explanation jobs and teacher-confirmed exam sources.
+CREATE TABLE IF NOT EXISTS student_mistake_explanations (
+    job_id CHAR(36) PRIMARY KEY,
+    student_id INT NOT NULL,
+    exam_id INT NOT NULL,
+    item_key CHAR(64) NOT NULL,
+    item_version CHAR(64) NOT NULL,
+    evidence_version CHAR(64) NOT NULL,
+    cache_key CHAR(64) UNIQUE,
+    model VARCHAR(255) NOT NULL,
+    prompt_version VARCHAR(64) NOT NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'running',
+    result_json LONGTEXT,
+    error_code VARCHAR(64),
+    run_id INT,
+    created_at_ms BIGINT NOT NULL,
+    deadline_at_ms BIGINT NOT NULL,
+    expires_at_ms BIGINT NOT NULL,
+    completed_at_ms BIGINT,
+    feedback_reason VARCHAR(32),
+    feedback_comment TEXT,
+    feedback_at_ms BIGINT,
+    INDEX idx_mistake_explanations_item (student_id, item_key, created_at_ms),
+    INDEX idx_mistake_explanations_expiry (status, expires_at_ms),
+    FOREIGN KEY (student_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (exam_id) REFERENCES exams(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS exam_question_sources (
+    exam_id INT NOT NULL,
+    question_number DOUBLE NOT NULL,
+    score_type VARCHAR(16) NOT NULL,
+    question_id VARCHAR(128) NOT NULL DEFAULT '',
+    card_id VARCHAR(128) NOT NULL,
+    card_revision INT NOT NULL,
+    paper_version CHAR(64) NOT NULL,
+    segments_json LONGTEXT NOT NULL,
+    source_version BIGINT NOT NULL DEFAULT 1,
+    confirmed_by INT NOT NULL,
+    confirmed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (exam_id, question_number, score_type, question_id),
+    FOREIGN KEY (exam_id) REFERENCES exams(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

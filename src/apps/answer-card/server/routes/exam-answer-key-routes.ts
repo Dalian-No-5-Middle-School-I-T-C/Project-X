@@ -210,7 +210,7 @@ export function examAnswerKeyRoutes(): Router {
       for (const item of raw) {
         const row = (item ?? {}) as Record<string, unknown>;
         const questionNumber = Number(row.questionNumber);
-        if (!Number.isInteger(questionNumber) || questionNumber < 1 || questionNumber > MAX_QUESTION_NUMBER) {
+        if (!Number.isFinite(questionNumber) || questionNumber <= 0 || questionNumber > MAX_QUESTION_NUMBER) {
           res.status(400).json({ message: `无效题号：${String(row.questionNumber)}` });
           return;
         }

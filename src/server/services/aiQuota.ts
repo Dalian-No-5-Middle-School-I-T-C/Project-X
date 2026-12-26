@@ -72,6 +72,22 @@ async function countOf(db: DbAdapter, sql: string, ...params: unknown[]): Promis
 const RUN_TIME_AT = sqlTimeAt("created_at");
 const RUN_TIME_CUTOFF = SQL_TIME_ARG;
 
+async function dailyTokens(db: DbAdapter, userId: number | null | undefined): Promise<number> {
+  if (userId == null || userId <= 0) return 0;
+  const dayAgo = databaseTimestamp(new Date(Date.now() - 24 * 60 * 60 * 1000));
+  const row = await db.get<{ tin: number | string; tout: number | string }>(
+    `SELECT COALESCE(SUM(tokens_in), 0) AS tin, COALESCE(SUM(tokens_out), 0) AS tout FROM ai_analysis_runs WHERE user_id = ? AND ${RUN_TIME_AT} >= ${RUN_TIME_CUTOFF}`,
+    userId, dayAgo
+  );
+  return Number(row?.tin ?? 0) + Number(row?.tout ?? 0);
+}
+
+/** A continuation still owns its original reservation; only the settled token budget changes. */
+export async function checkAiBatchBudget(db: DbAdapter, userId: number | null | undefined): Promise<void> {
+  const verdict = evaluateTokenBudget(await dailyTokens(db, userId), MAX_AI_TOKENS_PER_USER_DAY);
+  if (!verdict.ok) throw new AiQuotaError(verdict.message, verdict.retryAfterSeconds);
+}
+
 /**
  * 读取当前账本。未登录时仍统计全局排队任务与在途调用；
  * 用户维度没有可归因的身份，保持为 0，不把匿名请求视为同一个用户。
@@ -86,7 +102,6 @@ const RUN_TIME_CUTOFF = SQL_TIME_ARG;
 export async function readAiQuotaSnapshot(db: DbAdapter, userId: number | null | undefined): Promise<AiQuotaSnapshot> {
   const id = Number.isFinite(Number(userId)) && Number(userId) > 0 ? Number(userId) : null;
   const hourAgo = databaseTimestamp(new Date(Date.now() - 60 * 60 * 1000));
-  const dayAgo = databaseTimestamp(new Date(Date.now() - 24 * 60 * 60 * 1000));
   const staleAgo = databaseTimestamp(new Date(Date.now() - AI_ACTIVE_RUN_STALE_MS));
   const [queuedForUser, queuedGlobal, inFlightForUser, inFlightGlobal, runsLastHour, tokens] = await Promise.all([
     id === null ? Promise.resolve(0) : countOf(db,
@@ -103,13 +118,7 @@ export async function readAiQuotaSnapshot(db: DbAdapter, userId: number | null |
     id === null ? Promise.resolve(0) : countOf(db,
       `SELECT COUNT(*) AS c FROM ai_analysis_runs WHERE user_id = ? AND ${RUN_TIME_AT} >= ${RUN_TIME_CUTOFF}`,
       id, hourAgo),
-    id === null ? Promise.resolve(0) : (async () => {
-      const row = await db.get<{ tin: number | string | null; tout: number | string | null }>(
-        `SELECT COALESCE(SUM(tokens_in), 0) AS tin, COALESCE(SUM(tokens_out), 0) AS tout FROM ai_analysis_runs WHERE user_id = ? AND ${RUN_TIME_AT} >= ${RUN_TIME_CUTOFF}`,
-        id, dayAgo
-      );
-      return (Number(row?.tin ?? 0) || 0) + (Number(row?.tout ?? 0) || 0);
-    })(),
+    dailyTokens(db, id),
   ]);
   return {
     activeJobsForUser: queuedForUser + inFlightForUser,
@@ -165,7 +174,11 @@ export function evaluateAiQuota(
       retryAfterSeconds: 3600,
     };
   }
-  if (snapshot.tokensLastDay >= limits.maxTokensPerUserDay) {
+  return evaluateTokenBudget(snapshot.tokensLastDay, limits.maxTokensPerUserDay);
+}
+
+function evaluateTokenBudget(tokens: number, limit: number): AiQuotaVerdict {
+  if (tokens >= limit) {
     return {
       ok: false,
       reason: "maxTokensPerUserDay",

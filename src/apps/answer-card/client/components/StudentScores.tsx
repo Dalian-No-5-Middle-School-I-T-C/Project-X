@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { ArrowLeft, BarChart3, BrainCircuit, CalendarRange, ChevronDown, FileText, LineChart, Radar, RefreshCw, Shield, Sparkles, TrendingUp } from "lucide-react";
+import { ArrowLeft, BarChart3, BookOpen, BrainCircuit, CalendarRange, ChevronDown, FileText, LineChart, Radar, RefreshCw, Shield, TrendingUp } from "lucide-react";
 import { fetchJson } from "../auth/api";
 import type { StudentExamScore, StudentQuestionScore } from "../auth/types";
 import type { StudentTrendPoint, AiAnalysisResponse } from "../../../../shared/types";
@@ -9,12 +9,15 @@ import { StudentSubjectRadar } from "./StudentSubjectRadar";
 import { StudentAiPanel } from "./StudentAiPanel";
 import { StudentSemesterComparison } from "./StudentSemesterComparison";
 import { StudentExamPaper } from "./StudentExamPaper";
+import { MistakeStudy } from "./MistakeStudy";
+import { StudentMistakeNotebook } from "./StudentMistakeNotebook";
 import { Button, Badge, Card, CardContent, CardDescription, CardHeader, CardTitle, EmptyState, Table, TableBody, TableCell, TableHead, TableHeader, TableRow, Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/v2";
 
 interface ScoresResponse {
   studentId: number;
   name: string;
   scores: StudentExamScore[];
+  features?: { mistakesEnabled?: boolean };
 }
 
 interface ExamDetailResponse {
@@ -28,7 +31,7 @@ const TABS: { id: TabId; label: string; icon: React.ReactNode }[] = [
   { id: "trend", label: "趋势分析", icon: <LineChart size={16} /> },
   { id: "subjects", label: "学科对比", icon: <Radar size={16} /> },
   { id: "semester", label: "学期对比", icon: <CalendarRange size={16} /> },
-  { id: "ai", label: "AI 分析", icon: <Sparkles size={16} /> },
+  { id: "ai", label: "成绩概览", icon: <BarChart3 size={16} /> },
   { id: "ladder", label: "成绩天梯", icon: <TrendingUp size={16} /> },
 ];
 
@@ -41,8 +44,11 @@ function fmtDate(iso: string): string {
 }
 
 export function StudentScores() {
-  const [screen, setScreen] = useState<"list" | "detail" | "paper">("list");
-  const [paperFrom, setPaperFrom] = useState<"list" | "detail">("list");
+  const [screen, setScreen] = useState<"list" | "detail" | "paper" | "mistakes">("list");
+  const [paperFrom, setPaperFrom] = useState<"list" | "detail" | "mistakes">("list");
+  const [mistakeReturnScreen, setMistakeReturnScreen] = useState<"list" | "detail">("list");
+  const [mistakeExamId, setMistakeExamId] = useState<number | undefined>();
+  const [mistakeReturnExamId, setMistakeReturnExamId] = useState<number | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("trend");
   const [data, setData] = useState<ScoresResponse | null>(null);
   const [expandedExamId, setExpandedExamId] = useState<number | null>(null);
@@ -121,21 +127,38 @@ export function StudentScores() {
   const backToList = () => setScreen("list");
 
   /** v54: 原卷/答案入口只在后端 paper_visible=1 时出现，前端不再自行判断公布状态 */
-  const openPaper = (examId: number, from: "list" | "detail") => {
+  const openPaper = (examId: number, from: "list" | "detail" | "mistakes") => {
     setSelectedExamId(examId);
     setExpandedExamId(null);
     setPaperFrom(from);
     setScreen("paper");
   };
-  const backFromPaper = () => setScreen(paperFrom === "detail" ? "detail" : "list");
+  const backFromPaper = () => setScreen(paperFrom);
+  const openMistakes = (from: "list" | "detail", examId?: number) => {
+    setMistakeReturnScreen(from);
+    setMistakeReturnExamId(selectedExamId);
+    setMistakeExamId(examId);
+    setScreen("mistakes");
+  };
+  const backFromMistakes = () => {
+    if (mistakeReturnScreen === "detail") setSelectedExamId(mistakeReturnExamId);
+    setScreen(mistakeReturnScreen);
+  };
 
   // ── 列表页：考试卡片画廊（第一级）──
   if (screen === "list") {
     return (
       <div className="flex flex-col gap-5">
-        <div className="flex items-center justify-between rounded-lg border border-border-subtle bg-card px-4 py-3 text-xs text-muted-foreground">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-card px-4 py-3 text-xs text-muted-foreground">
           <span className="inline-flex items-center gap-2"><Shield size={14} />仅展示本人成绩</span>
-          <Button variant="ghost" size="sm" onClick={() => void loadScores()} disabled={busy}><RefreshCw size={16} />刷新</Button>
+          <div className="flex items-center gap-2">
+            {data?.features?.mistakesEnabled && (
+              <Button variant="outline" size="sm" onClick={() => openMistakes("list")} className="gap-1.5">
+                <BookOpen size={15} />我的错题本
+              </Button>
+            )}
+            <Button variant="ghost" size="sm" onClick={() => void loadScores()} disabled={busy}><RefreshCw size={16} />刷新</Button>
+          </div>
         </div>
         {error && <div className="rounded-md border border-destructive-border bg-destructive-soft px-3 py-2 text-sm text-destructive-fg">{error}</div>}
         {trendError && <div className="rounded-md border border-warning-border bg-warning-soft px-3 py-2 text-sm text-warning-foreground">趋势数据暂时不可用：{trendError}</div>}
@@ -206,18 +229,34 @@ export function StudentScores() {
   }
 
   // ── 原卷页：原卷图片 + 逐题正确答案（第三级，列表或详情均可进入）──
-  if (screen === "paper" && selectedExamId !== null) {
-    const paperExam = data?.scores.find((s) => s.exam_id === selectedExamId);
+  if (screen === "mistakes" || (screen === "paper" && paperFrom === "mistakes")) {
+    const paperExam = data?.scores.find((exam) => exam.exam_id === selectedExamId);
     return (
-      <StudentExamPaper
-        examId={selectedExamId}
-        examName={paperExam?.exam_name ?? ""}
-        onBack={backFromPaper}
-      />
+      <>
+        <div className={screen === "paper" ? "hidden" : undefined}>
+          <StudentMistakeNotebook
+            exams={sortedExams.map((exam) => ({ exam_id: exam.exam_id, exam_name: exam.exam_name, subject: exam.subject }))}
+            initialExamId={mistakeExamId}
+            active={screen === "mistakes"}
+            onBack={backFromMistakes}
+            onOpenPaper={(examId) => openPaper(examId, "mistakes")}
+            renderStudy={(props) => <MistakeStudy key={`${props.itemKey}:${props.version}`} {...props} />}
+          />
+        </div>
+        {screen === "paper" && selectedExamId !== null && (
+          <StudentExamPaper examId={selectedExamId} examName={paperExam?.exam_name ?? ""} onBack={backFromPaper} />
+        )}
+      </>
     );
   }
 
-  // ── 详情页：单场考试逐科/逐题（第二级）──
+  if (screen === "paper" && selectedExamId !== null) {
+    const paperExam = data?.scores.find((exam) => exam.exam_id === selectedExamId);
+    return (
+      <StudentExamPaper examId={selectedExamId} examName={paperExam?.exam_name ?? ""} onBack={backFromPaper} />
+    );
+  }
+
   const selectedExam = data?.scores.find((s) => s.exam_id === selectedExamId);
   if (!selectedExam) {
     return (
@@ -232,9 +271,14 @@ export function StudentScores() {
   const scoreRate = full != null ? selectedExam.total_score / full : null;
   return (
     <div className="flex flex-col gap-5">
-      <div className="flex items-center justify-between rounded-lg border border-border-subtle bg-card px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-card px-4 py-3">
         <Button variant="ghost" size="sm" onClick={backToList} className="gap-1.5"><ArrowLeft size={16} />返回考试列表</Button>
         <div className="flex items-center gap-2">
+          {data?.features?.mistakesEnabled && (
+            <Button variant="outline" size="sm" onClick={() => openMistakes("detail", selectedExam.exam_id)} className="gap-1.5">
+              <BookOpen size={15} />本场失分题
+            </Button>
+          )}
           {selectedExam.paper_visible === 1 && (
             <Button variant="outline" size="sm" onClick={() => openPaper(selectedExam.exam_id, "detail")} className="gap-1.5">
               <FileText size={16} />查看答案解析

@@ -4,7 +4,7 @@
  * Extracted from index.ts so the analysis router can import them.
  */
 import { ensureLlmClient } from "./llm-launcher";
-import { recordProviderCall, finalizeAiRun } from "../../../server/services/aiTelemetry";
+import { addAiRunUsage, recordProviderCall, finalizeAiRun } from "../../../server/services/aiTelemetry";
 import { getLlmEnv } from "./llm-env";
 import { parseUsagePayload } from "./llm-usage";
 
@@ -13,6 +13,8 @@ export interface LlmCallTelemetry {
   provider?: string;
   model?: string | null;
   stage?: string | null;
+  /** Each batch adds its usage to the same reservation and must fit before this deadline. */
+  batch?: { deadline: number };
 }
 
 export function llmClientUrl(pathname = ""): string {
@@ -65,6 +67,23 @@ export async function fetchLlmClient(
       /* fall through; the fetch below will surface the connection error */
     }
   }
+  if (telemetry?.batch) {
+    const remainingMs = telemetry.batch.deadline - Date.now();
+    if (remainingMs < 5_000) throw new DOMException("Insufficient time for another AI batch", "AbortError");
+    // The Python side receives the same remaining budget and applies it to its provider client.
+    timeoutMs = Math.min(timeoutMs, remainingMs - 2_000);
+  }
+  let requestInit = init;
+  if (telemetry?.batch && pathname === "/analysis/knowledge-points" && typeof init?.body === "string") {
+    const remainingSeconds = Math.floor((telemetry.batch.deadline - Date.now()) / 1000);
+    if (remainingSeconds < 5) throw new DOMException("Insufficient time for another AI batch", "AbortError");
+    try {
+      const payload = JSON.parse(init.body) as Record<string, unknown>;
+      requestInit = { ...init, body: JSON.stringify({ ...payload, providerTimeoutSeconds: Math.min(105, remainingSeconds - 2) }) };
+    } catch {
+      throw new Error("Invalid knowledge-point request payload");
+    }
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const startedAt = Date.now();
@@ -73,8 +92,8 @@ export async function fetchLlmClient(
   let tokens: number | null = null;
   try {
     const response = await fetch(llmClientUrl(pathname), {
-      ...init,
-      headers: llmClientHeaders(init?.headers ? Object.fromEntries(new Headers(init.headers).entries()) : undefined),
+      ...requestInit,
+      headers: llmClientHeaders(requestInit?.headers ? Object.fromEntries(new Headers(requestInit.headers).entries()) : undefined),
       signal: controller.signal
     });
     success = response.ok;
@@ -83,20 +102,20 @@ export async function fetchLlmClient(
     // 观测：成功响应中提取 usage 落库（逻辑任务层 tokens_in/tokens_out + 实际模型调用层 tokens）。
     // 需要消费一次响应体，因此重包 Response 返回，保证调用方仍可 json()/text()。
     if (telemetry && pathname !== "/health") {
-      let bodyText = "";
+      const bodyText = await response.text();
+      let usage = null;
       try {
-        bodyText = await response.text();
-        const parsed = bodyText ? JSON.parse(bodyText) : null;
-        const usage = parseUsagePayload(parsed);
-        if (usage) {
-          tokens = usage.tokensIn + usage.tokensOut;
-          await finalizeAiRun(telemetry.runId ?? null, {
-            tokensIn: usage.tokensIn,
-            tokensOut: usage.tokensOut,
-          }).catch(() => {});
-        }
+        usage = parseUsagePayload(bodyText ? JSON.parse(bodyText) : null);
       } catch {
-        // 读取/解析失败不影响业务返回；调用方拿到的是已读取的文本（可能为空）。
+        // 非 JSON 仍交给调用方处理。
+      }
+      if (usage) {
+        tokens = usage.tokensIn + usage.tokensOut;
+        if (telemetry.batch && telemetry.runId != null) {
+          await addAiRunUsage(telemetry.runId, usage.tokensIn, usage.tokensOut);
+        } else {
+          await finalizeAiRun(telemetry.runId ?? null, usage);
+        }
       }
       return new Response(bodyText, {
         status: response.status,

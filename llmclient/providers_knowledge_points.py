@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from typing import Any
 
 from llmclient.config import ModelConfig
@@ -25,7 +26,7 @@ KP_SCHEMA: dict[str, Any] = {
             "items": {
                 "type": "object",
                 "properties": {
-                    "questionNumber": {"type": "integer"},
+                    "questionNumber": {"type": "number"},
                     "points": {
                         "type": "array",
                         "items": {"type": "string"}
@@ -80,17 +81,18 @@ def _parse_knowledge_points(text: str) -> dict[str, Any]:
             continue
         qn = item.get("questionNumber")
         pts = item.get("points")
-        if not isinstance(qn, (int, float)) or qn < 1:
+        if isinstance(qn, bool) or not isinstance(qn, (int, float)) or not math.isfinite(qn) or qn < 1:
             continue
         if not isinstance(pts, list) or len(pts) == 0:
             continue
         cleaned_pts = [
-            str(p).strip()[:10]  # truncate to 10 chars
-            for p in pts if str(p).strip()
+            p.strip()
+            for p in pts
+            if isinstance(p, str) and p.strip() and len(p.strip()) <= 50
         ]
         if cleaned_pts:
             cleaned.append({
-                "questionNumber": int(qn),
+                "questionNumber": int(qn) if float(qn).is_integer() else qn,
                 "points": cleaned_pts,
             })
 
@@ -106,6 +108,7 @@ def run_direct_multimodal(
     extra_notes: str,
     answer_card_json: str = "",
     provider_override: dict[str, str] | None = None,
+    timeout_seconds: int | None = None,
 ) -> dict[str, Any]:
     """直传图片给多模态模型 (Gemini / GPT)."""
     # PDF 原卷先转压缩页图（OpenAI 兼容接口不接受 PDF data URL）
@@ -114,9 +117,10 @@ def run_direct_multimodal(
     api_key, base_url = paper_provider_credentials(model, provider_override)
     if model.provider == "gemini":
         return _run_gemini_direct(model, api_key, files, subject, question_range, extra_notes,
-                                  answer_card_json=answer_card_json, base_url=base_url)
+                                  answer_card_json=answer_card_json, base_url=base_url, timeout_seconds=timeout_seconds)
 
-    return _run_openai_direct(model, api_key, base_url, files, subject, question_range, extra_notes, answer_card_json=answer_card_json)
+    return _run_openai_direct(model, api_key, base_url, files, subject, question_range, extra_notes,
+                              answer_card_json=answer_card_json, timeout_seconds=timeout_seconds)
 
 
 def run_text_only(
@@ -127,6 +131,7 @@ def run_text_only(
     extra_notes: str,
     answer_card_json: str = "",
     provider_override: dict[str, str] | None = None,
+    timeout_seconds: int | None = None,
 ) -> dict[str, Any]:
     """纯文本模式 (DeepSeek / 兜底)."""
     api_key, base_url = paper_provider_credentials(model, provider_override)
@@ -134,9 +139,9 @@ def run_text_only(
         subject, question_range, extra_notes, ocr_mode=True, answer_card_json=answer_card_json,
     )
     if model.provider == "gemini":
-        text, usage = request_gemini_json(model, api_key, prompt, paper_text, [], base_url)
+        text, usage = request_gemini_json(model, api_key, prompt, paper_text, [], base_url, timeout_seconds)
     else:
-        text, usage = request_openai_json(model, api_key, base_url, prompt, paper_text, [], 4096)
+        text, usage = request_openai_json(model, api_key, base_url, prompt, paper_text, [], 4096, timeout_seconds)
     return {**_parse_knowledge_points(text), "usage": usage_dict(usage)}
 
 
@@ -149,9 +154,10 @@ def _run_gemini_direct(
     extra_notes: str,
     answer_card_json: str = "",
     base_url: str | None = None,
+    timeout_seconds: int | None = None,
 ) -> dict[str, Any]:
     prompt = _build_system_prompt(subject, question_range, extra_notes, answer_card_json=answer_card_json)
-    text, usage = request_gemini_json(model, api_key, prompt, "请分析试卷图片中的每道题，输出知识点 JSON。", files, base_url)
+    text, usage = request_gemini_json(model, api_key, prompt, "请分析试卷图片中的每道题，输出知识点 JSON。", files, base_url, timeout_seconds)
     return {**_parse_knowledge_points(text), "usage": usage_dict(usage)}
 
 
@@ -164,9 +170,10 @@ def _run_openai_direct(
     question_range: str,
     extra_notes: str,
     answer_card_json: str = "",
+    timeout_seconds: int | None = None,
 ) -> dict[str, Any]:
     prompt = _build_system_prompt(subject, question_range, extra_notes, answer_card_json=answer_card_json)
     text, usage = request_openai_json(
-        model, api_key, base_url, prompt, "请分析试卷图片中的每道题，输出知识点 JSON。", files, 4096,
+        model, api_key, base_url, prompt, "请分析试卷图片中的每道题，输出知识点 JSON。", files, 4096, timeout_seconds,
     )
     return {**_parse_knowledge_points(text), "usage": usage_dict(usage)}

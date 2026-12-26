@@ -826,7 +826,7 @@ CREATE TABLE IF NOT EXISTS wechat_grade_release_notifications (
 -- v54: 逐题「文字」正确答案（考试级，跟随考试而非答题卡；仅原样展示，不参与判分）
 CREATE TABLE IF NOT EXISTS exam_answer_keys (
     exam_id         INTEGER NOT NULL REFERENCES exams(id) ON DELETE CASCADE,
-    question_number INTEGER NOT NULL,
+    question_number REAL NOT NULL,
     answer_text     TEXT NOT NULL,
     page_index      INTEGER,                                  -- 归属原卷页码，可空；用于把答案渲染在对应页图片下方
     updated_by      INTEGER REFERENCES users(id),
@@ -884,3 +884,58 @@ CREATE TABLE IF NOT EXISTS feedback_attachments (
     created_at   DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_feedback_attachments_feedback ON feedback_attachments(feedback_id);
+
+-- v74: 学生错题复习状态只保存本人自评；实时成绩仍以 question_scores 为准。
+CREATE TABLE IF NOT EXISTS student_mistake_progress (
+    student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    item_key   TEXT NOT NULL,
+    version    TEXT NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'review',
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (student_id, item_key)
+);
+CREATE INDEX IF NOT EXISTS idx_student_mistake_progress_status
+    ON student_mistake_progress(student_id, status, updated_at);
+
+
+-- v75-v76: Per-student explanation jobs and teacher-confirmed exam sources.
+CREATE TABLE IF NOT EXISTS student_mistake_explanations (
+    job_id TEXT PRIMARY KEY,
+    student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    exam_id INTEGER NOT NULL REFERENCES exams(id) ON DELETE CASCADE,
+    item_key TEXT NOT NULL,
+    item_version TEXT NOT NULL,
+    evidence_version TEXT NOT NULL,
+    cache_key TEXT UNIQUE,
+    model TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    result_json TEXT,
+    error_code TEXT,
+    run_id INTEGER,
+    created_at_ms INTEGER NOT NULL,
+    deadline_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    completed_at_ms INTEGER,
+    feedback_reason TEXT,
+    feedback_comment TEXT,
+    feedback_at_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_mistake_explanations_item ON student_mistake_explanations(student_id, item_key, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_mistake_explanations_expiry ON student_mistake_explanations(status, expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS exam_question_sources (
+    exam_id INTEGER NOT NULL REFERENCES exams(id) ON DELETE CASCADE,
+    question_number REAL NOT NULL,
+    score_type TEXT NOT NULL,
+    question_id TEXT NOT NULL DEFAULT '',
+    card_id TEXT NOT NULL,
+    card_revision INTEGER NOT NULL,
+    paper_version TEXT NOT NULL,
+    segments_json TEXT NOT NULL,
+    source_version INTEGER NOT NULL DEFAULT 1,
+    confirmed_by INTEGER NOT NULL,
+    confirmed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (exam_id, question_number, score_type, question_id)
+);

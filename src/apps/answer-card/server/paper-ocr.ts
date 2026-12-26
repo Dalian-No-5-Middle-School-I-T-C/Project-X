@@ -51,11 +51,14 @@ export async function validatePaperUpload(cardId: string, incoming: { originalna
 // The model sidecar accepts 40 physical pages and 32,000 characters per analysis.
 const MAX_ANALYSIS_PAGES = 40;
 const MAX_ANALYSIS_CHARACTERS = 32_000;
+export const MAX_SCOPED_PAPER_TEXT_CHARACTERS = 500_000;
 
 class PaperText {
   value = "";
   private pages = 0;
   private characters = 0;
+
+  constructor(private readonly maxCharacters = MAX_ANALYSIS_CHARACTERS) {}
 
   addPages(count: number): number {
     const firstPage = this.pages + 1;
@@ -71,8 +74,8 @@ class PaperText {
     this.characters += prefix.length;
     // Count Unicode code points as the Python sidecar does, including non-BMP math symbols.
     for (const _ of text) {
-      if (++this.characters > MAX_ANALYSIS_CHARACTERS) {
-        throw new PaperInputError("PAPER_TOO_LARGE", `原卷分析最多支持 ${MAX_ANALYSIS_CHARACTERS} 个字符，请拆分后分析。`, 413);
+      if (++this.characters > this.maxCharacters) {
+        throw new PaperInputError("PAPER_TOO_LARGE", `原卷文字最多支持 ${this.maxCharacters} 个字符，请拆分后分析。`, 413);
       }
     }
     this.value += prefix + text;
@@ -274,9 +277,12 @@ async function withPaperSnapshot<T>(cardId: string, use: (pages: PaperPage[]) =>
   }
 }
 
-async function extractSnapshotText(pages: PaperPage[]): Promise<ExtractedText> {
+async function extractSnapshotText(
+  pages: PaperPage[],
+  maxCharacters = MAX_ANALYSIS_CHARACTERS,
+): Promise<ExtractedText> {
   return withOcrCapacity(async () => {
-    const output = new PaperText();
+    const output = new PaperText(maxCharacters);
     if (pages[0]?.extension === ".docx") {
       const buffers = [];
       for (const page of pages) buffers.push(await page.file.readFile());
@@ -307,11 +313,15 @@ export function autoExtractPaperText(cardId: string): Promise<ExtractedText> {
 
 type AnalysisInput = { mode: "text"; paperText: string | null } | { mode: "direct"; files: { mimeType: string; base64: string }[] };
 
-export function readPaperForAnalysis(cardId: string, useVision: boolean): Promise<AnalysisInput> {
+export function readPaperForAnalysis(
+  cardId: string,
+  useVision: boolean,
+  maxCharacters = MAX_ANALYSIS_CHARACTERS,
+): Promise<AnalysisInput> {
   return withPaperSnapshot(cardId, async (pages): Promise<AnalysisInput> => {
     const mode = resolveKnowledgePointMode(useVision && pages[0]?.extension !== ".docx");
     if (mode === "text") {
-      return { mode, paperText: (await extractSnapshotText(pages)).text };
+      return { mode, paperText: (await extractSnapshotText(pages, maxCharacters)).text };
     }
     const files = [];
     for (const page of pages) {

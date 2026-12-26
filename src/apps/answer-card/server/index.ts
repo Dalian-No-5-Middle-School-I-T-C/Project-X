@@ -185,6 +185,8 @@ import { llmClientUrl, llmClientHeaders, fetchLlmClient } from "./llm-client";
 import analysisRoutes from "./routes/analysis";
 import { paperRoutes } from "./routes/paper-routes";
 import { examAnswerKeyRoutes } from "./routes/exam-answer-key-routes";
+import { examQuestionSourceRoutes } from "./routes/exam-question-sources";
+import { studentMistakeExplanationRoutes } from "../../../server/routes/student-mistake-explanations";
 import {
   CreateCardSchema,
   CreateExamSchema,
@@ -1276,6 +1278,7 @@ export async function createApp(): Promise<express.Express> {
   app.use("/api/export", exportScoresRoutes);
   app.use("/api/exam-groups", examGroupRoutes);
   app.use("/api/scores", scoreRoutes);
+  app.use("/api/scores", studentMistakeExplanationRoutes());
   app.use("/api/sponsor", sponsorRoutes);
   app.use("/api/db", backupRoutes);
   app.use("/api/admin/api-keys", apiKeysRoutes);
@@ -1361,6 +1364,8 @@ export async function createApp(): Promise<express.Express> {
   app.use("/api/exams", examGate);
   // v54: 考试级「本次正确答案」配置（挂在 examGate 之后，继承 EXAM_READ/EXAM_WRITE 再叠加数据范围校验）
   app.use(examAnswerKeyRoutes());
+  // M2: 按考试由教师确认原题来源，复用同一考试 RBAC 与数据范围门。
+  app.use(examQuestionSourceRoutes());
   app.use("/api/analysis", analysisGate, analysisRoutes);
   app.use("/api/answer-block-crops", cropGate);
   app.use("/api/review", analysisGate, reviewRoutes);

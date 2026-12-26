@@ -61,6 +61,19 @@ try {
       INSERT INTO class_students(class_id,student_id) VALUES (1,1);
       INSERT INTO exams(id,name,status,grade_id) VALUES (1,'历史考试','grading',1);
       INSERT INTO student_scores(id,exam_id,student_id,total_score) VALUES (1,1,1,80);
+      INSERT INTO student_mistake_progress(student_id,item_key,version,status)
+        VALUES (1,'${"a".repeat(64)}','${"b".repeat(64)}','mastered');
+      INSERT INTO exam_question_sources
+        (exam_id,question_number,score_type,question_id,card_id,card_revision,paper_version,segments_json,source_version,confirmed_by)
+        VALUES (1,12.5,'subjective','migration-question','migration-card',3,'${"c".repeat(64)}',
+          '[{"kind":"text","pageIndex":null,"text":"Solve x + 2 = 5."}]',35184372088832,2);
+      INSERT INTO student_mistake_explanations
+        (job_id,student_id,exam_id,item_key,item_version,evidence_version,cache_key,model,prompt_version,status,
+         result_json,created_at_ms,deadline_at_ms,expires_at_ms,completed_at_ms,feedback_reason,feedback_comment,feedback_at_ms)
+        VALUES ('migration-job',1,1,'${"a".repeat(64)}','${"b".repeat(64)}','${"c".repeat(64)}','${"d".repeat(64)}',
+          'fixture-model','mistake-v1','completed','{"hint":"Subtract 2."}',1798000000000,1798000180000,1798604800000,
+          1798000001000,'unclear','Explain the first step.',1798000002000);
+      INSERT INTO exam_answer_keys(exam_id,question_number,answer_text,updated_by) VALUES (1,12.5,'3',2);
       INSERT INTO feedback_reports
         (id,user_id,username,display_name,role_name,category,title,content,contact,context_json,status,created_at,updated_at,resolved_at,resolved_by)
         VALUES (1,1,'migration-student','迁移学生','student','problem','迁移反馈','反馈正文','contact@example.com',
@@ -85,6 +98,23 @@ try {
   migrate(["--skip-backup", "--sample=2"]);
   const [scores] = await conn.query<any[]>("SELECT total_score FROM student_scores WHERE exam_id = 1 AND student_id = 1");
   assert.equal(Number(scores[0].total_score), 80);
+  const [progress] = await conn.query<any[]>("SELECT version,status FROM student_mistake_progress WHERE student_id=1 AND item_key=?", ["a".repeat(64)]);
+  assert.equal(progress[0].version, "b".repeat(64));
+  assert.equal(progress[0].status, "mastered");
+  const [sources] = await conn.query<any[]>("SELECT question_number,source_version,segments_json FROM exam_question_sources WHERE exam_id=1");
+  assert.equal(Number(sources[0].question_number), 12.5);
+  assert.equal(Number(sources[0].source_version), 35184372088832);
+  assert.deepEqual(typeof sources[0].segments_json === "string" ? JSON.parse(sources[0].segments_json) : sources[0].segments_json,
+    [{ kind: "text", pageIndex: null, text: "Solve x + 2 = 5." }]);
+  const [jobs] = await conn.query<any[]>("SELECT status,model,completed_at_ms,feedback_comment FROM student_mistake_explanations WHERE job_id='migration-job'");
+  assert.equal(jobs[0].status, "completed");
+  assert.equal(jobs[0].model, "fixture-model");
+  assert.equal(Number(jobs[0].completed_at_ms), 1798000001000);
+  assert.equal(jobs[0].feedback_comment, "Explain the first step.");
+  const [answers] = await conn.query<any[]>("SELECT question_number,answer_text FROM exam_answer_keys WHERE exam_id=1");
+  assert.equal(Number(answers[0].question_number), 12.5);
+  assert.equal(answers[0].answer_text, "3");
+  console.log("PASS: mistake progress, decimal sources, large source versions, explanation feedback and answers survive migration");
   const [feedback] = await conn.query<any[]>(
     "SELECT user_id, resolved_by, title, content, contact, context_json, status, created_at, updated_at, resolved_at FROM feedback_reports WHERE id = 1"
   );
@@ -137,6 +167,15 @@ try {
   assert.equal(Number(corrections[0].revision),1720000000000);
   assert.equal(corrections[0].recovery_fingerprint,"a".repeat(64));
   console.log("PASS: v59 snapshots migrate and verify by their composite key; source remains read-only");
+  await conn.query("DELETE FROM exam_answer_keys WHERE exam_id=1");
+  await conn.query("INSERT INTO exam_answer_keys(exam_id,question_number,answer_text) VALUES (1,12,'legacy')");
+  await conn.query("ALTER TABLE exam_answer_keys MODIFY question_number INT NOT NULL");
+  await conn.query("DELETE FROM schema_migrations WHERE version=77");
+  await initMariadbSchema();
+  await conn.query("INSERT INTO exam_answer_keys(exam_id,question_number,answer_text) VALUES (1,12.5,'decimal')");
+  const [upgradedAnswers] = await conn.query<any[]>("SELECT question_number,answer_text FROM exam_answer_keys WHERE exam_id=1 ORDER BY question_number");
+  assert.deepEqual(upgradedAnswers.map(row => [Number(row.question_number), row.answer_text]), [[12, "legacy"], [12.5, "decimal"]]);
+  console.log("PASS: v77 upgrades an existing integer answer table, preserves old answers and accepts fractional question numbers");
 } finally {
   await conn.end();
   await resetAdapter();

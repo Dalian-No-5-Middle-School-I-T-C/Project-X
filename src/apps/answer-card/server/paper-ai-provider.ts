@@ -1,61 +1,34 @@
 import type { DbAdapter } from "../../../server/db/mysql";
-import { decryptField } from "../../../server/lib/field-crypto";
 import { isVisionProvider } from "./llm-capabilities";
 import { llmClientHeaders, llmClientUrl } from "./llm-client";
-
-type AiProviderRow = {
-  id: number;
-  provider_type: string;
-  base_url: string;
-  api_key: string;
-  models: string | null;
-};
-
-function configuredModels(models: string | null): string[] {
-  try {
-    const parsed = JSON.parse(models ?? "[]");
-    if (Array.isArray(parsed)) {
-      return parsed.flatMap(item => {
-        const id = typeof item === "string" ? item : item?.id;
-        return typeof id === "string" && id.trim() ? [id.trim()] : [];
-      });
-    }
-  } catch {
-    // A saved provider can have an invalid or empty model list.
-  }
-  return [];
-}
+import { listSystemAiProviders, parseSystemAiProviderModels, toSystemAiProviderOverride } from "../../../server/services/systemAiProviders";
 
 export async function getKnowledgePointProvider(
   db: DbAdapter,
-  userId?: number,
+  _userId?: number,
   { visionOnly = false }: { visionOnly?: boolean } = {},
 ): Promise<{
   providerId: number;
   providerType: string;
-  model?: string;
+  supportsVision: boolean;
+  model: string;
   providerOverride?: Record<string, string>;
 } | null> {
-  const providers = await db.all<AiProviderRow>(
-    "SELECT id, provider_type, base_url, api_key, models FROM ai_providers WHERE is_active = 1 AND (is_system = 1 OR user_id = ?) ORDER BY is_system DESC, sort_order, id",
-    userId ?? null,
-  );
+  const providers = await listSystemAiProviders(db);
 
   for (const provider of providers) {
-    const models = configuredModels(provider.models);
-    const model = visionOnly
-      ? models.find(id => isVisionProvider(provider.provider_type, id))
-      : models[0];
-    if (visionOnly && !model && !(models.length === 0 && isVisionProvider(provider.provider_type, undefined))) continue;
+    const model = parseSystemAiProviderModels(provider.models)?.[0];
+    if (!model) continue;
+    // The sidecar treats an empty key as a request to use its built-in account.
+    const providerOverride = toSystemAiProviderOverride(provider);
+    if (!providerOverride.api_key.trim()) continue;
     return {
       providerId: provider.id,
       providerType: provider.provider_type,
+      // Administrator-configured models are trusted for image input, including custom model IDs.
+      supportsVision: true,
       model,
-      providerOverride: {
-        provider_type: provider.provider_type,
-        base_url: provider.base_url || "",
-        api_key: decryptField(provider.api_key) ?? "",
-      },
+      providerOverride,
     };
   }
 
@@ -78,5 +51,10 @@ export async function getKnowledgePointProvider(
   const available = status.models?.filter(item => item.available &&
     (!visionOnly || (item.vision ?? isVisionProvider(item.provider, item.id))));
   const model = available?.find(item => item.id === status.defaultModel) ?? available?.[0];
-  return model ? { providerId: 0, providerType: model.provider, model: model.id } : null;
+  return model ? {
+    providerId: 0,
+    providerType: model.provider,
+    supportsVision: model.vision ?? isVisionProvider(model.provider, model.id),
+    model: model.id,
+  } : null;
 }

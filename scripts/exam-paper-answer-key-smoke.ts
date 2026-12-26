@@ -17,8 +17,8 @@
  *
  * 运行：npm run verify:exam-paper
  */
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createServer, type Server } from "node:http";
@@ -56,6 +56,8 @@ process.env.PROJECTX_TOKEN_DIR = path.join(tmpDir, "tokens");
 process.env.ANSWER_CARD_DATA_DIR = path.join(tmpDir, "data");
 process.env.PROJECTX_PAPER_MAX_BYTES_PER_CARD_MIB = "1";
 process.env.LLMCLIENT_AUTOSTART = "false";
+// 本脚本会覆盖多组成功、失败和并发请求，小时次数预算单独留足。
+process.env.PROJECTX_AI_MAX_RUNS_PER_HOUR = "100";
 for (const key of Object.keys(process.env)) {
   if (key.startsWith("PROJECTX_MARIADB_") || key.startsWith("PROJECTX_MYSQL_")) delete process.env[key];
 }
@@ -138,14 +140,23 @@ async function paperPdfFixture(pages: (string | Buffer)[]): Promise<Buffer> {
 async function verifyPaperAnalysis(base: string, cardId: string, token: string, dir: string) {
   const { getMysqlDb } = await import("../src/server/db/mysql");
   const db = getMysqlDb();
-  type Payload = { mode: string; paperText?: string; files?: { mimeType: string; base64: string }[] };
+  type Payload = { mode: string; providerId: number; model?: string; providerOverride?: { api_key?: string }; paperText?: string; files?: { mimeType: string; base64: string }[] };
   const received: Payload[] = [];
+  let builtinAvailable = true;
+  let responsePoints: Array<{ questionNumber: number; points: string[] }> = [];
   const sidecar = createServer(async (req, res) => {
+    if (req.url === "/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ internalAuthConfigured: true, defaultModel: "text", models: [
+        { id: "text", provider: "deepseek", available: builtinAvailable, vision: false },
+      ] }));
+      return;
+    }
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     received.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ knowledgePoints: [] }));
+    res.end(JSON.stringify({ knowledgePoints: responsePoints }));
   });
   await new Promise<void>((resolve, reject) => {
     sidecar.once("error", reject);
@@ -156,9 +167,24 @@ async function verifyPaperAnalysis(base: string, cardId: string, token: string, 
   process.env.LLMCLIENT_AUTOSTART = "false";
   process.env.LLMCLIENT_URL = `http://127.0.0.1:${address.port}`;
   const provider = await db.run(
-    "INSERT INTO ai_providers (user_id, name, provider_type, base_url, api_key, models, is_system, is_active, sort_order) VALUES (1, '原卷测试', 'deepseek', '', '', ?, 1, 1, -100)",
+    "INSERT INTO ai_providers (user_id, name, provider_type, base_url, api_key, models, is_system, is_active, sort_order) VALUES (1, '原卷测试', 'openai', '', 'paper-system-fixture', ?, 1, 0, -100)",
     JSON.stringify(["text"])
   );
+  const invalidProviders = [];
+  for (const [models, key] of [
+    [null, "unused-fixture-key"],
+    ["[]", "unused-fixture-key"],
+    [JSON.stringify(["  ", { id: " " }]), "unused-fixture-key"],
+    ["broken-json", "unused-fixture-key"],
+    [JSON.stringify(["text"]), "enc:v1:invalid"],
+    [JSON.stringify(["text"]), "   "],
+  ]) {
+    const invalid = await db.run(
+      "INSERT INTO ai_providers (user_id, name, provider_type, base_url, api_key, models, is_system, is_active, sort_order) VALUES (1, '无效系统配置', 'openai', 'https://unused.invalid/v1', ?, ?, 1, 1, -101)",
+      key, models
+    );
+    invalidProviders.push(invalid.lastInsertRowid);
+  }
   const paperPath = `/api/cards/${cardId}/paper`;
   const analyze = () => jsonFetch(base, `/api/cards/${cardId}/knowledge-points/analyze`, {
     method: "POST", body: JSON.stringify({ questionRange: "全部" }), signal: AbortSignal.timeout(30000),
@@ -205,20 +231,140 @@ async function verifyPaperAnalysis(base: string, cardId: string, token: string, 
       images.push(await sharp({ create: { width: 30, height: 20, channels: 3, background: { r: n * 20, g: 30, b: 60 } } }).png().toBuffer());
     }
     await upload(images, "png", false);
-    await db.run("UPDATE ai_providers SET provider_type = 'openai', models = ? WHERE id = ?",
-      JSON.stringify(["gpt-4o"]), provider.lastInsertRowid);
+    await db.run("UPDATE ai_providers SET is_active = 1, models = ? WHERE id = ?",
+      JSON.stringify([" ", { id: " campus-custom-model " }, "other-model"]), provider.lastInsertRowid);
     const direct = await analyze();
     const actual = received.at(-1)?.files ?? [];
     const originals = [sixPages, shortPage, ...images.map((_, i) => readFileSync(path.join(dir, `original-${i + 3}.jpg`)))];
-    ok(direct.status === 200 && actual.length === originals.length &&
+    ok(direct.status === 200 && received.at(-1)?.providerId === provider.lastInsertRowid &&
+      received.at(-1)?.model === "campus-custom-model" && received.at(-1)?.mode === "direct" &&
+      received.at(-1)?.providerOverride?.api_key === "paper-system-fixture" && actual.length === originals.length &&
       originals.every((file, i) => actual[i].base64 === file.toString("base64") && actual[i].mimeType === (i < 2 ? "application/pdf" : "image/jpeg")),
-      "直传按数字页序提交两份独立 PDF 和第 3 至 10 页图片，每页仅发送一次");
-    await db.run("UPDATE ai_providers SET provider_type = 'deepseek', models = ? WHERE id = ?",
-      JSON.stringify(["text"]), provider.lastInsertRowid);
+      "原卷跳过模型或密钥无效的配置，使用后续服务商的首个有效自定义模型与密钥，每份 PDF 和图片仅发送一次");
+    await db.run("UPDATE ai_providers SET is_active = 0 WHERE id = ?", provider.lastInsertRowid);
 
     await upload([shortPage], "pdf");
     const single = await analyze();
-    ok(single.status === 200 && received.at(-1)?.paperText === "X", "整卷只有一个字符时完整交给文本模型");
+    const singleRequest = received.at(-1);
+    ok(single.status === 200 && singleRequest?.paperText === "X" && singleRequest.providerId === 0 &&
+      singleRequest.model === "text" && !singleRequest.providerOverride,
+      "系统模型全部无效时，单字符原卷完整交给内置文本模型且不附带系统凭据");
+
+    await upload([await paperPdfFixture(["1. Question one\ncontinued text", "2. Question two must stay private to this request"])], "pdf");
+    const beforePreview = received.length;
+    const preview = await jsonFetch(base, `/api/cards/${cardId}/knowledge-points/analyze`, {
+      method: "POST",
+      body: JSON.stringify({ questionRange: "1" }),
+      signal: AbortSignal.timeout(30000),
+    }, token);
+    const candidate = preview.body.questionTextCandidates?.find((item: { questionNumber: number }) => item.questionNumber === 1);
+    const candidateText = typeof candidate?.text === "string" ? candidate.text : "";
+    ok(preview.status === 200 && preview.body.needsConfirmation === true &&
+      candidate?.text.includes("Question one") && !candidate?.text.includes("Question two") &&
+      preview.body.missingQuestions?.length === 0 && received.length === beforePreview,
+    "自定义范围先只返回逐题文字候选，预览阶段不调用模型且不带入未选题目");
+    const scoped = await jsonFetch(base, `/api/cards/${cardId}/knowledge-points/analyze`, {
+      method: "POST",
+      body: JSON.stringify({
+        questionRange: "1",
+        version: preview.body.version,
+        confirmedQuestionText: { "1": candidateText },
+      }),
+      signal: AbortSignal.timeout(30000),
+    }, token);
+    const scopedInput = received.at(-1);
+    ok(scoped.status === 200 && scoped.body.mode === "text-scoped" &&
+      scopedInput?.mode === "text" && scopedInput.paperText.includes("Question one") &&
+      !scopedInput.paperText.includes("Question two") && !scopedInput.files,
+    "教师确认题干后，纯文本模型只收到所选题目文字，不收到整页图片或其他题");
+    await db.run(
+      "INSERT INTO knowledge_points (card_id, question_number, point_text, sort_order) VALUES (?, 1, '并发改动', 0)",
+      cardId,
+    );
+    const beforeStale = received.length;
+    const staleScope = await jsonFetch(base, `/api/cards/${cardId}/knowledge-points/analyze`, {
+      method: "POST",
+      body: JSON.stringify({
+        questionRange: "1",
+        version: preview.body.version,
+        confirmedQuestionText: { "1": candidateText },
+      }),
+      signal: AbortSignal.timeout(30000),
+    }, token);
+    ok(staleScope.status === 409 && staleScope.body.error === "STALE_ANALYSIS" && received.length === beforeStale,
+      "预览后卡片注释版本变化时，旧题干不会交给模型");
+
+    const longQuestions = Array.from({ length: 100 }, (_, index) =>
+      `${index + 1}. ${`Question${index + 1} evidence `.repeat(30)}`
+    ).join("\n");
+    await upload([await paperPdfFixture([longQuestions])], "pdf");
+    const beforeLongPreview = received.length;
+    const longPreview = await jsonFetch(base, `/api/cards/${cardId}/knowledge-points/analyze`, {
+      method: "POST",
+      body: JSON.stringify({ questionRange: "91-100" }),
+      signal: AbortSignal.timeout(30000),
+    }, token);
+    const longCandidates = longPreview.body.questionTextCandidates ?? [];
+    ok(longPreview.status === 200 && longCandidates.length === 10 &&
+      longCandidates[0].questionNumber === 91 && longCandidates.at(-1).questionNumber === 100 &&
+      received.length === beforeLongPreview,
+    "超过 32,000 字的长卷仍能提取末尾 91–100 题候选，预览不调用模型");
+    responsePoints = [
+      { questionNumber: 91, points: ["确认题目知识点"] },
+      { questionNumber: 100, points: ["末题知识点"] },
+    ];
+    const longConfirmed = await jsonFetch(base, `/api/cards/${cardId}/knowledge-points/analyze`, {
+      method: "POST",
+      body: JSON.stringify({
+        questionRange: "91-100",
+        version: longPreview.body.version,
+        confirmedQuestionText: {
+          "91": longCandidates[0].text,
+          "100": longCandidates.at(-1).text,
+        },
+      }),
+      signal: AbortSignal.timeout(30000),
+    }, token);
+    responsePoints = [];
+    const longModelInput = received.at(-1);
+    ok(longConfirmed.status === 200 && longConfirmed.body.missingQuestions.length === 8 &&
+      longModelInput?.paperText.includes("Question91 evidence") &&
+      longModelInput?.paperText.includes("Question100 evidence") &&
+      !longModelInput?.paperText.includes("Question90 evidence") &&
+      !longModelInput?.paperText.includes("Question92 evidence"),
+    "长卷自定义分析只发送教师选中的 91、100 题，并明确报告其余 8 题未确认");
+
+    const imageOnlyPdf = await paperPdfFixture([images[0]]);
+    await upload([imageOnlyPdf], "pdf");
+    const beforeImagePreview = received.length;
+    const imagePreview = await jsonFetch(base, `/api/cards/${cardId}/knowledge-points/analyze`, {
+      method: "POST",
+      body: JSON.stringify({ questionRange: "1" }),
+      signal: AbortSignal.timeout(30000),
+    }, token);
+    ok(imagePreview.status === 200 && imagePreview.body.needsConfirmation === true &&
+      imagePreview.body.sourceUnavailable === true && imagePreview.body.missingQuestions?.[0] === 1 &&
+      received.length === beforeImagePreview,
+    "扫描件无可用文字层时保留人工逐题补充入口，不回退发送整张图片");
+    const manualText = await jsonFetch(base, `/api/cards/${cardId}/knowledge-points/analyze`, {
+      method: "POST",
+      body: JSON.stringify({
+        questionRange: "1",
+        version: imagePreview.body.version,
+        confirmedQuestionText: { "1": "1. 教师核对后的题干内容" },
+      }),
+      signal: AbortSignal.timeout(30000),
+    }, token);
+    ok(manualText.status === 200 && received.at(-1)?.mode === "text" &&
+      received.at(-1)?.paperText === "第1题：\n1. 教师核对后的题干内容" && !received.at(-1)?.files,
+    "扫描件逐题人工补充后只将确认文字交给模型");
+
+    builtinAvailable = false;
+    const beforeUnavailable = received.length;
+    const unavailable = await analyze();
+    ok(unavailable.status === 400 && unavailable.body.error === "AI_NOT_CONFIGURED" && received.length === beforeUnavailable,
+      "原卷没有可用系统或内置模型时明确提示配置问题，且不发起分析请求");
+    builtinAvailable = true;
     const beforeIncomplete = received.length;
     const scannedQuestion = await sharp(Buffer.from(
       '<svg width="1000" height="220" xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="white"/><text x="30" y="125" font-size="62">Question 2: calculate 3 + 4.</text></svg>'
@@ -242,6 +388,7 @@ async function verifyPaperAnalysis(base: string, cardId: string, token: string, 
       "两份普通 PDF 合计 42 页时返回 413，超额原卷均未送达模型");
   } finally {
     await db.run("DELETE FROM ai_providers WHERE id = ?", provider.lastInsertRowid);
+    for (const id of invalidProviders) await db.run("DELETE FROM ai_providers WHERE id = ?", id);
     sidecar.closeAllConnections();
     await new Promise<void>(resolve => sidecar.close(() => resolve()));
   }
@@ -263,13 +410,14 @@ async function verifyAnswerKeyAi(base: string, examId: number, token: string, pn
   };
   const requests: ModelRequest[] = [];
   let fail = false;
+  let visionAvailable = true;
   const apiKey = "answer-ocr-regression-key";
   const sidecar = createServer(async (req, res) => {
     res.setHeader("Content-Type", "application/json");
     if (req.url === "/health") {
       res.end(JSON.stringify({ internalAuthConfigured: true, defaultModel: "deepseek-v4-flash", models: [
         { id: "deepseek-v4-flash", provider: "deepseek", available: true, vision: false },
-        { id: "gemini-3.1-flash-lite", provider: "gemini", available: true, vision: true },
+        { id: "gemini-3.1-flash-lite", provider: "gemini", available: visionAvailable, vision: true },
       ] }));
       return;
     }
@@ -371,14 +519,30 @@ async function verifyAnswerKeyAi(base: string, examId: number, token: string, pn
         admin.id, "系统文本模型", "deepseek", "text-fixture-key", JSON.stringify(["deepseek-chat"])),
       db.run("INSERT INTO ai_providers (user_id, name, provider_type, api_key, models, is_system) VALUES (?, ?, ?, ?, ?, 0)",
         admin.id, "个人视觉模型", "openai", "vision-fixture-key", JSON.stringify(["text", { id: "qwen2.5-vl" }])),
+      db.run("INSERT INTO ai_providers (user_id, name, provider_type, api_key, models, is_system, sort_order) VALUES (?, ?, ?, ?, ?, 1, -1)",
+        admin.id, "未填写模型", "openai", "unused-fixture-key", "[]"),
+      db.run("INSERT INTO ai_providers (user_id, name, provider_type, api_key, models, is_system, sort_order) VALUES (?, ?, ?, ?, ?, 1, -1)",
+        admin.id, "凭据不可用", "gemini", "", JSON.stringify(["gemini-3.1-flash-lite"])),
     ]);
     try {
-      const personal = await retry(1);
+      const system = await retry(1);
       const request = requests.at(-1);
-      ok(personal.status === 200 && personal.body.engine === "ai-vision" &&
-        request?.providerId === providers[1].lastInsertRowid &&
-        request.model === "qwen2.5-vl" && request.providerOverride?.api_key === "vision-fixture-key",
-      "系统只有文本模型时，图片选用当前用户配置中的视觉型号");
+      ok(system.status === 200 && system.body.engine === "ai-vision" &&
+        request?.providerId === providers[0].lastInsertRowid &&
+        request.model === "deepseek-chat" && request.providerOverride?.api_key === "text-fixture-key",
+      "答案图片跳过模型或密钥缺失的服务商，使用后续管理员模型及对应密钥，不凭名称判断视觉能力");
+      await db.run("UPDATE ai_providers SET is_active = 0 WHERE id = ?", providers[0].lastInsertRowid);
+      const builtin = await retry(1);
+      ok(builtin.status === 200 && requests.at(-1)?.providerId === 0 &&
+        requests.at(-1)?.model === "gemini-3.1-flash-lite" && !requests.at(-1)?.providerOverride,
+      "仅剩无效系统配置时，答案图片使用内置视觉模型，不回落到个人 API");
+      visionAvailable = false;
+      const beforeOffline = requests.length;
+      const withoutVision = await retry(1);
+      ok(withoutVision.status === 200 && withoutVision.body.engine === "local-ocr" &&
+        withoutVision.body.drafts?.map((draft: { answerText: string }) => draft.answerText).join("") === "BACDB" &&
+        requests.length === beforeOffline,
+      "仅有内置文本模型可用时，图片通过本地 OCR 提取答案，不向文本模型或个人 API 发送图片");
     } finally {
       for (const provider of providers) await db.run("DELETE FROM ai_providers WHERE id = ?", provider.lastInsertRowid);
     }
@@ -1252,7 +1416,10 @@ async function main() {
   await new Promise<void>((resolve) => server.close(() => resolve()));
   closeDatabase();
   process.chdir(tmpdir());
-  rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  // Windows 上 OCR 和图片读写的文件句柄可能稍后才释放，重试时让出事件循环。
+  for (const dir of [tmpDir, dirtyCwd]) {
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+  }
   if (failed > 0) process.exitCode = 1;
 }
 

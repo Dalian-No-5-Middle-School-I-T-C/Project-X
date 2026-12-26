@@ -12,6 +12,7 @@ import {
   normalizeAnswerKeyMode,
   type AnswerKeyMode,
 } from "../../../../shared/answerKeyMode";
+import { ExamQuestionSourcesPanel } from "./ExamQuestionSourcesPanel";
 import {
   Badge,
   Button,
@@ -292,7 +293,7 @@ export function ExamAnswerKeyPanel({ examId, examName, open, onClose, onExamChan
         continue;
       }
       const questionNumber = Number(row.questionNumber);
-      if (!Number.isInteger(questionNumber) || questionNumber < 1 || questionNumber > MAX_QUESTION_NUMBER) {
+      if (!Number.isFinite(questionNumber) || questionNumber <= 0 || questionNumber > MAX_QUESTION_NUMBER) {
         setPanelError(`无效题号：${row.questionNumber || "（空）"}，题号须为 1-${MAX_QUESTION_NUMBER} 的整数`);
         return;
       }
@@ -536,9 +537,9 @@ export function ExamAnswerKeyPanel({ examId, examName, open, onClose, onExamChan
                       <div key={`${index}-${row.questionNumber}`} className="flex items-start gap-2">
                         <Input
                           className="w-20 shrink-0 tabular-nums"
-                          inputMode="numeric"
+                          inputMode="decimal"
                           value={row.questionNumber}
-                          onChange={(event) => updateRow(index, { questionNumber: event.target.value.replace(/[^\d]/g, "") })}
+                          onChange={(event) => updateRow(index, { questionNumber: event.target.value.replace(/[^\d.]/g, "") })}
                           placeholder="题号"
                           aria-label={`第 ${index + 1} 行的题号`}
                         />
@@ -579,6 +580,7 @@ export function ExamAnswerKeyPanel({ examId, examName, open, onClose, onExamChan
                   </div>
                 )}
               </section>
+              <ExamQuestionSourcesPanel examId={examId} />
             </>
           )}
         </DialogBody>

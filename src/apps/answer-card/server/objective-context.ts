@@ -1,58 +1,66 @@
 /**
- * 答题卡客观题 JSON 上下文构建器（纯函数）。
+ * 送入知识点提取模型的答题卡上下文。
  *
- * 把答题卡已有的客观题结构（题号/题型/选项数/分值/标准答案/评分规则）
- * 压成紧凑 JSON，随知识点分析请求喂给 AI，作为核对题号与答案的结构化先验。
+ * 这里只保留题号、题型和必要的选项数量。标准答案、分值和评分规则属于
+ * 判分数据，不应因为知识点分析而泄漏给模型。
  */
 import type { AnswerCard, ObjectiveBlock } from "../../../shared/types";
+import { objectiveQuestionDefinitions } from "../../../shared/grading";
 
 export type ObjectiveContextItem = {
   questionNumber: number;
   mode: string;
   optionCount: number;
-  score: number;
-  answerKey: string[];
-  scoringRule?: unknown;
 };
 
+export type SubjectiveContextItem = {
+  questionNumber: number;
+  mode: "subjective";
+};
+
+export type KnowledgePointContext = {
+  objectiveQuestions: ObjectiveContextItem[];
+  subjectiveQuestions: SubjectiveContextItem[];
+};
+
+function objectiveItemsFromBlock(block: ObjectiveBlock): ObjectiveContextItem[] {
+  return objectiveQuestionDefinitions(block).map((question) => ({
+    questionNumber: question.questionNumber,
+    mode: question.mode ?? block.mode ?? "single",
+    optionCount: question.optionCount ?? block.optionCount ?? 4,
+  }));
+}
+
+/** 保留数组形式供旧调用者使用。 */
 export function buildObjectiveContext(card: AnswerCard | null | undefined): ObjectiveContextItem[] {
   if (!card) return [];
   const items: ObjectiveContextItem[] = [];
   for (const block of card.bodyBlocks) {
-    if (block.type !== "objective") continue;
-    items.push(...objectiveItemsFromBlock(block));
+    if (block.type === "objective") items.push(...objectiveItemsFromBlock(block));
   }
   return items;
 }
 
-function objectiveItemsFromBlock(block: ObjectiveBlock): ObjectiveContextItem[] {
-  const items: ObjectiveContextItem[] = [];
-  const questions = block.questions?.length ? block.questions : undefined;
+export function buildKnowledgePointContext(card: AnswerCard | null | undefined): KnowledgePointContext {
+  if (!card) return { objectiveQuestions: [], subjectiveQuestions: [] };
 
-  if (questions) {
-    for (const q of questions) {
-      items.push({
-        questionNumber: q.questionNumber,
-        mode: q.mode ?? block.mode ?? "single",
-        optionCount: q.optionCount ?? block.optionCount ?? 4,
-        score: q.score ?? block.scorePerQuestion ?? 0,
-        answerKey: q.answerKey ?? block.answerKey?.[q.questionNumber] ?? [],
-        ...(q.scoringRule ? { scoringRule: q.scoringRule } : {}),
-      });
+  const objectiveQuestions = buildObjectiveContext(card);
+  const subjectiveQuestions: SubjectiveContextItem[] = [];
+  for (const block of card.bodyBlocks) {
+    if (block.type !== "subjective") continue;
+    for (const question of block.questions ?? []) {
+      const questionNumber = typeof question.number === "number"
+        ? question.number
+        : Number(question.number);
+      if (Number.isFinite(questionNumber) && questionNumber > 0) {
+        subjectiveQuestions.push({ questionNumber, mode: "subjective" });
+      }
     }
-    return items;
   }
 
-  // 旧版卡片无逐题配置时，回退到块级默认值（题号从 questionStart 连续编号）。
-  for (let i = 0; i < block.questionCount; i++) {
-    const questionNumber = block.questionStart + i;
-    items.push({
-      questionNumber,
-      mode: block.mode ?? "single",
-      optionCount: block.optionCount ?? 4,
-      score: block.scorePerQuestion ?? 0,
-      answerKey: block.answerKey?.[questionNumber] ?? [],
-    });
-  }
-  return items;
+  return {
+    objectiveQuestions,
+    subjectiveQuestions: subjectiveQuestions
+      .filter((item, index, all) => all.findIndex((candidate) => candidate.questionNumber === item.questionNumber) === index),
+  };
 }
