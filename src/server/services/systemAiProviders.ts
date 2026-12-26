@@ -2,6 +2,7 @@ import type { DbAdapter } from "../db/mysql";
 import { getMysqlDb } from "../db";
 import { decryptField } from "../lib/field-crypto";
 import { maskApiKey } from "../utils/maskApiKey";
+import { ApiError } from "../api-error";
 
 export type SystemAiProviderRow = {
   id: number;
@@ -30,7 +31,7 @@ export type SystemAiProviderOverride = {
   api_key: string;
 };
 
-function parseModels(value: string | null): string[] | null {
+export function parseSystemAiProviderModels(value: string | null): string[] | null {
   if (!value) return null;
   try {
     const parsed = JSON.parse(value);
@@ -58,7 +59,7 @@ export function toSystemAiProviderConfig(row: SystemAiProviderRow): SystemAiProv
     providerType: row.provider_type,
     baseUrl: row.base_url ?? "",
     apiKey: maskApiKey(decryptField(row.api_key) ?? ""),
-    models: parseModels(row.models),
+    models: parseSystemAiProviderModels(row.models),
     isActive: Boolean(row.is_active),
   };
 }
@@ -98,5 +99,38 @@ export async function getSystemAiProvider(
     )) ?? null;
   }
   return (await listSystemAiProviders(db))[0] ?? null;
+}
+
+export class AiProviderSelectionError extends Error {
+  readonly status = 409;
+  readonly code = ApiError.INVALID_VALUE;
+}
+
+/** Resolve credentials and model together, before reserving quota or creating a job. */
+export async function resolveAnalysisProvider(
+  input: { providerId?: unknown; model?: unknown } | null | undefined,
+  db: DbAdapter = getMysqlDb(),
+): Promise<{ model?: string; providerOverride?: SystemAiProviderOverride }> {
+  const requestedModel = typeof input?.model === "string" ? input.model.trim() : "";
+  const hasSelection = input != null && Object.prototype.hasOwnProperty.call(input, "providerId");
+  const rawId = input?.providerId;
+  const providerId = hasSelection && (typeof rawId === "number" || (typeof rawId === "string" && rawId.trim()))
+    ? Number(rawId)
+    : undefined;
+  if (hasSelection && (providerId === undefined || !Number.isSafeInteger(providerId) || providerId < 0)) {
+    throw new AiProviderSelectionError("AI 服务商无效，请重新选择");
+  }
+  // Zero explicitly selects the built-in sidecar and must never use system credentials.
+  if (providerId === 0) return { model: requestedModel || undefined };
+  const provider = await getSystemAiProvider(providerId, db);
+  if (!provider) {
+    if (hasSelection) throw new AiProviderSelectionError("AI 服务商不存在或已停用，请重新选择");
+    return { model: requestedModel || undefined };
+  }
+  const model = requestedModel || parseSystemAiProviderModels(provider.models)?.[0];
+  if (!model) {
+    throw new AiProviderSelectionError("该 AI 服务商未配置模型，请输入模型名称或联系管理员配置");
+  }
+  return { model, providerOverride: toSystemAiProviderOverride(provider) };
 }
 

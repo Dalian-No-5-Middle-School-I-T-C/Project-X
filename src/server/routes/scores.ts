@@ -14,7 +14,7 @@ import {
 } from "../../apps/answer-card/server/middleware";
 import { fetchLlmClient } from "../../apps/answer-card/server/llm-client";
 import { trackAnalysisCall } from "../services/aiTelemetry";
-import { getSystemAiProvider, toSystemAiProviderOverride } from "../services/systemAiProviders";
+import { AiProviderSelectionError, resolveAnalysisProvider } from "../services/systemAiProviders";
 // 安全（R11）：AI 计费与并发配额（判定与占位原子完成）
 import { AiQuotaError, reserveAiCall } from "../services/aiQuota";
 import type { SubjectWeaknessItem, StudentTrendPoint } from "../../shared/types";
@@ -284,6 +284,10 @@ router.post("/me/exams/:examId/ai-analysis", async (req: Request, res: Response)
     res.status(400).json({ message: "无效的考试 ID" });
     return;
   }
+  if (await isExamSoftDeleted(examId)) {
+    res.status(404).json({ message: "考试不存在或已按数据保留策略清理" });
+    return;
+  }
   if (!(await scoreRepo.hasScore(req.user!.id, examId))) {
     res.status(403).json({ message: "你未参加该考试" });
     return;
@@ -297,31 +301,12 @@ router.post("/me/exams/:examId/ai-analysis", async (req: Request, res: Response)
   const classId = await resolveStudentPrimaryClassId(req.user!.id);
 
   try {
-    const hasProviderSelection = req.body && Object.prototype.hasOwnProperty.call(req.body, "providerId");
-    const requestedProviderId = hasProviderSelection ? Number(req.body.providerId) : undefined;
-    if (requestedProviderId !== undefined && (!Number.isInteger(requestedProviderId) || requestedProviderId < 0)) {
-      res.status(409).json({ message: "AI provider is unavailable; choose another provider" });
-      return;
-    }
-    const selectedProvider = requestedProviderId === 0
-      ? null
-      : await getSystemAiProvider(requestedProviderId);
-    if (requestedProviderId !== undefined && requestedProviderId > 0 && !selectedProvider) {
-      res.status(409).json({ message: "AI provider is unavailable or disabled; choose another provider" });
-      return;
-    }
-    const defaultProvider = requestedProviderId === undefined
-      ? await getSystemAiProvider()
-      : selectedProvider;
-    const providerOverride = defaultProvider
-      ? toSystemAiProviderOverride(defaultProvider)
-      : undefined;
+    const { model, providerOverride } = await resolveAnalysisProvider(req.body);
     // 安全（R11 + PR #312 CR8/CR9）：学生侧 AI 分析是同步打模型的，它不建任务行，
     // 早先完全绕开了并发维度。现在准入直接把占位行（success IS NULL 的运行记录）
     // 写进同一个临界区：判定与占位原子完成，调用结束时由 trackAnalysisCall 回填即释放。
     // 复用统一的 llmclient 转发封装（自动拉起 sidecar + 内部鉴权头），
     // 避免与 llm-client.ts 的环境变量命名（LLMCLIENT_URL/LLMCLIENT_INTERNAL_API_KEY）不一致。
-    const model = typeof req.body?.model === "string" ? req.body.model : undefined;
     const reservedRunId = await reserveAiCall(getMysqlDb(), req.user?.id ?? null, {
       feature: "student_analysis",
       model: model ?? null,
@@ -361,6 +346,10 @@ router.post("/me/exams/:examId/ai-analysis", async (req: Request, res: Response)
 
     res.json(await response.json());
   } catch (error) {
+    if (error instanceof AiProviderSelectionError) {
+      res.status(error.status).json({ code: error.code, message: error.message });
+      return;
+    }
     // 安全（R11）：配额拒绝不是「AI 服务不可用」，必须原样 429 + Retry-After，
     // 否则客户端会把限流当成故障反复重试，反而放大模型开销。
     if (error instanceof AiQuotaError) {

@@ -5,6 +5,7 @@ import { PERMISSIONS } from "../auth/permissions";
 import { getMysqlDb } from "../db";
 import { isMaskedApiKey } from "../utils/maskApiKey";
 import { encryptField } from "../lib/field-crypto";
+import { getAiAnalysisStatus } from "../services/aiAnalysisStatus";
 import {
   listSystemAiProviders,
   toSystemAiProviderConfig,
@@ -15,6 +16,12 @@ const router = express.Router();
 router.use(authMiddleware);
 
 const requireSystemManage = requirePermission(PERMISSIONS.SYSTEM_MANAGE);
+
+router.get("/status", async (_req, res, next) => {
+  try {
+    res.json(await getAiAnalysisStatus());
+  } catch (error) { next(error); }
+});
 
 // 管理员在全局设置中维护系统级服务商；此接口保留停用项，便于管理员恢复或编辑。
 router.get("/system", requireSystemManage, async (_req, res) => {

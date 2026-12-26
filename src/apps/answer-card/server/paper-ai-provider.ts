@@ -1,22 +1,7 @@
 import type { DbAdapter } from "../../../server/db/mysql";
 import { isVisionProvider } from "./llm-capabilities";
 import { llmClientHeaders, llmClientUrl } from "./llm-client";
-import { listSystemAiProviders, toSystemAiProviderOverride } from "../../../server/services/systemAiProviders";
-
-function configuredModels(models: string | null): string[] {
-  try {
-    const parsed = JSON.parse(models ?? "[]");
-    if (Array.isArray(parsed)) {
-      return parsed.flatMap(item => {
-        const id = typeof item === "string" ? item : item?.id;
-        return typeof id === "string" && id.trim() ? [id.trim()] : [];
-      });
-    }
-  } catch {
-    // A saved provider can have an invalid or empty model list.
-  }
-  return [];
-}
+import { listSystemAiProviders, parseSystemAiProviderModels, toSystemAiProviderOverride } from "../../../server/services/systemAiProviders";
 
 export async function getKnowledgePointProvider(
   db: DbAdapter,
@@ -25,20 +10,19 @@ export async function getKnowledgePointProvider(
 ): Promise<{
   providerId: number;
   providerType: string;
+  supportsVision: boolean;
   model?: string;
   providerOverride?: Record<string, string>;
 } | null> {
   const providers = await listSystemAiProviders(db);
 
   for (const provider of providers) {
-    const models = configuredModels(provider.models);
-    const model = visionOnly
-      ? models.find(id => isVisionProvider(provider.provider_type, id))
-      : models[0];
-    if (visionOnly && !model && !(models.length === 0 && isVisionProvider(provider.provider_type, undefined))) continue;
+    // Administrator-configured models are trusted for image input, including custom model IDs.
+    const model = parseSystemAiProviderModels(provider.models)?.[0];
     return {
       providerId: provider.id,
       providerType: provider.provider_type,
+      supportsVision: true,
       model,
       providerOverride: toSystemAiProviderOverride(provider),
     };
@@ -63,5 +47,10 @@ export async function getKnowledgePointProvider(
   const available = status.models?.filter(item => item.available &&
     (!visionOnly || (item.vision ?? isVisionProvider(item.provider, item.id))));
   const model = available?.find(item => item.id === status.defaultModel) ?? available?.[0];
-  return model ? { providerId: 0, providerType: model.provider, model: model.id } : null;
+  return model ? {
+    providerId: 0,
+    providerType: model.provider,
+    supportsVision: model.vision ?? isVisionProvider(model.provider, model.id),
+    model: model.id,
+  } : null;
 }

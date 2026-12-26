@@ -50,7 +50,7 @@ export function StudentAiPanel() {
     setLoadingStatus(true);
     setError("");
     try {
-      const nextStatus = await fetchJson<AiAnalysisStatus>("/api/analysis/ai/status");
+      const nextStatus = await fetchJson<AiAnalysisStatus>("/api/ai/providers/status");
       setStatus(nextStatus);
 
       if (nextStatus.providers.length > 0) {
@@ -82,8 +82,7 @@ export function StudentAiPanel() {
     setError("");
     setAnalysis(null);
     try {
-      const body: Record<string, unknown> = { model: selectedModel || undefined };
-      if (selectedProviderId > 0) body.providerId = selectedProviderId;
+      const body: Record<string, unknown> = { model: selectedModel || undefined, providerId: selectedProviderId };
 
       if (analysisMode === "single") {
         // Single exam mode: prompt user to select an exam
@@ -225,7 +224,7 @@ export function StudentAiPanel() {
           </p>
         )}
 
-        </div>
+      </div>
 
       {!aiAvailable && systemProviders.length === 0 && (
         <div className="flex items-start gap-2 rounded-md border border-warning-border bg-warning-soft px-3 py-2 text-sm text-warning-foreground">
@@ -233,7 +232,7 @@ export function StudentAiPanel() {
           <span>
             {loadingStatus
               ? "检测中…"
-              : status?.reason || "No AI service is available. Ask an administrator to configure it in Global Settings"}
+              : status?.reason || "暂无可用 AI 服务，请联系管理员在全局设置中配置"}
           </span>
         </div>
       )}

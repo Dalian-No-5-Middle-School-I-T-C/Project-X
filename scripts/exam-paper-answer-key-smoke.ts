@@ -138,9 +138,16 @@ async function paperPdfFixture(pages: (string | Buffer)[]): Promise<Buffer> {
 async function verifyPaperAnalysis(base: string, cardId: string, token: string, dir: string) {
   const { getMysqlDb } = await import("../src/server/db/mysql");
   const db = getMysqlDb();
-  type Payload = { mode: string; paperText?: string; files?: { mimeType: string; base64: string }[] };
+  type Payload = { mode: string; model?: string; providerOverride?: { api_key?: string }; paperText?: string; files?: { mimeType: string; base64: string }[] };
   const received: Payload[] = [];
   const sidecar = createServer(async (req, res) => {
+    if (req.url === "/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ internalAuthConfigured: true, defaultModel: "text", models: [
+        { id: "text", provider: "deepseek", available: true, vision: false },
+      ] }));
+      return;
+    }
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     received.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
@@ -156,7 +163,7 @@ async function verifyPaperAnalysis(base: string, cardId: string, token: string, 
   process.env.LLMCLIENT_AUTOSTART = "false";
   process.env.LLMCLIENT_URL = `http://127.0.0.1:${address.port}`;
   const provider = await db.run(
-    "INSERT INTO ai_providers (user_id, name, provider_type, base_url, api_key, models, is_system, is_active, sort_order) VALUES (1, '原卷测试', 'deepseek', '', '', ?, 1, 1, -100)",
+    "INSERT INTO ai_providers (user_id, name, provider_type, base_url, api_key, models, is_system, is_active, sort_order) VALUES (1, '原卷测试', 'openai', '', 'paper-system-fixture', ?, 1, 0, -100)",
     JSON.stringify(["text"])
   );
   const paperPath = `/api/cards/${cardId}/paper`;
@@ -205,16 +212,16 @@ async function verifyPaperAnalysis(base: string, cardId: string, token: string, 
       images.push(await sharp({ create: { width: 30, height: 20, channels: 3, background: { r: n * 20, g: 30, b: 60 } } }).png().toBuffer());
     }
     await upload(images, "png", false);
-    await db.run("UPDATE ai_providers SET provider_type = 'openai', models = ? WHERE id = ?",
-      JSON.stringify(["gpt-4o"]), provider.lastInsertRowid);
+    await db.run("UPDATE ai_providers SET is_active = 1, models = ? WHERE id = ?",
+      JSON.stringify(["campus-custom-model"]), provider.lastInsertRowid);
     const direct = await analyze();
     const actual = received.at(-1)?.files ?? [];
     const originals = [sixPages, shortPage, ...images.map((_, i) => readFileSync(path.join(dir, `original-${i + 3}.jpg`)))];
-    ok(direct.status === 200 && actual.length === originals.length &&
+    ok(direct.status === 200 && received.at(-1)?.model === "campus-custom-model" &&
+      received.at(-1)?.providerOverride?.api_key === "paper-system-fixture" && actual.length === originals.length &&
       originals.every((file, i) => actual[i].base64 === file.toString("base64") && actual[i].mimeType === (i < 2 ? "application/pdf" : "image/jpeg")),
-      "直传按数字页序提交两份独立 PDF 和第 3 至 10 页图片，每页仅发送一次");
-    await db.run("UPDATE ai_providers SET provider_type = 'deepseek', models = ? WHERE id = ?",
-      JSON.stringify(["text"]), provider.lastInsertRowid);
+      "管理员自定义模型直接接收两份独立 PDF 和第 3 至 10 页图片，每页仅发送一次");
+    await db.run("UPDATE ai_providers SET is_active = 0 WHERE id = ?", provider.lastInsertRowid);
 
     await upload([shortPage], "pdf");
     const single = await analyze();
@@ -373,12 +380,17 @@ async function verifyAnswerKeyAi(base: string, examId: number, token: string, pn
         admin.id, "个人视觉模型", "openai", "vision-fixture-key", JSON.stringify(["text", { id: "qwen2.5-vl" }])),
     ]);
     try {
-      const personal = await retry(1);
+      const system = await retry(1);
       const request = requests.at(-1);
-      ok(personal.status === 200 && personal.body.engine === "ai-vision" &&
-        request?.providerId === providers[1].lastInsertRowid &&
-        request.model === "qwen2.5-vl" && request.providerOverride?.api_key === "vision-fixture-key",
-      "系统只有文本模型时，图片选用当前用户配置中的视觉型号");
+      ok(system.status === 200 && system.body.engine === "ai-vision" &&
+        request?.providerId === providers[0].lastInsertRowid &&
+        request.model === "deepseek-chat" && request.providerOverride?.api_key === "text-fixture-key",
+      "图片使用管理员系统模型，不通过名称猜测视觉能力，也不使用个人 API");
+      await db.run("UPDATE ai_providers SET is_active = 0 WHERE id = ?", providers[0].lastInsertRowid);
+      const builtin = await retry(1);
+      ok(builtin.status === 200 && requests.at(-1)?.providerId === 0 &&
+        requests.at(-1)?.model === "gemini-3.1-flash-lite" && !requests.at(-1)?.providerOverride,
+      "系统服务商停用后使用内置视觉模型，不回落到个人 API");
     } finally {
       for (const provider of providers) await db.run("DELETE FROM ai_providers WHERE id = ?", provider.lastInsertRowid);
     }

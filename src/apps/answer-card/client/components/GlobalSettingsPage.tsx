@@ -349,7 +349,7 @@ export function GlobalSettingsPage({ onBack }: Props) {
       {/* v1.9.4: AI 系统配置段 */}
       <div className="flex flex-col gap-3 border-t border-border-subtle pt-5">
         <div className="flex items-center justify-between">
-          <div className="text-sm font-semibold text-foreground">AI 系统配置（所有账号共用）</div>
+          <div className="text-sm font-semibold text-foreground">AI 系统配置</div>
           <Button variant="primary" size="sm" onClick={() => openAiEditor()}>＋ 新增系统服务商</Button>
         </div>
         <p className="text-xs text-muted-foreground">

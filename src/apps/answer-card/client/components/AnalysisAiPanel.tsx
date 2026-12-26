@@ -97,7 +97,7 @@ function AnalysisAiPanelContent({ examId, groupId, classId = "" }: Props) {
       const nextStatus = await fetchJson<AiAnalysisStatus>("/api/analysis/ai/status");
       setStatus(nextStatus);
 
-      // Select provider: prefer first user provider, else built-in
+      // Prefer the first enabled administrator-configured provider.
       if (nextStatus.providers && nextStatus.providers.length > 0) {
         setSelectedProviderId(nextStatus.providers[0].id);
         const firstProviderModels = nextStatus.providers[0].models;
@@ -175,9 +175,8 @@ function AnalysisAiPanelContent({ examId, groupId, classId = "" }: Props) {
     setGenerating(true);
     setError("");
     try {
-      const body: Record<string, unknown> = { model: selectedModel || undefined };
+      const body: Record<string, unknown> = { model: selectedModel || undefined, providerId: selectedProviderId };
       if (classId !== "") body.classId = Number(classId);
-      if (selectedProviderId > 0) body.providerId = selectedProviderId;
       const endpoint = groupId
         ? `/api/exam-groups/${groupId}/ai-analysis`
         : `/api/analysis/exams/${examId}/ai-analysis`;

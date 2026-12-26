@@ -48,7 +48,6 @@ import { finalizeAiRun } from "../../../../server/services/aiTelemetry";
 // 安全（R11）：AI 计费与并发配额（占位与判定原子完成）；安全（R25）：对外错误摘要脱敏
 import { AiQuotaError, reserveAiCall } from "../../../../server/services/aiQuota";
 import { sanitizeOpsMessage } from "../../../../server/lib/opsErrorMessage";
-import { isVisionProvider } from "../llm-capabilities";
 import { buildObjectiveContext } from "../objective-context";
 
 function decodeMultipartFilename(name: string): string {
@@ -542,7 +541,7 @@ export function paperRoutes(): Router {
       const provider = await getKnowledgePointProvider(db, req.user?.id);
 
       if (!provider) {
-        res.status(400).json({ error: "AI_NOT_CONFIGURED", message: "未配置可用 AI 服务。请配置系统/个人 AI 服务商，或在 llmclient.env 中填写可用模型 Key" });
+        res.status(400).json({ error: "AI_NOT_CONFIGURED", message: "未配置可用 AI 服务，请联系管理员在全局设置中配置" });
         return;
       }
 
@@ -559,7 +558,7 @@ export function paperRoutes(): Router {
       // 2. 判断提供商类型 → 选择分析模式
       const range = questionRange || "全部";
       const notes = extraNotes || "";
-      const isMultimodal = isVisionProvider(provider.providerType, provider.model);
+      const isMultimodal = provider.supportsVision;
 
       // 3. 获取答题卡科目
       const cardRow = await db.get("SELECT subject_label FROM answer_cards WHERE id = ?", cardId);

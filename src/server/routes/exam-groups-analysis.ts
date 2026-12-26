@@ -8,7 +8,7 @@ import { competitionRank } from "../../shared/ranking";
 import { AnalysisRepository } from "../repositories/AnalysisRepository";
 import { getAnalysisThresholds } from "../services/analysisConfig";
 import { enqueueAiAnalysisJob, getLatestAiAnalysisJob, reserveAiAnalysisJob } from "../services/aiAnalysisJobs";
-import { getSystemAiProvider, toSystemAiProviderOverride } from "../services/systemAiProviders";
+import { resolveAnalysisProvider } from "../services/systemAiProviders";
 import type { AiJobCreateResponse } from "../../shared/types";
 import { EXAM_NOT_SOFT_DELETED_SQL, GROUP_MEMBER_NOT_SOFT_DELETED_SQL, makeGroupViewPermissionGate } from "../../apps/answer-card/server/middleware";
 import {
@@ -220,36 +220,18 @@ router.post("/ai-analysis", requireReadableGroup, async (req: Request, res: Resp
       res.status(400).json({ message: "无效的大考 ID" });
       return;
     }
-    const hasProviderSelection = req.body && Object.prototype.hasOwnProperty.call(req.body, "providerId");
-    const requestedProviderId = hasProviderSelection ? Number(req.body.providerId) : undefined;
-    if (requestedProviderId !== undefined && (!Number.isInteger(requestedProviderId) || requestedProviderId < 0)) {
-      res.status(409).json({ message: "AI provider is unavailable; choose another provider" });
-      return;
-    }
-    const selectedProvider = requestedProviderId === 0
-      ? null
-      : await getSystemAiProvider(requestedProviderId);
-    if (requestedProviderId !== undefined && requestedProviderId > 0 && !selectedProvider) {
-      res.status(409).json({ message: "AI provider is unavailable or disabled; choose another provider" });
-      return;
-    }
-    const defaultProvider = requestedProviderId === undefined
-      ? await getSystemAiProvider()
-      : selectedProvider;
-    const providerOverride = defaultProvider
-      ? toSystemAiProviderOverride(defaultProvider)
-      : undefined;
+    const { model, providerOverride } = await resolveAnalysisProvider(req.body);
     // 安全（R11 + PR #312 CR9）：与单场考试分析同源的配额闸门，判定与任务行写入在同一临界区内；
     // AiQuotaError 经 next(error) 渲染为 429 + Retry-After，超限时不落任务行。
     const jobId = await reserveAiAnalysisJob({
       groupId,
-      model: typeof req.body?.model === "string" ? req.body.model : undefined,
+      model,
       providerOverride,
       createdBy: req.user?.id ?? null,
     });
     enqueueAiAnalysisJob(jobId, {
       groupId,
-      model: typeof req.body?.model === "string" ? req.body.model : undefined,
+      model,
       providerOverride,
     }).catch((err) => console.error(`[AiJob] #${jobId} failed:`, err));
     res.status(202).json({ jobId, status: "queued" } satisfies AiJobCreateResponse);

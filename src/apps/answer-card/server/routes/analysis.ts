@@ -16,7 +16,7 @@ import { enqueueAiAnalysisJob, getAiAnalysisJobWithCreator, getLatestAiAnalysisJ
 import { suggestForCard } from "../../../../server/services/knowledgeSuggester";
 import { ApiError } from "../../../../server/api-error";
 import { numberArray, optionalPositiveNumber } from "../helpers";
-import { requireExamAccess, getVisibleExamIds, validateExamIdsAccess, makeViewPermissionGate, filterExamIdsByViewPermission } from "../middleware";
+import { requireExamAccess, getVisibleExamIds, validateExamIdsAccess, makeViewPermissionGate, filterExamIdsByViewPermission, isExamSoftDeleted } from "../middleware";
 import { requirePermission, authMiddleware } from "../../../../server/middleware/auth";
 import { PERMISSIONS } from "../../../../server/auth/permissions";
 import { ScoreRepository } from "../../../../server/repositories/ScoreRepository";
@@ -25,14 +25,9 @@ import {
   getAnalysisThresholds, validateThresholdsInput, invalidateAnalysisThresholdsCache,
   ANALYSIS_SETTING_KEYS, DEFAULT_ANALYSIS_THRESHOLDS
 } from "../../../../server/services/analysisConfig";
-import { fetchLlmClient } from "../llm-client";
 import { CreateExamGroupSchema, validateBody } from "../validation";
-import {
-  getSystemAiProvider,
-  listSystemAiProviders,
-  toSystemAiProviderConfig,
-  toSystemAiProviderOverride,
-} from "../../../../server/services/systemAiProviders";
+import { resolveAnalysisProvider } from "../../../../server/services/systemAiProviders";
+import { getAiAnalysisStatus } from "../../../../server/services/aiAnalysisStatus";
 import type {
   AiJobCreateResponse, AiJobPollResponse, BorderlineLineKind, BorderlineResponse, ClassKnowledgeResponse,
   ComparableResponse, CrossExamTotalRequest, KnowledgeSuggestResponse, ScoreTrendPoint, StudentTrendPoint,
@@ -628,66 +623,10 @@ router.get("/exams/:examId/class-comparison", requireExamAccess, requireViewChar
 
 // ── AI ──────────────────────────────────────────────────
 
-router.get("/ai/status", async (req, res) => {
+router.get("/ai/status", async (_req, res, next) => {
   try {
-    const response = await fetchLlmClient("/health", { method: "GET" }, 2_500);
-    const healthOk = response.ok;
-    let llmStatus: {
-      ok?: boolean;
-      dbExists?: boolean;
-      defaultModel?: string;
-      /** 安全审计（P1）：llmclient 是否已配置 LLMCLIENT_INTERNAL_API_KEY（未配置则受保护端点全部 503） */
-      internalAuthConfigured?: boolean;
-      models?: Array<{ id: string; provider: string; label: string; available: boolean; thinking?: boolean }>;
-    } = {};
-    if (healthOk) {
-      llmStatus = await response.json() as any;
-    }
-
-    const systemProviders = await listSystemAiProviders();
-
-    const configuredModels = llmStatus.models ?? [];
-    const hasAvailableModel = configuredModels.some((model) => model.available);
-    const hasSystemProvider = systemProviders.length > 0;
-    // 内部密钥未配置时，走内置 llmclient 的请求必然 503 → 仅在用户自配服务商时视为可用
-    const internalAuthOk = llmStatus.internalAuthConfigured !== false;
-
-    res.json({
-      available: Boolean(healthOk && llmStatus.dbExists && internalAuthOk && (hasAvailableModel || hasSystemProvider)),
-      reason: !healthOk
-        ? `LLM service returned ${response.status}`
-        : !llmStatus.dbExists
-          ? "LLM service is running, but Project-X database was not found."
-          : !hasAvailableModel && !hasSystemProvider
-            ? "LLM service is running, but no provider API key is configured."
-            : !internalAuthOk
-              ? "LLMCLIENT_INTERNAL_API_KEY 未配置：llmclient 拒绝未鉴权请求，请按 llmclient/.env.example 配置后重启。"
-              : undefined,
-      defaultModel: llmStatus.defaultModel ?? (systemProviders[0]?.models?.[0] ?? (hasSystemProvider ? "auto" : null)),
-      models: configuredModels,
-      providers: systemProviders.map(toSystemAiProviderConfig)
-    });
-  } catch (error) {
-    try {
-      const systemProviders = await listSystemAiProviders();
-
-      res.json({
-        available: false,
-        reason: "LLM service is not reachable.",
-        defaultModel: null,
-        models: [],
-        providers: systemProviders.map(toSystemAiProviderConfig)
-      });
-    } catch {
-      res.json({
-        available: false,
-        reason: error instanceof Error ? error.message : "LLM service is not reachable.",
-        defaultModel: null,
-        models: [],
-        providers: []
-      });
-    }
-  }
+    res.json(await getAiAnalysisStatus());
+  } catch (error) { next(error); }
 });
 
 router.get("/exams/:examId/ai-analysis", requireExamAccess, async (req, res, next) => {
@@ -727,25 +666,7 @@ router.post("/exams/:examId/ai-analysis", requireExamAccess, async (req, res, ne
       return;
     }
 
-    const hasProviderSelection = req.body && Object.prototype.hasOwnProperty.call(req.body, "providerId");
-    const requestedProviderId = hasProviderSelection ? Number(req.body.providerId) : undefined;
-    if (requestedProviderId !== undefined && (!Number.isInteger(requestedProviderId) || requestedProviderId < 0)) {
-      res.status(409).json({ code: ApiError.INVALID_VALUE, message: "AI provider is unavailable; choose another provider" });
-      return;
-    }
-    const selectedProvider = requestedProviderId === 0
-      ? null
-      : await getSystemAiProvider(requestedProviderId);
-    if (requestedProviderId !== undefined && requestedProviderId > 0 && !selectedProvider) {
-      res.status(409).json({ code: ApiError.INVALID_VALUE, message: "AI provider is unavailable or disabled; choose another provider" });
-      return;
-    }
-    const defaultProvider = requestedProviderId === undefined
-      ? await getSystemAiProvider()
-      : selectedProvider;
-    const providerOverride = defaultProvider
-      ? toSystemAiProviderOverride(defaultProvider)
-      : undefined;
+    const { model, providerOverride } = await resolveAnalysisProvider(req.body);
     // 安全（R11 + PR #312 CR9）：配额判定与任务行写入必须落在同一个临界区里。
     // 分成「先查配额、再建任务」两步时，一波并发请求读到的是同一份旧账本，
     // 上限 8 的名额能放进 11 个任务。超限时事务回滚、不落任务行，抛出的 AiQuotaError
@@ -753,11 +674,11 @@ router.post("/exams/:examId/ai-analysis", requireExamAccess, async (req, res, ne
     const jobId = await reserveAiAnalysisJob({
       examId,
       classId,
-      model: typeof req.body?.model === "string" ? req.body.model : undefined,
+      model,
       providerOverride,
       createdBy: req.user?.id ?? null,
     });
-    enqueueAiAnalysisJob(jobId, { examId, classId, model: typeof req.body?.model === "string" ? req.body.model : undefined, providerOverride })
+    enqueueAiAnalysisJob(jobId, { examId, classId, model, providerOverride })
       .catch((err) => console.error(`[AiJob] #${jobId} failed:`, err));
     res.status(202).json({ jobId, status: "queued" } satisfies AiJobCreateResponse);
   } catch (error) {
@@ -778,10 +699,10 @@ router.get("/ai-analysis/jobs/:jobId", authMiddleware, async (req, res, next) =>
       res.status(404).json({ message: "任务不存在" });
       return;
     }
-    const { job, createdBy } = entry;
+    const { job } = entry;
     // 匿名开发模式（未强制鉴权且无 token）维持向后兼容放行；
-    // 其余用户按创建者 / 考试可见性二次校验，杜绝按自增 ID 遍历他人任务（IDOR）。
-    if (req.user && !(await canAccessAiJobContext(req.user, createdBy, job))) {
+    // 其余用户按当前考试可见范围二次校验，防止越权读取任务。
+    if (req.user && !(await canAccessAiJobContext(req.user, job))) {
       res.status(403).json({ message: "权限不足：无权访问该任务" });
       return;
     }
@@ -792,21 +713,19 @@ router.get("/ai-analysis/jobs/:jobId", authMiddleware, async (req, res, next) =>
 });
 
 /**
- * 轮询接口的 IDOR 防护辅助：管理员 / 任务创建者放行；
- * 其余按任务引用的考试（requireExamAccess 语义）或考试组（requireReadableGroup 语义）重新校验。
+ * 轮询时重新校验当前考试范围，创建任务不会授予永久读取权限。
+ * AI 可使用范围内的统计，不继承图表页面的 can_view_charts 门。
  */
 async function canAccessAiJobContext(
   user: NonNullable<express.Request["user"]>,
-  createdBy: number | null,
   job: AiJobPollResponse
 ): Promise<boolean> {
   if (user.role_name === "admin") return true;
-  if (createdBy != null && createdBy === user.id) return true;
-
   if (job.examId != null) {
+    if (await isExamSoftDeleted(job.examId)) return false;
     if (user.role_name === "student") {
-      // 学生只能轮询自己参加过的考试对应的任务
-      return await new ScoreRepository().hasScore(user.id, job.examId);
+      const scores = new ScoreRepository();
+      return await scores.hasScore(user.id, job.examId) && await scores.isExamScorePublished(job.examId);
     }
     const visibleIds = await getVisibleExamIds(user);
     return visibleIds === null || visibleIds.includes(job.examId);
