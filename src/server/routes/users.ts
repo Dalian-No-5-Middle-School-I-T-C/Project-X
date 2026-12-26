@@ -372,12 +372,14 @@ async function assertRosterWriteScope(req: Request, sourceClassId: number, targe
     }
     const isGradeLeader = user.teacher_role === TEACHER_ROLES.GRADE_LEADER;
     if (!isGradeLeader) {
-      const scoped = user.teacher_role === TEACHER_ROLES.HEAD_TEACHER || user.teacher_role === TEACHER_ROLES.SUBJECT_TEACHER;
-      if (!scoped || !await classRepo.isSourceClassHead(user.id, sourceClassId, user.teacher_role ?? null)) {
+      // 班主任资格以 per-class teacher_classes 关系为准；全局 teacher_role 只用于旧数据兼容，
+      // 不能因为未配置细分角色就否定已明确写上的源班班主任关系。
+      if (!await classRepo.isSourceClassHead(user.id, sourceClassId, user.teacher_role ?? null)) {
         throw Object.assign(new Error("权限不足：批量调班或移出只能由管理员、源班班主任或学年主任操作"), { status: 403 });
       }
       const accessible = await getAccessibleClassIds(user);
-      if (accessible === null || !accessible.includes(sourceClassId) || (targetClassId !== null && !accessible.includes(targetClassId))) {
+      if (accessible !== null
+        && (!accessible.includes(sourceClassId) || (targetClassId !== null && !accessible.includes(targetClassId)))) {
         throw Object.assign(new Error("权限不足：源班级与目标班级都必须在你任教或担任班主任的范围内"), { status: 403 });
       }
     }
@@ -410,11 +412,6 @@ router.post("/classes/:sourceClassId/students/batch-move", async (req: Request, 
     }
     const studentIds = parseStudentIds(req.body?.studentIds);
     await assertRosterWriteScope(req, sourceClassId, targetClassId);
-    for (const studentId of studentIds) {
-      if (!await hasClassViewPermission(req.user, sourceClassId, "can_view_students", { enforceMatrix: true })) {
-        throw Object.assign(new Error(`权限不足：不能操作学生 ${studentId} 所在班级`), { status: 403 });
-      }
-    }
     const source = await classRepo.findClassById(sourceClassId);
     const target = await classRepo.findClassById(targetClassId);
     if (!source || !target) throw Object.assign(new Error("源班级或目标班级不存在"), { status: 400 });
@@ -436,11 +433,6 @@ router.post("/classes/:sourceClassId/students/batch-remove", async (req: Request
     }
     const studentIds = parseStudentIds(req.body?.studentIds);
     await assertRosterWriteScope(req, sourceClassId, null);
-    for (const studentId of studentIds) {
-      if (!await hasClassViewPermission(req.user, sourceClassId, "can_view_students", { enforceMatrix: true })) {
-        throw Object.assign(new Error(`权限不足：不能操作学生 ${studentId} 所在班级`), { status: 403 });
-      }
-    }
     if (!await classRepo.findClassById(sourceClassId)) throw Object.assign(new Error("源班级不存在"), { status: 400 });
     await validateRosterStudents(sourceClassId, studentIds);
     await classRepo.batchRemoveStudents(sourceClassId, studentIds);

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Power, RefreshCw, TrendingUp } from "lucide-react";
 import { fetchJson } from "../auth/api";
 import { useAuth } from "../auth/AuthContext";
@@ -48,6 +48,8 @@ export function GradeLadder() {
   const [selectedGroupId, setSelectedGroupId] = useState<number | null>(null);
   const [crossMode, setCrossMode] = useState<"week" | "selected" | "group">("week");
   const [selectedCrossExamIds, setSelectedCrossExamIds] = useState<number[]>([]);
+  const ladderRequestRef = useRef(0);
+  const ladderAbortRef = useRef<AbortController | null>(null);
 
   // 天梯开关
   const [ladderEnabled, setLadderEnabled] = useState<boolean | null>(null);
@@ -71,9 +73,13 @@ export function GradeLadder() {
   const loadExams = useCallback(async () => {
     try {
       const list = await fetchJson<ExamFilterItem[]>("/api/exams");
-      setExams(Array.isArray(list) ? list : []);
+      const available = Array.isArray(list) ? list : [];
+      setExams(available);
+      const availableIds = new Set(available.map((exam) => exam.id));
+      setSelectedCrossExamIds((previous) => previous.filter((id) => availableIds.has(id)));
     } catch {
       setExams([]);
+      setSelectedCrossExamIds([]);
     }
   }, []);
 
@@ -95,13 +101,29 @@ export function GradeLadder() {
     if (!ladderEnabled) return;
     let active = true;
     void fetchJson<{ exams: Pick<ExamFilterItem, "id" | "name" | "subject">[]; groups: Pick<ExamGroupFilterItem, "id" | "name">[] }>("/api/ladder/options")
-      .then(options => { if (active) { setExams(options.exams); setGroups(options.groups); } })
-      .catch(err => { if (active) { setExams([]); setGroups([]); setError(err instanceof Error ? err.message : "加载天梯范围失败"); } });
+      .then(options => {
+        if (!active) return;
+        setExams(options.exams);
+        setGroups(options.groups);
+        const availableIds = new Set(options.exams.map((exam) => exam.id));
+        setSelectedCrossExamIds((previous) => previous.filter((id) => availableIds.has(id)));
+      })
+      .catch(err => {
+        if (!active) return;
+        setExams([]);
+        setGroups([]);
+        setSelectedCrossExamIds([]);
+        setError(err instanceof Error ? err.message : "加载天梯范围失败");
+      });
     return () => { active = false; };
   }, [loadExams, loadGroups, user?.role_name, ladderEnabled]);
 
   // 加载天梯数据
   const loadLadder = useCallback(async () => {
+    const request = ++ladderRequestRef.current;
+    ladderAbortRef.current?.abort();
+    const controller = new AbortController();
+    ladderAbortRef.current = controller;
     setBusy(true);
     setError("");
     try {
@@ -119,21 +141,30 @@ export function GradeLadder() {
         url = `/api/ladder/cross-exam?mode=${crossMode}`
           + (crossMode === "selected" ? `&examIds=${selectedCrossExamIds.join(",")}` : "");
       } else {
-        setBusy(false);
         return;
       }
-      const resp = await fetchJson<LadderResponse>(url);
+      const resp = await fetchJson<LadderResponse>(url, { signal: controller.signal });
+      if (request !== ladderRequestRef.current) return;
       setData(resp);
     } catch (err) {
+      if (request !== ladderRequestRef.current || controller.signal.aborted) return;
       const msg = err instanceof Error ? err.message : "加载天梯数据失败";
       // 如果是天梯关闭的 403，后端已返回 message
       notify.error(msg);
       setError(msg);
       setData(null);
     } finally {
-      setBusy(false);
+      if (request === ladderRequestRef.current) {
+        setBusy(false);
+        if (ladderAbortRef.current === controller) ladderAbortRef.current = null;
+      }
     }
   }, [scope, selectedExamId, selectedGroupId, crossMode, selectedCrossExamIds]);
+
+  useEffect(() => () => {
+    ladderRequestRef.current += 1;
+    ladderAbortRef.current?.abort();
+  }, []);
 
   useEffect(() => {
     if (ladderEnabled || isAdmin) {

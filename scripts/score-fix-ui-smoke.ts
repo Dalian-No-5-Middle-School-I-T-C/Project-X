@@ -187,7 +187,7 @@ async function chooseOption(trigger: HTMLElement, label: string) {
 
 let host: HTMLDivElement | null = null;
 let root: ReturnType<typeof createRoot> | null = null;
-async function mount() {
+async function mount(mode: "batch" | "score" = "batch") {
   if (root) act(() => root!.unmount());
   if (host) host.remove();
   host = document.createElement("div");
@@ -198,11 +198,11 @@ async function mount() {
     currentRoot.render(createElement(ScoreFixPage, { examId: 1, examName: "批量改分验证", subject: "数学", onBack: () => {} }));
   });
   await settle();
-  await act(async () => { buttonByText("批量送分 / 加分").click(); });
+  await act(async () => { buttonByText(mode === "batch" ? "批量送分 / 加分" : "个别改分").click(); });
   await settle();
 }
-async function searchStudents() {
-  await typeInto(inputByLabel("搜索批量改分学生"), "学生");
+async function searchStudents(inputLabel = "搜索批量改分学生") {
+  await typeInto(inputByLabel(inputLabel), "学生");
   await act(async () => { buttonByText("搜索").click(); });
   await settle();
 }
@@ -356,6 +356,22 @@ try {
   await settle(40);
   ok(!document.body.textContent?.includes("目标分非法"), "0.667 + 0.333 = 1 在 1/3 步进下合法");
   ok(!buttonByText("提交批量修改").disabled, "合法 1 分允许提交");
+
+  // 学生明细请求晚到不能把已经切换到另一名学生的界面改回旧学生。
+  console.log("\n── 学生明细请求代次");
+  await mount("score");
+  await searchStudents("搜索学生");
+  let releaseStudentA!: () => void;
+  delayed.set(1, new Promise<void>((resolve) => { releaseStudentA = resolve; }));
+  await act(async () => { buttonByText("学生甲").click(); });
+  await settle();
+  await act(async () => { buttonByText("学生乙").click(); });
+  await settle(30);
+  await act(async () => { releaseStudentA(); });
+  await settle(40);
+  const selectedDetail = document.body.textContent ?? "";
+  ok(selectedDetail.includes("学生乙") && selectedDetail.includes("S002"),
+    "较早发出的学生甲明细晚到时不会覆盖已选择的学生乙");
 } finally {
   if (root) act(() => root!.unmount());
   if (host) host.remove();

@@ -802,6 +802,17 @@ section("18. 版面指纹 —— 普通主观题只改满分不换指纹，分�
     layoutFingerprint(gridCard(10, true)) !== layoutFingerprint(gridCard(12, true)));
   check("增删分数格会触发版式变化",
     layoutFingerprint(gridCard(10, true)) !== layoutFingerprint(gridCard(10, false)));
+  const optionCard = (optionCount: number) => {
+    const card = createDefaultCard("layout-version-options");
+    card.bodyBlocks = [{
+      id: "option-block", type: "objective", title: "选择题", questionStart: 1, questionCount: 1,
+      mode: "multiple", optionCount, scorePerQuestion: 5, answerKey: { 1: ["A"] }, density: "normal",
+    }];
+    return card;
+  };
+  check("客观题选项数发生变化会同时触发版式与判分版本变化",
+    layoutFingerprint(optionCard(4)) !== layoutFingerprint(optionCard(6))
+      && gradingVersion(optionCard(4)) !== gradingVersion(optionCard(6)));
 }
 
 async function runValidate(

@@ -179,10 +179,26 @@ try {
   assert.ok(host.textContent?.includes("分数已保存，但排名/赋分重算失败：排名任务超时"),
     `重算警告应保留（最近提交=${JSON.stringify(votes.at(-1))}，页面=${host.textContent}）`);
   assert.ok(host.textContent?.includes("已全部批完"), `自动续领状态可以单独更新（${host.textContent}）`);
-  const closeWarning = host.querySelector<HTMLButtonElement>('button[aria-label="关闭重算警告"]');
+  const closeWarning = host.querySelector<HTMLButtonElement>('button[aria-label="关闭提交警告"]');
   assert.ok(closeWarning);
   await act(() => closeWarning.click());
   assert.ok(!host.textContent?.includes("分数已保存，但排名/赋分重算失败：排名任务超时"), "重算警告保留到教师显式关闭");
+  queueDrained = false;
+  submitResult = {
+    ok: true, rankingsRecalculated: true, assignedScoresRecalculated: true,
+    disputed: true, disputeReason: "双评分差超过阈值",
+  };
+  session = { currentIndex: 0, positionJson: { cropId: "crop" }, draftScores: { crop: 4 } };
+  await mount("dispute-warning");
+  await click("保存并下一份");
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+  assert.ok(host.textContent?.includes("该卷已标记为争议：双评分差超过阈值"),
+    "最后一卷进入争议后，自动续领不能覆盖提交结果");
+  assert.ok(host.textContent?.includes("已全部批完"), "争议提交后仍可独立显示续领状态");
+  const closeDispute = host.querySelector<HTMLButtonElement>('button[aria-label="关闭提交警告"]');
+  assert.ok(closeDispute);
+  await act(() => closeDispute.click());
+  assert.ok(!host.textContent?.includes("该卷已标记为争议：双评分差超过阈值"));
   console.log("GradePanel: explicit zeros, Enter guard and draft restore passed");
   console.log("ScorePad: exact full marks 0.25, 5.5, 5.25, 25.5 and 25.25, permitted partial marks and digit previews passed");
 } finally {

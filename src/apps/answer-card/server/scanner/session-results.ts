@@ -153,7 +153,9 @@ export function legacySessionBlockReason(opts: {
 export type SavedSessionGrade = {
   groupId: string;
   result: CombinedStudentResult & { gradingVersion?: string };
-  scores: Pick<CombinedStudentResult, "objectiveScore" | "subjectiveScore" | "totalScore">;
+  scores: Pick<CombinedStudentResult,
+    "objectiveScore" | "subjectiveScore" | "totalScore" |
+    "objectiveMaxScore" | "subjectiveMaxScore" | "totalMaxScore">;
 };
 
 function matchesSavedPaper(prior: SavedSessionGrade["result"], computed: CombinedStudentResult, version: string): boolean {

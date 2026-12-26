@@ -226,6 +226,23 @@ try {
     "SELECT total_score FROM student_scores WHERE exam_id=? AND student_id=?",
     reviewExam, reviewStudent.id,
   ))!.total_score), 12, "重判落库总分与逐题主观分保持一致");
+  const reviewReadback = await request(`/sessions/${reviewSession}/results`);
+  assert.equal(reviewReadback.status, 200, await reviewReadback.clone().text());
+  const reviewBatch = (await reviewReadback.json()).results[0];
+  assert.deepEqual(
+    [reviewBatch.totalScore, reviewBatch.maxScore, reviewBatch.objectiveMaxScore, reviewBatch.subjectiveMaxScore],
+    [12, 15, 5, 10],
+    "已保存回执回读同时保留正式总分和包含网阅主观题的各级满分",
+  );
+  // 版式在扫描完成后发生变化时，即使页数和二维码仍吻合，也不能把旧识别按新卡保存。
+  const layoutGuardSession = await upload("91005", ["A"]);
+  await db.run("UPDATE twain_scan_sessions SET layout_fingerprint=? WHERE id=?", "0".repeat(24), layoutGuardSession);
+  const layoutGuard = await request(`/sessions/${layoutGuardSession}/complete`, json({ cardVersion: info.version }));
+  assert.equal(layoutGuard.status, 409, await layoutGuard.clone().text());
+  assert.equal(await db.get(
+    "SELECT id FROM student_scores WHERE exam_id=? AND student_id=(SELECT id FROM users WHERE student_number='91005')",
+    reviewExam,
+  ), null, "版式变化被拒后不得写入正式成绩");
   const stale = structuredClone(card);
   const objective = stale.bodyBlocks.find(b => b.type === "objective")!;
   objective.answerKey = { 1: ["C"] };

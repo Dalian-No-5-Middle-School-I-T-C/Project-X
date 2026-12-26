@@ -271,6 +271,35 @@ async function main(): Promise<void> {
     check(JSON.stringify(page(3, 4)) === JSON.stringify(page(5, 4)) && JSON.stringify(page(3, 4)) !== JSON.stringify(page(3, 6)),
       "单页版式忽略主观题满分变化，保留坐标变化");
 
+    section("小数题号标准答案编辑");
+    const decimalCardId = "decimal-answer-card";
+    db.prepare("INSERT INTO answer_cards (id, title, subject, subject_label) VALUES (?, ?, ?, ?)")
+      .run(decimalCardId, "小数题号答案卡", "shuxue", "数学");
+    db.prepare(
+      `INSERT INTO objective_blocks
+       (id, card_id, sort_order, title, question_start, question_count, option_count, mode, score_per_question)
+       VALUES (?, ?, 0, '选择题', 13, 1, 4, 'multiple', 5)`
+    ).run("obj-decimal-answer", decimalCardId);
+    db.prepare(
+      `INSERT INTO objective_questions
+       (block_id, question_number, sort_order, mode, option_count, score, scoring_rule_json)
+       VALUES (?, 13.1, 0, 'single', 4, 5, NULL)`
+    ).run("obj-decimal-answer");
+    db.prepare("INSERT INTO objective_answer_keys (block_id, question_number, correct_options) VALUES (?, 13.1, ?)")
+      .run("obj-decimal-answer", JSON.stringify(["A"]));
+    const decimalExam = createExam(decimalCardId, "小数题号答案修改");
+    seedStudentScore(decimalExam, studentA.id, 0, 0);
+    seedQuestionScore({ examId: decimalExam, studentId: studentA.id, questionNumber: 13.1, scoreType: "objective",
+      score: 0, maxScore: 5, selectedOptions: ["B"] });
+    const decimalUpdate = await api(adminToken, `/api/exams/${decimalExam}/answers`, "PUT", { answers: { "13.1": ["B"] } });
+    const decimalAnswers = await api(adminToken, `/api/exams/${decimalExam}/answers`, "GET");
+    const decimalQuestion = decimalAnswers.body.questions.find((question: any) => question.questionNumber === 13.1);
+    const decimalScore = db.prepare(
+      "SELECT score FROM question_scores WHERE exam_id=? AND student_id=? AND question_number='13.1' AND score_type='objective'"
+    ).get(decimalExam, studentA.id) as { score: number } | undefined;
+    check(decimalUpdate.status === 200 && decimalQuestion?.answerKey?.join() === "B" && Number(decimalScore?.score) === 5,
+      "13.1 等小数题号可通过答案管理接口修改并触发成绩重算");
+
     section("历史识别按缺项回退，保留学生明确空选");
     createCard("mixed386");
     const mixed = createExam("mixed386", "混合识别");

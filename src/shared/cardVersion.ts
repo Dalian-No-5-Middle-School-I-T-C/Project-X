@@ -144,6 +144,7 @@ export function canonicalGradingForVersion(card: AnswerCard): Record<string, unk
       questions: objectiveQuestionDefinitions(block).map((question) => ({
         questionNumber: question.questionNumber,
         mode: question.mode,
+        optionCount: question.optionCount,
         score: question.score,
         answerKey: question.answerKey ?? [],
         scoringRule: question.scoringRule ?? null,

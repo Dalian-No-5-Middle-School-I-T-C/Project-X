@@ -179,6 +179,7 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
   const [hits, setHits] = useState<StudentHit[]>([]);
   const [searchMsg, setSearchMsg] = useState("");
   const [student, setStudent] = useState<StudentScore | null>(null);
+  const [loadingSearch, setLoadingSearch] = useState(false);
   const [loadingStudent, setLoadingStudent] = useState(false);
   const [scoreEdits, setScoreEdits] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
@@ -201,6 +202,10 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
   const [loadingBatch, setLoadingBatch] = useState(false);
   /** 每次名单或操作变化都推进序号：在途的旧预览响应一律丢弃。 */
   const batchPreviewSeqRef = useRef(0);
+  const searchRequestRef = useRef(0);
+  const studentRequestRef = useRef(0);
+  const searchAbortRef = useRef<AbortController | null>(null);
+  const studentAbortRef = useRef<AbortController | null>(null);
 
   // Preview
   const [previewPages, setPreviewPages] = useState<Array<{ recordId: number; fileName: string; pageNum: number }>>([]);
@@ -255,6 +260,13 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
     return () => window.removeEventListener("beforeunload", handleBeforeUnload);
   }, [hasUnsavedChanges]);
 
+  useEffect(() => () => {
+    searchRequestRef.current += 1;
+    studentRequestRef.current += 1;
+    searchAbortRef.current?.abort();
+    studentAbortRef.current?.abort();
+  }, []);
+
   useEffect(() => {
     batchPreviewSeqRef.current += 1;
     setBatchPreview(null);
@@ -275,6 +287,7 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
   }
 
   function clearModeDrafts() {
+    cancelScoreRequests();
     setScoreEdits({});
     setAnswerEdits({});
     setBatchSelectedIds([]);
@@ -300,6 +313,7 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
   function handleHeaderBack() {
     guardUnsaved(() => {
       if (fixMode === "score" && student) {
+        cancelScoreRequests();
         setStudent(null);
         setHits([]);
         setSearch("");
@@ -320,6 +334,11 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
   function searchStudent() {
     if (!search.trim()) return;
     const runSearch = async () => {
+      cancelScoreRequests();
+      const request = ++searchRequestRef.current;
+      const controller = new AbortController();
+      searchAbortRef.current = controller;
+      setLoadingSearch(true);
       setSearchMsg("");
       setHits([]);
       setStudent(null);
@@ -328,12 +347,17 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
 
       try {
         const data = await fetchJson<StudentHit[]>(
-          `/api/exams/${examId}/students/search?q=${encodeURIComponent(search.trim())}`
+          `/api/exams/${examId}/students/search?q=${encodeURIComponent(search.trim())}`,
+          { signal: controller.signal },
         );
+        if (request !== searchRequestRef.current) return;
         setHits(data);
         if (data.length === 0) setSearchMsg("未找到该学生，请检查考号或姓名");
       } catch (err) {
+        if (request !== searchRequestRef.current || controller.signal.aborted) return;
         setSearchMsg(err instanceof Error ? err.message : "搜索失败");
+      } finally {
+        if (request === searchRequestRef.current) setLoadingSearch(false);
       }
     };
     if (student) guardUnsaved(() => { void runSearch(); });
@@ -345,23 +369,41 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
   }
 
   async function loadStudent(sid: number, sname: string, snum: string) {
+    searchRequestRef.current += 1;
+    searchAbortRef.current?.abort();
+    studentAbortRef.current?.abort();
+    const request = ++studentRequestRef.current;
+    const controller = new AbortController();
+    studentAbortRef.current = controller;
+    setLoadingSearch(false);
     setLoadingStudent(true);
     setSearchMsg("");
     setScoreEdits({});
     setEnlargeIdx(-1);
     setZoomState(1);
     try {
-      const data = await fetchJson<StudentScore>(`/api/exams/${examId}/student/${sid}/scores`);
+      const data = await fetchJson<StudentScore>(`/api/exams/${examId}/student/${sid}/scores`, { signal: controller.signal });
+      if (request !== studentRequestRef.current) return;
       // Ensure student info matches the hit
       data.student = { id: sid, name: sname, studentNumber: snum };
       setStudent(data);
       setPreviewPages(data.scans);
       setActiveImageId(data.answerBlocks?.[0]?.id ?? "");
     } catch (err) {
+      if (request !== studentRequestRef.current || controller.signal.aborted) return;
       setSearchMsg(err instanceof Error ? err.message : "加载失败");
     } finally {
-      setLoadingStudent(false);
+      if (request === studentRequestRef.current) setLoadingStudent(false);
     }
+  }
+
+  function cancelScoreRequests() {
+    searchRequestRef.current += 1;
+    studentRequestRef.current += 1;
+    searchAbortRef.current?.abort();
+    studentAbortRef.current?.abort();
+    setLoadingSearch(false);
+    setLoadingStudent(false);
   }
 
   function setScoreEdit(qNum: number, scoreType: string, val: string) {
@@ -376,6 +418,8 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
 
   async function saveScoreEdits() {
     if (!student) return;
+    const targetStudent = student;
+    const studentRequest = studentRequestRef.current;
     const updates: Array<{ questionNumber: number; scoreType: string; score: number }> = [];
     for (const [key, draft] of Object.entries(scoreEdits)) {
       const [qNum, scoreType] = key.split("_");
@@ -405,25 +449,33 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
     setSaving(true);
     setSaveState(EMPTY_SAVE_STATE);
     try {
-      await fetchJson(`/api/exams/${examId}/student/${student.student.id}/scores`, {
+      await fetchJson(`/api/exams/${examId}/student/${targetStudent.student.id}/scores`, {
         method: "PUT", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ scores: updates })
       });
+      if (studentRequest !== studentRequestRef.current) return;
+      const controller = new AbortController();
+      studentAbortRef.current = controller;
       let data: StudentScore;
       try {
-        data = await fetchJson<StudentScore>(`/api/exams/${examId}/student/${student.student.id}/scores`);
+        data = await fetchJson<StudentScore>(`/api/exams/${examId}/student/${targetStudent.student.id}/scores`, {
+          signal: controller.signal,
+        });
       } catch (refreshError) {
+        if (studentRequest !== studentRequestRef.current || controller.signal.aborted) return;
         setSaveState({
           status: "error",
           message: `成绩已保存，但界面刷新失败：${refreshError instanceof Error ? refreshError.message : "请稍后重试"}`
         });
         return;
       }
-      data.student = student.student;
+      if (studentRequest !== studentRequestRef.current) return;
+      data.student = targetStudent.student;
       setStudent(data);
       setScoreEdits({});
       setSaveState({ status: "success", message: "保存成功，排名与详情已刷新" });
     } catch (err) {
+      if (studentRequest !== studentRequestRef.current) return;
       setSaveState({ status: "error", message: err instanceof Error ? err.message : "保存失败" });
     } finally {
       setSaving(false);
@@ -822,7 +874,7 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
                   className="h-control-sm pl-9 text-sm"
                 />
               </div>
-              <Button variant="primary" size="sm" icon={<Search />} onClick={searchStudent} loading={loadingStudent}>
+              <Button variant="primary" size="sm" icon={<Search />} onClick={searchStudent} loading={loadingSearch} disabled={loadingSearch}>
                 搜索
               </Button>
             </div>
@@ -1049,7 +1101,7 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
                   className="h-control-sm pl-9 text-sm"
                 />
               </div>
-              <Button variant="primary" size="sm" icon={<Search />} onClick={searchStudent}>搜索</Button>
+              <Button variant="primary" size="sm" icon={<Search />} onClick={searchStudent} loading={loadingSearch} disabled={loadingSearch}>搜索</Button>
               <Button
                 variant="outline"
                 size="sm"

@@ -171,6 +171,7 @@ export function AdminConsolePage({ onBack }: Props) {
   const [softDeleted, setSoftDeleted] = useState<SoftDeletedExam[] | null>(null);
   const [restoreSelected, setRestoreSelected] = useState<Set<number>>(() => new Set());
   const [restoringBatch, setRestoringBatch] = useState(false);
+  const [restoringExamId, setRestoringExamId] = useState<number | null>(null);
   const [build, setBuild] = useState<BuildStatus | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const [msg, setMsg] = useState<{ tone: "success" | "error"; text: string } | null>(null);
@@ -202,7 +203,13 @@ export function AdminConsolePage({ onBack }: Props) {
     setAiUsage(ai);
     setDataQuality(dq);
     setPolicies(pol?.data ?? []);
-    setSoftDeleted(sd?.exams ?? null);
+    const deletedExams = sd?.exams ?? null;
+    setSoftDeleted(deletedExams);
+    setRestoreSelected((previous) => {
+      if (!deletedExams) return new Set();
+      const remaining = new Set(deletedExams.map((exam) => exam.examId));
+      return new Set([...previous].filter((id) => remaining.has(id)));
+    });
     setBuild(bd?.ok ? bd : null);
   }, []);
 
@@ -227,17 +234,27 @@ export function AdminConsolePage({ onBack }: Props) {
   };
 
   const restoreExam = async (examId: number) => {
+    if (restoringBatch || restoringExamId !== null) return;
     setMsg(null);
+    setRestoringExamId(examId);
     try {
       await fetchJson(`/api/admin/console/exams/${examId}/restore`, { method: "POST" });
+      setRestoreSelected((previous) => {
+        const next = new Set(previous);
+        next.delete(examId);
+        return next;
+      });
       setMsg({ tone: "success", text: `考试 #${examId} 已恢复，对师生重新可见` });
       setRefreshTick((t) => t + 1);
     } catch (e: any) {
       setMsg({ tone: "error", text: e?.message || "恢复失败" });
+    } finally {
+      setRestoringExamId(null);
     }
   };
 
   const restoreSelectedExams = async () => {
+    if (restoringBatch || restoringExamId !== null) return;
     const ids = [...restoreSelected];
     if (ids.length === 0) return;
     if (!window.confirm(`确认恢复选中的 ${ids.length} 场考试？恢复后师生重新可见。`)) return;
@@ -245,16 +262,19 @@ export function AdminConsolePage({ onBack }: Props) {
     setMsg(null);
     let restored = 0;
     const failed: number[] = [];
-    for (const examId of ids) {
-      try {
-        await fetchJson(`/api/admin/console/exams/${examId}/restore`, { method: "POST" });
-        restored += 1;
-      } catch {
-        failed.push(examId);
+    try {
+      for (const examId of ids) {
+        try {
+          await fetchJson(`/api/admin/console/exams/${examId}/restore`, { method: "POST" });
+          restored += 1;
+        } catch {
+          failed.push(examId);
+        }
       }
+    } finally {
+      setRestoringBatch(false);
     }
-    setRestoringBatch(false);
-    setRestoreSelected(new Set());
+    setRestoreSelected(new Set(failed));
     setRefreshTick((t) => t + 1);
     setMsg(failed.length
       ? { tone: "error", text: `已恢复 ${restored} 场，失败 ${failed.length} 场：${failed.map((id) => `#${id}`).join("、")}` }
@@ -464,6 +484,7 @@ export function AdminConsolePage({ onBack }: Props) {
               <Button
                 variant="ghost"
                 size="sm"
+                disabled={restoringBatch || restoringExamId !== null}
                 onClick={() => setRestoreSelected(
                   restoreSelected.size === softDeleted.length ? new Set() : new Set(softDeleted.map((item) => item.examId))
                 )}
@@ -473,7 +494,7 @@ export function AdminConsolePage({ onBack }: Props) {
               <Button
                 variant="outline"
                 size="sm"
-                disabled={restoreSelected.size === 0 || restoringBatch}
+                disabled={restoreSelected.size === 0 || restoringBatch || restoringExamId !== null}
                 loading={restoringBatch}
                 onClick={() => void restoreSelectedExams()}
               >
@@ -484,6 +505,7 @@ export function AdminConsolePage({ onBack }: Props) {
               <div key={e.examId} className="flex items-center justify-between gap-3 rounded-md border border-border-subtle bg-secondary px-3 py-2 text-sm">
                 <Checkbox
                   checked={restoreSelected.has(e.examId)}
+                  disabled={restoringBatch || restoringExamId !== null}
                   onCheckedChange={(checked) => setRestoreSelected((prev) => {
                     const next = new Set(prev);
                     if (checked === true) next.add(e.examId);
@@ -498,7 +520,15 @@ export function AdminConsolePage({ onBack }: Props) {
                 </span>
                 <span className="flex items-center gap-3 text-xs text-muted-foreground">
                   {e.deletedAt && <span className="tabular-nums">删除于 {String(e.deletedAt).slice(0, 10)}</span>}
-                  <Button variant="outline" size="sm" onClick={() => void restoreExam(e.examId)}>恢复</Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    loading={restoringExamId === e.examId}
+                    disabled={restoringBatch || restoringExamId !== null}
+                    onClick={() => void restoreExam(e.examId)}
+                  >
+                    恢复
+                  </Button>
                 </span>
               </div>
             ))}

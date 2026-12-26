@@ -773,11 +773,17 @@ router.get("/sessions/:sessionId/saved-scores", async (req, res, next) => {
       }>(`SELECT group_id,pages_json,student_number,student_id FROM scanner_submissions
           WHERE session_id=? AND exam_id=? AND state='saved' AND student_id IS NOT NULL`, sessionId, exam.id);
       const saved = await readSavedGroupScores(db, exam.id, rows);
-      return { cardId: session.card_id, examId: exam.id, scores: rows.filter(r => saved.has(r.group_id)).map(r => ({
-        studentNumber: r.student_number,
-        recordIds: JSON.parse(r.pages_json).map((p: { recordId: string }) => p.recordId),
-        ...saved.get(r.group_id),
-      })) };
+      return { cardId: session.card_id, examId: exam.id, scores: rows.flatMap(r => {
+        const score = saved.get(r.group_id);
+        if (!score) return [];
+        return [{
+          studentNumber: r.student_number,
+          recordIds: JSON.parse(r.pages_json).map((p: { recordId: string }) => p.recordId),
+          totalScore: score.totalScore,
+          objectiveScore: score.objectiveScore,
+          subjectiveScore: score.subjectiveScore,
+        }];
+      }) };
     });
     if (!scores) { res.status(409).json({ message: "无法核对原卷考试" }); return; }
     res.json(scores);
@@ -855,11 +861,17 @@ router.get("/sessions/:sessionId/results", dualAuth, async (req, res, next) => {
         if (currentPages.every(page => page !== null)) {
           const combined = gradeSessionStudentResults(card, currentPages);
           // 订正快照提供填涂信息，正式分还包括人工改分和网阅结果。
-          if (!result.saved) Object.assign(result, { totalScore: combined.totalScore,
-            objectiveScore: combined.objectiveScore, subjectiveScore: combined.subjectiveScore });
-          Object.assign(result, { maxScore: combined.totalMaxScore,
-            objectiveMaxScore: combined.objectiveMaxScore, subjectiveMaxScore: combined.subjectiveMaxScore,
-            needsReviewCount: combined.needsReviewCount });
+          if (!result.saved) {
+            Object.assign(result, {
+              totalScore: combined.totalScore,
+              objectiveScore: combined.objectiveScore,
+              subjectiveScore: combined.subjectiveScore,
+              maxScore: combined.totalMaxScore,
+              objectiveMaxScore: combined.objectiveMaxScore,
+              subjectiveMaxScore: combined.subjectiveMaxScore,
+            });
+          }
+          Object.assign(result, { needsReviewCount: combined.needsReviewCount });
         }
       }
       return batch;

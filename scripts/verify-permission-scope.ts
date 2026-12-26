@@ -481,6 +481,41 @@ async function main(): Promise<void> {
   ok(Number(db.prepare("SELECT is_head_teacher FROM teacher_classes WHERE teacher_id = ? AND class_id = ?").get(teacherA.id, classA)?.is_head_teacher) === 0, "学科老师的班主任标记已还原");
   ok(db.prepare("SELECT 1 FROM teacher_classes WHERE teacher_id = ? AND class_id = ?").get(teacherA.id, classB) === undefined, "临时加上的目标班关联已移除");
   ok(Number(db.prepare("SELECT is_head_teacher FROM teacher_classes WHERE teacher_id = ? AND class_id = ?").get(head.id, classA)?.is_head_teacher) === 1, "原班主任标记已恢复");
+  // 仅通过按班关系成为班主任、但没有全局 teacher_role 的账号，也能批量调班/移出。
+  const batchHead = await users.createUser({
+    username: "t-batch-head", password: "pass-1234", name: "按班班主任", role_id: 2,
+  });
+  const batchHeadToken = (await authService.login("t-batch-head", "pass-1234")).token!;
+  const batchStudentNumber = "8901";
+  const batchStudent = await users.createUser({
+    username: "s-8901", password: "pass-1234", name: "批量调班学生", role_id: 3, student_number: batchStudentNumber,
+  });
+  db.prepare("INSERT INTO class_students (class_id, student_id) VALUES (?, ?)").run(classA, batchStudent.id);
+  await classAdmin.replaceClassHeadTeacher(classA, batchHead.id);
+  await classAdmin.replaceClassHeadTeacher(classB, batchHead.id);
+  matrix(batchHead.id, { class_id: classA, can_view_students: 0 });
+  const batchHeadDenied = await send(
+    `/api/users/classes/${classA}/students/batch-remove`, "POST", batchHeadToken, { studentIds: [batchStudent.id] },
+  );
+  ok(batchHeadDenied.status === 403 && String(batchHeadDenied.body?.message).includes("学生名单")
+    && db.prepare("SELECT 1 FROM class_students WHERE class_id=? AND student_id=?").get(classA, batchStudent.id),
+  "无全局细分角色的按班班主任仍必须通过源班名单权限");
+  clearMatrix(batchHead.id);
+  const batchMove = await send(
+    `/api/users/classes/${classA}/students/batch-move`, "POST", batchHeadToken,
+    { targetClassId: classB, studentIds: [batchStudent.id] },
+  );
+  ok(batchMove.status === 200
+    && db.prepare("SELECT 1 FROM class_students WHERE class_id=? AND student_id=?").get(classB, batchStudent.id),
+  "仅按 class.is_head_teacher 认定的班主任可批量调班");
+  const batchRemove = await send(
+    `/api/users/classes/${classB}/students/batch-remove`, "POST", batchHeadToken, { studentIds: [batchStudent.id] },
+  );
+  ok(batchRemove.status === 200
+    && !db.prepare("SELECT 1 FROM class_students WHERE class_id=? AND student_id=?").get(classB, batchStudent.id),
+  "仅按 class.is_head_teacher 认定的班主任可批量移出");
+  await classAdmin.replaceClassHeadTeacher(classA, head.id);
+  await classAdmin.replaceClassHeadTeacher(classB, head.id);
 
   console.log("\n== R29 应考名单读取与整体替换 ==");
   ok((await get(`/api/exams/${examA}/participants`, tokenS1)).status === 403, "学生读取应考名单被 403");

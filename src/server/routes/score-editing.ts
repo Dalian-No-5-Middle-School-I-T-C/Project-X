@@ -791,7 +791,10 @@ router.put(
   }
   // 校验题号键为数字、值为字符串数组，防止非法键/值进入答案重写
   for (const [key, val] of answerEntries) {
-    if (!/^[1-9]\d*$/.test(key)) {
+    const questionNumber = Number(key);
+    if (!/^[1-9]\d*(?:\.\d+)?$/.test(key)
+      || !Number.isFinite(questionNumber)
+      || String(questionNumber) !== key) {
       res.status(400).json({ message: `题号非法: ${key}` });
       return;
     }

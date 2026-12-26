@@ -43,8 +43,8 @@ function GradeSession({ examId, blockId, onBack }: Props) {
   const [annotations, setAnnotations] = useState<ReviewAnnotation[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [errorTone, setErrorTone] = useState<"success" | "error">("error");
-  /** 分数已经入库后的重算降级告警独立于领卷状态，保留到教师显式关闭。 */
-  const [recalculationWarning, setRecalculationWarning] = useState<string | null>(null);
+  /** 分数已经入库后的降级/争议提示独立于领卷状态，保留到教师显式关闭。 */
+  const [submissionWarning, setSubmissionWarning] = useState<string | null>(null);
   const [scoringMode, setScoringMode] = useState<"block_total" | "per_question" | null>(null);
   const imageRef = useRef<HTMLDivElement>(null);
 
@@ -312,15 +312,16 @@ function GradeSession({ examId, blockId, onBack }: Props) {
       );
 
       if (res.ok) {
+        const warnings: string[] = [];
         if (res.rankingsRecalculated === false) {
-          setRecalculationWarning(`分数已保存，但排名/赋分重算失败：${res.rankingError ?? "未知错误"}，请稍后联系管理员重算`);
+          warnings.push(`分数已保存，但排名/赋分重算失败：${res.rankingError ?? "未知错误"}，请稍后联系管理员重算`);
         } else if (res.assignedScoresRecalculated === false) {
-          setRecalculationWarning(`分数已保存，但赋分重算失败：${res.assignedScoreError ?? "未知错误"}，请稍后联系管理员重算`);
+          warnings.push(`分数已保存，但赋分重算失败：${res.assignedScoreError ?? "未知错误"}，请稍后联系管理员重算`);
         }
         if (res.disputed) {
-          setError(`该卷已标记为争议：${res.disputeReason}`);
-          setErrorTone("error");
+          warnings.push(`该卷已标记为争议：${res.disputeReason ?? "等待仲裁"}`);
         }
+        if (warnings.length > 0) setSubmissionWarning(warnings.join("；"));
         void loadRecentReviews();
 
         finishCrop(current.id);
@@ -371,14 +372,14 @@ function GradeSession({ examId, blockId, onBack }: Props) {
         }
       );
       if (!res.ok) throw new Error("提交失败，请刷新后重试");
+      const warnings: string[] = [];
       if (res.rankingsRecalculated === false) {
-        setRecalculationWarning(`分数已保存，但排名/赋分重算失败：${res.rankingError ?? "未知错误"}，请联系管理员重算`);
+        warnings.push(`分数已保存，但排名/赋分重算失败：${res.rankingError ?? "未知错误"}，请联系管理员重算`);
       } else if (res.assignedScoresRecalculated === false) {
-        setRecalculationWarning(`分数已保存，但赋分重算失败：${res.assignedScoreError ?? "未知错误"}，请联系管理员重算`);
-      } else if (res.disputed) {
-        setError(`该卷已标记为争议：${res.disputeReason ?? ""}`);
-        setErrorTone("error");
+        warnings.push(`分数已保存，但赋分重算失败：${res.assignedScoreError ?? "未知错误"}，请联系管理员重算`);
       }
+      if (res.disputed) warnings.push(`该卷已标记为争议：${res.disputeReason ?? "等待仲裁"}`);
+      if (warnings.length > 0) setSubmissionWarning(warnings.join("；"));
       void loadRecentReviews();
       finishCrop(current.id);
       if (!isAmendment) void fetchQueue().then((remaining) => {
@@ -496,18 +497,18 @@ function GradeSession({ examId, blockId, onBack }: Props) {
     </div>
   ) : null;
 
-  const recalculationWarningPanel = recalculationWarning ? (
+  const submissionWarningPanel = submissionWarning ? (
     <div
       className="flex items-start gap-2 rounded-lg border border-warning-border bg-warning-soft px-3 py-2 text-sm text-warning-foreground"
       role="alert"
     >
       <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden />
-      <span className="min-w-0 flex-1">{recalculationWarning}</span>
+      <span className="min-w-0 flex-1">{submissionWarning}</span>
       <Button
         variant="ghost"
         size="icon-sm"
-        aria-label="关闭重算警告"
-        onClick={() => setRecalculationWarning(null)}
+        aria-label="关闭提交警告"
+        onClick={() => setSubmissionWarning(null)}
       >
         <X />
       </Button>
@@ -523,7 +524,7 @@ function GradeSession({ examId, blockId, onBack }: Props) {
             {claiming ? "领取中..." : "从试卷池领取试卷"}
           </Button>
         </div>
-        {recalculationWarningPanel && <div className="mt-4">{recalculationWarningPanel}</div>}
+        {submissionWarningPanel && <div className="mt-4">{submissionWarningPanel}</div>}
         <EmptyState
           className="mt-4"
           icon={<ClipboardList />}
@@ -694,7 +695,7 @@ function GradeSession({ examId, blockId, onBack }: Props) {
           )}
 
           {/* 错误提示 */}
-          {recalculationWarningPanel && <div className="mb-3">{recalculationWarningPanel}</div>}
+          {submissionWarningPanel && <div className="mb-3">{submissionWarningPanel}</div>}
           {error && (
             <div
               className={cn(

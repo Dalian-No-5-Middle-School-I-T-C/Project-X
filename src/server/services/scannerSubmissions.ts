@@ -685,7 +685,7 @@ export async function regradeScannerGroups(card: AnswerCard, sessionId: string, 
 /** Read one session at a time. Group IDs are only unique within that session. */
 export async function readSavedGroupScores(db: DbAdapter, examId: number,
   savedRows: readonly Pick<Receipt, "group_id" | "student_number" | "student_id">[]) {
-  const savedGroups = new Map<string, SavedSessionGrade["scores"]>();
+  const savedGroups = new Map<string, Pick<CombinedStudentResult, "objectiveScore" | "subjectiveScore" | "totalScore">>();
   // Keep student-number matching in SQL: MariaDB may compare case/accent
   // insensitively, and old users/receipt columns can have different collations.
   // Binding each number preserves the original comparison without a column
@@ -698,10 +698,33 @@ export async function readSavedGroupScores(db: DbAdapter, examId: number,
         WHERE ss.exam_id = ? AND u.student_number = ? AND (? IS NULL OR ss.student_id = ?)`
     ).join(" UNION ALL "), ...chunk.flatMap(row => [row.group_id, examId, row.student_number, row.student_id, row.student_id]));
     for (const row of found) savedGroups.set(row.group_id, {
-      totalScore: Number(row.total_score), objectiveScore: Number(row.objective_score), subjectiveScore: Number(row.subjective_score),
+      totalScore: Number(row.total_score),
+      objectiveScore: Number(row.objective_score),
+      subjectiveScore: Number(row.subjective_score),
     });
   }
   return savedGroups;
+}
+
+function cardMaxScores(card: AnswerCard): Pick<CombinedStudentResult, "objectiveMaxScore" | "subjectiveMaxScore" | "totalMaxScore"> {
+  let objectiveMaxScore = 0;
+  let subjectiveMaxScore = 0;
+  for (const block of card.bodyBlocks) {
+    if (block.type === "objective") {
+      objectiveMaxScore += objectiveQuestionDefinitions(block).reduce(
+        (sum, question) => sum + (Number.isFinite(question.score) ? Math.max(0, question.score) : 0), 0);
+    } else {
+      subjectiveMaxScore += block.questions.reduce(
+        (sum, question) => sum + (Number.isFinite(question.score) ? Math.max(0, question.score) : 0), 0);
+    }
+  }
+  objectiveMaxScore = roundScore(objectiveMaxScore);
+  subjectiveMaxScore = roundScore(subjectiveMaxScore);
+  return {
+    objectiveMaxScore,
+    subjectiveMaxScore,
+    totalMaxScore: roundScore(objectiveMaxScore + subjectiveMaxScore),
+  };
 }
 
 /** Both paths consume Windows recognition records; this service never runs OMR. */
@@ -715,6 +738,14 @@ export async function processScannerSession(card: AnswerCard, sessionId: string,
 export async function processScannerSessionInQueue(db: DbAdapter, card: AnswerCard, sessionId: string,
   mode: "preview" | "batch_preview" | "validate" | "save" = "preview", saveGroupId?: string, saveGroupIds?: ReadonlySet<string>,
   blockUnreviewed = false): Promise<ScanBatchResponse> {
+    const sessionMeta = await db.get<{
+      layout_fingerprint?: string | null;
+      exam_origin?: string | null;
+    }>("SELECT * FROM twain_scan_sessions WHERE id = ?", sessionId);
+    if (sessionMeta?.layout_fingerprint && sessionMeta.layout_fingerprint !== layoutFingerprint(card)) {
+      throw Object.assign(new Error("答题卡版式已变化，请重新识别，无需重新扫描"), { status: 409 });
+    }
+    const isRemoteStaging = sessionMeta?.exam_origin === "remote";
     const records = (await listScanRecordsGroupedByStudent(sessionId, undefined, db)).flatMap(g => g.records);
     const { groups, pageCount } = groupSessionPages(card, records);
     const invalidGroups = new Set<string>();
@@ -756,19 +787,6 @@ export async function processScannerSessionInQueue(db: DbAdapter, card: AnswerCa
     // 审查 P1-1 / P1-2 / P1-3：远端考试在本机暂存的会话（exam_origin='remote'）在服务端业务层彻底与本机考试隔离：
     // 禁止写入本机正式成绩、禁止推断本机考试、禁止读写本机 scanner_submissions 或触发撤分、不混入本机 reviewCards，
     // 仅基于当前会话自身原卷演算并检测本批次内重复学号。
-    let isRemoteStaging = false;
-    try {
-      const sessionMeta = await db.get<{ exam_origin: string | null }>(
-        "SELECT exam_origin FROM twain_scan_sessions WHERE id = ?",
-        sessionId
-      );
-      isRemoteStaging = sessionMeta?.exam_origin === "remote";
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const code = (err as { code?: string })?.code ?? "";
-      const isMissingColumn = code === "ER_BAD_FIELD_ERROR" || /no such column|Unknown column/i.test(msg);
-      if (!isMissingColumn) throw err;
-    }
     if (isRemoteStaging || mode === "batch_preview") {
       if (isRemoteStaging && mode === "save") {
         throw new Error("当前会话归属远端考试，不能写入本机考试成绩；请切换为上传服务器");
@@ -935,6 +953,7 @@ export async function processScannerSessionInQueue(db: DbAdapter, card: AnswerCa
     const savedRows = all.filter(r => r.session_id === sessionId && r.state === "saved" && r.result_json
       && candidates.some(candidate => candidate.groupId === r.group_id));
     const savedGroups = await readSavedGroupScores(db, exam.id, savedRows);
+    const maxScores = cardMaxScores(card);
     for (const row of savedRows) {
       const scores = savedGroups.get(row.group_id);
       if (!scores) continue;
@@ -945,7 +964,7 @@ export async function processScannerSessionInQueue(db: DbAdapter, card: AnswerCa
         await linkSavedScannerCrops(tx, card.id, row);
       });
       const result = JSON.parse(row.result_json!) as SavedSessionGrade["result"];
-      if (result.studentId === row.student_number) cached.push({ groupId: row.group_id, result, scores });
+      if (result.studentId === row.student_number) cached.push({ groupId: row.group_id, result, scores: { ...scores, ...maxScores } });
     }
     const activeRecords = [...groups].filter(([groupId]) => !discarded.has(groupId)).flatMap(([, rows]) => rows.map(row => row.record));
     const response = await collectSessionResults(card, activeRecords, cached, mode === "save" ? async result => {

@@ -176,8 +176,21 @@ function AnalysisAiPanelContent({ examId, groupId, classId = "" }: Props) {
           setJobId(null);
           return;
         }
-      } catch {
-        // 网络抖动继续轮询；取消由 cleanup 中的 AbortController 处理。
+      } catch (pollError) {
+        if (cancelled || controller.signal.aborted) return;
+        const status = typeof (pollError as { status?: unknown })?.status === "number"
+          ? (pollError as { status: number }).status
+          : null;
+        // 网络错误、超时、限流和 5xx 允许稍后重试；其余 4xx 是任务已失效或权限被收回，
+        // 继续轮询只会永久锁住生成按钮，必须展示错误并结束当前任务。
+        const retryable = status === null || status === 408 || status === 429 || status >= 500;
+        if (!retryable) {
+          setError(pollError instanceof Error ? pollError.message : "AI 分析任务不可用");
+          setAnalysis(null);
+          setPolling(false);
+          setJobId(null);
+          return;
+        }
       }
       if (!cancelled) timer = window.setTimeout(() => void poll(), 1500);
     }
