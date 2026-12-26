@@ -742,7 +742,8 @@ export async function processScannerSessionInQueue(db: DbAdapter, card: AnswerCa
       layout_fingerprint?: string | null;
       exam_origin?: string | null;
     }>("SELECT * FROM twain_scan_sessions WHERE id = ?", sessionId);
-    if (sessionMeta?.layout_fingerprint && sessionMeta.layout_fingerprint !== layoutFingerprint(card)) {
+    if (mode === "save" && sessionMeta?.layout_fingerprint
+      && sessionMeta.layout_fingerprint !== layoutFingerprint(card)) {
       throw Object.assign(new Error("答题卡版式已变化，请重新识别，无需重新扫描"), { status: 409 });
     }
     const isRemoteStaging = sessionMeta?.exam_origin === "remote";
