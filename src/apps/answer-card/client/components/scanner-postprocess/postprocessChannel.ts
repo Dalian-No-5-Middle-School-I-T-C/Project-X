@@ -14,30 +14,44 @@ import type { CorrectionDocument } from "../../../../../shared/scanCorrection";
  * （startUpload 自建 remote session），与 ScannerPanel 现状同构。
  */
 export interface PostprocessChannel {
+  localExam?: boolean;
   request(url: string, init?: RequestInit): Promise<Response>;
   results(sessionId: string): Promise<ScanBatchResponse>;
   /** 仅本地模式的入库通道（= 原 ScannerPanel「保存成绩」按钮的 POST results）。groupIds 只保存点名的正常组。 */
   saveResults(sessionId: string, groupIds: readonly string[]): Promise<ScanBatchResponse>;
   correctionUrl(sessionId: string, groupId: string): string;
   imageUrl(recordId: string): string;
+  thumbnailUrl(recordId: string): string;
   discardUrl(sessionId: string, groupId: string): string;
   retryUrl(sessionId: string): string;
   deleteGroupsUrl(sessionId: string): string;
 }
 
+/** 服务端拒绝时保留状态码：409 表示会话还没收尾，调用方要等待而不是当加载失败。 */
+export class PostprocessHttpError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "PostprocessHttpError";
+    this.status = status;
+  }
+}
+
 async function readJson(res: Response): Promise<any> {
   const data = await res.json();
-  if (!res.ok) throw new Error(data?.message || `请求失败（HTTP ${res.status}）`);
+  if (!res.ok) throw new PostprocessHttpError(data?.message || `请求失败（HTTP ${res.status}）`, res.status);
   return data;
 }
 
-export function localChannel(): PostprocessChannel {
+export function localChannel(opts?: { forcePreviewOnly?: boolean; localExam?: boolean }): PostprocessChannel {
   return {
+    localExam: opts?.localExam,
     request: (url, init) => authFetch(url, init),
-    // 与 ScannerPanel.readResults 同口径：图片去向为远端时走 previewOnly 只演算不落库，
-    // 否则本机为每份卷写入 pending 回执，污染「异常卷待处理」队列与删除护栏。
+    // 与 ScannerPanel.readResults 同口径：图片去向为远端、或当前选中远端考试（P1-2）时一律走 previewOnly 只演算不落库，
+    // 绝不在本机自动推断本机考试或写入本机 pending 回执 / 触发撤分。
     results: async sessionId => {
-      const res = getScannerMode() === "remote"
+      const previewOnly = Boolean(opts?.forcePreviewOnly) || getScannerMode(opts?.localExam) === "remote";
+      const res = previewOnly
         ? await authFetch(`/api/scanner/session/${sessionId}/results?previewOnly=1`)
         : await authFetch(`/api/scanner/session/${sessionId}/validate`, { method: "POST" });
       return readJson(res);
@@ -48,6 +62,7 @@ export function localChannel(): PostprocessChannel {
     })),
     correctionUrl: (sessionId, groupId) => `/api/scanner/session/${sessionId}/groups/${groupId}/correction`,
     imageUrl: recordId => mediaUrl(`/api/scanner/scan-image/${recordId}`),
+    thumbnailUrl: recordId => mediaUrl(`/api/scanner/scan-image/${recordId}?thumb=1`),
     discardUrl: (sessionId, groupId) => `/api/scanner/session/${sessionId}/groups/${groupId}/discard`,
     retryUrl: sessionId => `/api/scanner/session/${sessionId}/retry`,
     deleteGroupsUrl: sessionId => `/api/scanner/session/${sessionId}/groups`,
@@ -58,6 +73,9 @@ export interface SessionMeta {
   sessionId: string;
   /** 花名册联想用；本机无法确定考试归属时为 null，改考号降级为纯手输。 */
   examId: number | null;
+  /** 审查 P1-1：仅当来源明确为当前远端服务器时才附带远端权威考试 ID 与地址 */
+  remoteExamId?: number | null;
+  remoteExamServerUrl?: string;
   /** 扫描/识别当时写入会话的卡指纹。没有这份就不能补传，不能改用后来拉到的新卡。 */
   cardVersion: string | null;
   identityMode: "strict" | "legacy";
@@ -65,6 +83,8 @@ export interface SessionMeta {
   paperSize: string;
   /** 扫描阶段写入会话的告警。跳到后处理页后扫描面板已卸载，横幅从这里读。 */
   warnings: string[];
+  /** 服务端会话状态。取消的批次保留页面但不再自动补传，避免把老师中止的批次悄悄入库。 */
+  status: string;
 }
 
 /** 补传与花名册查询所需的会话元数据。 */
@@ -72,7 +92,7 @@ export async function loadSessionMeta(sessionId: string): Promise<SessionMeta> {
   const data = await readJson(await authFetch(`/api/scanner/scan/${sessionId}`));
   const session = data.session as {
     identity_mode?: "strict" | "legacy"; dpi?: number; paper_size?: string;
-    card_version?: string | null; warnings_json?: unknown;
+    card_version?: string | null; warnings_json?: unknown; status?: string;
   };
   return {
     sessionId,
@@ -82,6 +102,7 @@ export async function loadSessionMeta(sessionId: string): Promise<SessionMeta> {
     dpi: Number(session.dpi) || 300,
     paperSize: session.paper_size || "A4",
     warnings: parseStoredWarnings(session.warnings_json),
+    status: typeof session.status === "string" ? session.status : "",
   };
 }
 
@@ -112,6 +133,9 @@ export function queueGroupUpload(meta: UploadMeta, sessionId: string, result: Sc
     cardId: meta.cardId,
     name: `扫描_${result.studentId}`,
     localSessionId: sessionId,
+    examId: meta.examId,
+    remoteExamId: meta.remoteExamId ?? null,
+    remoteExamServerUrl: meta.remoteExamServerUrl,
     dpi: meta.dpi,
     paperSize: meta.paperSize,
     cardVersion: meta.cardVersion,
@@ -121,7 +145,7 @@ export function queueGroupUpload(meta: UploadMeta, sessionId: string, result: Sc
       side: page.side,
       groupId: result.groupId,
       layoutPage: page.layoutPage,
-      studentId: result.studentId,
+      fallbackStudentId: result.studentId || undefined,
       getCorrection: async () => {
         const response = await authFetch(`/api/scanner/session/${sessionId}/groups/${result.groupId}/correction`);
         if (response.status === 409) return undefined; // 旧卷没有坐标快照，只能按原识别结果上传

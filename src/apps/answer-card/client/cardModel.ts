@@ -204,13 +204,21 @@ function defaultAnswerBlankQuestion(nextNumber: number): SubjectiveQuestion {
   };
 }
 
+const MAX_ANSWER_LINES = 30;
+
 function answerLineCount(question: SubjectiveQuestion): number {
+  const fixed = question.lineGrid?.enabled ? question.lineGrid.fixedLineCount : undefined;
+  if (typeof fixed === "number" && Number.isFinite(fixed) && fixed > 0) {
+    return Math.max(1, Math.min(MAX_ANSWER_LINES, Math.round(fixed)));
+  }
   const spacing = Math.max(5, question.lineGrid?.lineSpacingMm ?? 8);
-  return Math.max(1, Math.min(20, Math.ceil((question.minHeightMm - 14) / spacing)));
+  return Math.max(1, Math.min(MAX_ANSWER_LINES, Math.ceil((question.minHeightMm - 14) / spacing)));
 }
 
 function heightForAnswerLines(lineCount: number, spacing: number): number {
-  return 14 + Math.max(1, Math.min(20, lineCount)) * Math.max(5, spacing);
+  const safeCount = Number.isFinite(lineCount) ? Math.round(lineCount) : 1;
+  const safeSpacing = Number.isFinite(spacing) ? spacing : 7;
+  return 14 + Math.max(1, Math.min(MAX_ANSWER_LINES, safeCount)) * Math.max(5, safeSpacing);
 }
 
 function numericQuestionValue(value: string | number): number {

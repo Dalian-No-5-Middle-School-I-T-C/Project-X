@@ -1,3 +1,4 @@
+import { PreviewImage, QuestionImageControls, type MoveImage } from "./QuestionImageControls";
 import { qrDarkRects } from "../../../../shared/cardIdentity";
 // DesignEditors.tsx —— 答题卡设计器的三个编辑器与 SVG 预览子组件。
 // 从 App.tsx 抽出（B1），仅依赖 cardModel（设计 helper）与 props，行为不变。
@@ -43,7 +44,6 @@ import {
   SelectContent,
   SelectItem,
 } from "../components/ui/v2";
-import { apiUrl, authFetch, fetchJson, mediaUrl, urlWithToken } from "../auth/api";
 import { cn } from "../lib/utils";
 import type {
   AnswerCard,
@@ -503,7 +503,7 @@ export function ObjectiveEditor({ block, onChange }: { block: ObjectiveBlock; on
       )}
 
       <p className="rounded-md bg-secondary p-2.5 text-xs text-muted-foreground">
-        横向模式少于 15 题按行排列、15 题及以上按 5 题小组网格排列；竖向模式按高考 AB 卡式 4 题一组纵向排布，每题选项仍保持横向小组选项；选项竖排模式下每题的 A/B/C/D 在题号下方纵向堆叠。超过 5 个选项的题目独占一行。
+        横向排版下，少于 15 题按行排列，15 题及以上按 5 题一组排成网格；竖向排版按 4 题一组纵向排列，选项仍横向排列。选项竖排时，A/B/C/D 显示在题号下方。超过 5 个选项的题目独占一行。
       </p>
     </div>
   );}
@@ -564,7 +564,7 @@ export function SubjectiveEditor({
   onUpload
 }: {
   block: SubjectiveBlock;
-  layoutVersion: 1 | 2;
+  layoutVersion: AnswerCard["layoutVersion"];
   onChange: (mutator: (block: BodyBlock) => void) => void;
   onUpload: (blockId: string, questionId: string, file: File) => Promise<void>;
 }) {
@@ -628,8 +628,8 @@ export function SubjectiveEditor({
                 }
               />
             </Field>
-            {layoutVersion === 2 && (block.questions[0]?.score ?? 0) <= 0 && (
-              <p className="rounded-md border border-warning-border bg-warning-soft p-2 text-xs text-warning-fg">满分为 0，V2 不会生成分数填涂格。请先设置满分。</p>
+            {layoutVersion >= 2 && (block.questions[0]?.score ?? 0) <= 0 && (
+              <p className="rounded-md border border-warning-border bg-warning-soft p-2 text-xs text-warning-fg">满分为 0，暂不生成分数格。请先设置满分。</p>
             )}
           </>
         )}
@@ -662,8 +662,8 @@ export function SubjectiveEditor({
                 <Trash2 size={14} />
               </Button>
             </div>
-            {layoutVersion === 2 && !isFillBlankBlock && question.style === "manual_score_grid" && question.score <= 0 && (
-              <p className="rounded-md border border-warning-border bg-warning-soft p-2 text-xs text-warning-fg">分值为 0，V2 已隐藏 0/0.5 分数格；设置正分后会自动显示。</p>
+            {layoutVersion >= 2 && !isFillBlankBlock && question.style === "manual_score_grid" && question.score <= 0 && (
+              <p className="rounded-md border border-warning-border bg-warning-soft p-2 text-xs text-warning-fg">分值为 0，分数格暂不显示；设置正分后会自动显示。</p>
             )}
             <div className="grid grid-cols-2 gap-2">
               <Field label="题号">
@@ -782,10 +782,10 @@ export function SubjectiveEditor({
                         显示"得分"标签
                       </label>
                     )}
-                    <p className="mt-1.5 text-xs text-muted-foreground">填空题块整块共用一组得分格，由块首题（计分题）与「填空题块满分」控制。</p>
+                    <p className="mt-1.5 text-xs text-muted-foreground">填空题块共用一组得分格，由块首题（计分题）和「填空题块满分」控制。</p>
                   </div>
                 ) : (
-                  <p className="border-l-2 border-border-subtle pl-2 text-xs text-muted-foreground">得分填涂格由块首题（计分题）统一控制，本题不单独显示。</p>
+                  <p className="border-l-2 border-border-subtle pl-2 text-xs text-muted-foreground">得分格由块首题统一控制，本题不单独显示。</p>
                 )}
                 <div className="flex flex-col gap-2 border-l-2 border-border-subtle pl-2">
                   {answerBlankItems(question).map((item, blankIndex) => (
@@ -878,6 +878,27 @@ export function SubjectiveEditor({
                         if (draft.kind === "blank") {
                           draft.style = "manual_score_grid";
                           if (draft.score <= 0) draft.score = 12;
+                          if (draft.lineGrid?.enabled) draft.lineGrid = { ...draft.lineGrid, enabled: false };
+                        } else if (draft.kind === "lined_answer") {
+                          const spacing = draft.lineGrid?.lineSpacingMm ?? 7;
+                          const count = typeof draft.lineGrid?.fixedLineCount === "number"
+                            && Number.isFinite(draft.lineGrid.fixedLineCount)
+                            && draft.lineGrid.fixedLineCount > 0
+                            ? Math.max(1, Math.min(30, Math.round(draft.lineGrid.fixedLineCount)))
+                            : answerLineCount(draft);
+                          draft.lineGrid = {
+                            lineSpacingMm: spacing,
+                            lineColor: draft.lineGrid?.lineColor ?? "#222",
+                            lineWidthMm: draft.lineGrid?.lineWidthMm ?? 0.15,
+                            insetLeftMm: draft.lineGrid?.insetLeftMm ?? 4,
+                            insetRightMm: draft.lineGrid?.insetRightMm ?? 4,
+                            lineStyle: draft.lineGrid?.lineStyle ?? "solid",
+                            fixedLineCount: count,
+                            enabled: true,
+                          };
+                          draft.minHeightMm = heightForAnswerLines(count, spacing);
+                        } else if (draft.lineGrid?.enabled) {
+                          draft.lineGrid = { ...draft.lineGrid, enabled: false };
                         }
                       })
                     }
@@ -890,22 +911,7 @@ export function SubjectiveEditor({
                     </SelectContent>
                   </Select>
                 </Field>
-                {layoutVersion === 2 && question.kind === "lined_answer" && question.lineGrid?.enabled ? (
-                  <Field label="作答行数">
-                    <Input
-                      type="number"
-                      min={1}
-                      max={20}
-                      value={answerLineCount(question)}
-                      onChange={(event) =>
-                        updateQuestion(question.id, (draft) => {
-                          const spacing = draft.lineGrid?.lineSpacingMm ?? 8;
-                          draft.minHeightMm = heightForAnswerLines(Number(event.target.value), spacing);
-                        })
-                      }
-                    />
-                  </Field>
-                ) : (
+                {!(question.kind === "lined_answer" && question.lineGrid?.enabled) && (
                   <Field label="最小高度(mm)">
                     <Input type="number" min={24} max={220} value={question.minHeightMm} onChange={(event) => updateQuestion(question.id, (draft) => void (draft.minHeightMm = Number(event.target.value)))} />
                   </Field>
@@ -996,19 +1002,26 @@ export function SubjectiveEditor({
                       const wasOn = draft.lineGrid?.enabled;
                       const enabled = event.target.checked;
                       draft.lineGrid = {
-                        lineSpacingMm: draft.lineGrid?.lineSpacingMm ?? 8,
+                        lineSpacingMm: draft.lineGrid?.lineSpacingMm ?? 7,
                         lineColor: draft.lineGrid?.lineColor ?? "#222",
                         lineWidthMm: draft.lineGrid?.lineWidthMm ?? 0.15,
-                        insetLeftMm: draft.lineGrid?.insetLeftMm ?? 8,
-                        insetRightMm: draft.lineGrid?.insetRightMm ?? 6,
+                        insetLeftMm: draft.lineGrid?.insetLeftMm ?? 4,
+                        insetRightMm: draft.lineGrid?.insetRightMm ?? 4,
                         lineStyle: draft.lineGrid?.lineStyle ?? "solid",
                         fixedLineCount: draft.lineGrid?.fixedLineCount,
                         enabled,
                       };
                       if (!wasOn && enabled) {
                         draft.kind = "lined_answer";
-                        draft.lineGrid = { ...draft.lineGrid, fixedLineCount: answerLineCount(draft) };
-                        draft.minHeightMm = heightForAnswerLines(draft.lineGrid.fixedLineCount!, draft.lineGrid.lineSpacingMm);
+                        const count = typeof draft.lineGrid.fixedLineCount === "number"
+                          && Number.isFinite(draft.lineGrid.fixedLineCount)
+                          && draft.lineGrid.fixedLineCount > 0
+                          ? Math.max(1, Math.min(30, Math.round(draft.lineGrid.fixedLineCount)))
+                          : answerLineCount(draft);
+                        draft.lineGrid = { ...draft.lineGrid, fixedLineCount: count };
+                        draft.minHeightMm = heightForAnswerLines(count, draft.lineGrid.lineSpacingMm);
+                      } else if (wasOn && !enabled && draft.kind === "lined_answer") {
+                        draft.kind = "plain_box";
                       }
                         })}
                       />
@@ -1031,10 +1044,10 @@ export function SubjectiveEditor({
                         <Field label="行数">
                           <Input
                             type="number" min={1} max={30}
-                            value={question.lineGrid.fixedLineCount ?? answerLineCount(question)}
+                            value={answerLineCount(question)}
                             onChange={(event) => updateQuestion(question.id, (draft) => {
                               if (!draft.lineGrid) return;
-                              const count = Math.max(1, Math.min(30, Number(event.target.value) || 1));
+                              const count = Math.max(1, Math.min(30, Math.round(Number(event.target.value) || 1)));
                               draft.lineGrid = { ...draft.lineGrid, fixedLineCount: count };
                               draft.minHeightMm = heightForAnswerLines(count, draft.lineGrid.lineSpacingMm);
                             })}
@@ -1046,10 +1059,14 @@ export function SubjectiveEditor({
                             value={question.lineGrid.lineSpacingMm ?? 8}
                             onChange={(event) => updateQuestion(question.id, (draft) => {
                               if (!draft.lineGrid) return;
-                              const sp = Number(event.target.value) || 8;
-                              draft.lineGrid = { ...draft.lineGrid, lineSpacingMm: sp };
-                              const count = draft.lineGrid.fixedLineCount;
-                              if (count) draft.minHeightMm = heightForAnswerLines(count, sp);
+                              const sp = Math.max(5, Math.min(16, Number(event.target.value) || 8));
+                              const count = typeof draft.lineGrid.fixedLineCount === "number"
+                                && Number.isFinite(draft.lineGrid.fixedLineCount)
+                                && draft.lineGrid.fixedLineCount > 0
+                                ? Math.max(1, Math.min(30, Math.round(draft.lineGrid.fixedLineCount)))
+                                : answerLineCount(draft);
+                              draft.lineGrid = { ...draft.lineGrid, lineSpacingMm: sp, fixedLineCount: count };
+                              draft.minHeightMm = heightForAnswerLines(count, sp);
                             })}
                           />
                         </Field>
@@ -1094,7 +1111,7 @@ export function SubjectiveEditor({
                 <ImagePlus size={16} /> 插入图片
                 <input
                   type="file"
-                  accept="image/*"
+                  accept="image/png,image/jpeg"
                   className="absolute inset-0 cursor-pointer opacity-0"
                   onChange={(event) => {
                     const file = event.target.files?.[0];
@@ -1104,6 +1121,7 @@ export function SubjectiveEditor({
                 />
               </label>
               {(question.images ?? []).map((image, index) => (
+                <div key={`${image.assetId}_${index}`} className="grid gap-2 rounded-md border border-border-subtle p-2 text-xs text-secondary-foreground">
                   <div
                     draggable
                     onDragStart={(e) => {
@@ -1135,17 +1153,18 @@ export function SubjectiveEditor({
                       });
                     }}
                     className="flex items-center gap-1.5 rounded-md border border-transparent px-1 py-1 text-xs text-secondary-foreground hover:border-border-subtle hover:bg-secondary"
-                    key={`${image.assetId}_${index}`}
                   >
                     <span className="cursor-grab select-none text-muted-foreground" title="拖拽排序">⋮⋮</span>
                     <span className="min-w-0 flex-1 truncate" title={image.originalName ?? image.assetId}>{image.originalName ?? image.assetId}</span>
-                    <Input type="number" min={10} value={image.widthMm} onChange={(event) => updateQuestion(question.id, (draft) => void ((draft.images![index].widthMm = Number(event.target.value))))} className="w-20" />
-                    <Input type="number" min={10} value={image.heightMm} onChange={(event) => updateQuestion(question.id, (draft) => void ((draft.images![index].heightMm = Number(event.target.value))))} className="w-20" />
                     <Button variant="ghost" size="icon-sm" aria-label="上移" disabled={index === 0} onClick={() => updateQuestion(question.id, (draft) => { const arr = draft.images ?? []; if (index>0) { const t=arr[index-1]; arr[index-1]=arr[index]; arr[index]=t; } })}><ArrowUp size={14} /></Button>
                     <Button variant="ghost" size="icon-sm" aria-label="下移" disabled={index === (question.images?.length ?? 0)-1} onClick={() => updateQuestion(question.id, (draft) => { const arr = draft.images ?? []; if (index < arr.length-1) { const t=arr[index+1]; arr[index+1]=arr[index]; arr[index]=t; } })}><ArrowDown size={14} /></Button>
                     <Button variant="ghost" size="icon-sm" aria-label="删除图片" className="text-destructive-fg hover:bg-destructive-soft" onClick={() => updateQuestion(question.id, (draft) => void (draft.images = (draft.images ?? []).filter((_, i) => i !== index)))}><Trash2 size={14} /></Button>
                   </div>
-                ))}
+                  <QuestionImageControls image={image} change={patch => updateQuestion(question.id, draft => {
+                    Object.assign(draft.images![index], patch);
+                  })} />
+                </div>
+              ))}
           </Panel>
         ))}
         {isFillBlankBlock && (
@@ -1246,7 +1265,7 @@ export function SubjectiveEditor({
     </>
   );}
 
-export function CardPreview({ card, layout, firstPageOnly = false }: { card: AnswerCard; layout: LayoutDocument; firstPageOnly?: boolean }) {
+export function CardPreview({ card, layout, onMoveImage, firstPageOnly = false }: { onMoveImage?: MoveImage; card: AnswerCard; layout: LayoutDocument; firstPageOnly?: boolean }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [viewport, setViewport] = useState({ width: 760, height: 560 });
@@ -1366,7 +1385,7 @@ export function CardPreview({ card, layout, firstPageOnly = false }: { card: Ans
             )}
             {page.studentArea && <StudentAreaSvg area={page.studentArea} />}
             {page.blocks.map((block, index) =>
-              block.type === "objective" ? <ObjectiveSvg block={block} key={`${block.blockId}_${index}`} /> : <SubjectiveSvg card={card} block={block} key={`${block.blockId}_${index}`} />
+              block.type === "objective" ? <ObjectiveSvg block={block} key={`${block.blockId}_${index}`} /> : <SubjectiveSvg onMoveImage={onMoveImage} card={card} block={block} key={`${block.blockId}_${index}`} />
             )}
             <text x={page.width / 2} y={page.height - 13} textAnchor="middle" fontSize={3} fill="#1a1a1a">
               第{page.pageNumber}页/共{layout.pages.length}页
@@ -1443,8 +1462,8 @@ export function ObjectiveSvg({ block }: { block: Extract<PageRenderBlock, { type
   );
 }
 
-export function SubjectiveSvg({ card, block }: { card: AnswerCard; block: Extract<PageRenderBlock, { type: "subjective" }> }) {
-  const isV2 = card.layoutVersion === 2;
+export function SubjectiveSvg({ card, block, onMoveImage }: { onMoveImage?: MoveImage; card: AnswerCard; block: Extract<PageRenderBlock, { type: "subjective" }> }) {
+  const isV2 = card.layoutVersion >= 2;
 
   // 作文块专用渲染
   const originalBlock = card.bodyBlocks.find(b => b.id === block.blockId);
@@ -1623,12 +1642,11 @@ export function SubjectiveSvg({ card, block }: { card: AnswerCard; block: Extrac
               ))}
             </text>
           ))}
-          {question.images.map((image) => (
-            <g key={image.assetId}>
-              {/* 受控资源路由在 /api 下（#202 移除了公开 /assets 静态目录），少了 /api 前缀会 404 */}
-              <image href={apiUrl(`/api/assets/${card.id}/${image.assetId}`)} x={image.rect.x} y={image.rect.y} width={image.rect.width} height={image.rect.height} preserveAspectRatio="xMidYMid meet" />
-              <rect {...image.rect} fill="none" stroke="#666" strokeWidth="0.18" />
-            </g>
+          {question.images.map((image, index) => (
+            <PreviewImage key={`${image.assetId}_${index}`} cardId={card.id} question={question}
+              grouped={!!block.frameRect} v2={isV2} index={index} move={onMoveImage}
+              placement={originalBlock?.type === "subjective"
+                ? originalBlock.questions.find(q => q.id === question.questionId)?.images?.[index]?.placement : undefined} />
           ))}
         </g>
       ))}

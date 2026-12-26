@@ -266,6 +266,7 @@ CREATE TABLE IF NOT EXISTS subjective_question_images (
     asset_id       VARCHAR(255) NOT NULL,
     original_name  VARCHAR(255),
     width_mm       DOUBLE,
+    placement_json TEXT,
     height_mm      DOUBLE,
     align          VARCHAR(20) DEFAULT 'left',
     sort_order     INT DEFAULT 0,
@@ -329,6 +330,7 @@ CREATE TABLE IF NOT EXISTS exams (
     review_enabled TINYINT DEFAULT 0,       -- v1.9.0: 网阅开关
     exam_mode      VARCHAR(20) NOT NULL DEFAULT 'formal',  -- v34: quiz=晨测 formal=大考(默认)
     show_original_paper TINYINT DEFAULT 0,  -- v54: 0=不向学生展示原卷 1=成绩发布后可查看原卷与答案解析
+    answer_key_mode     VARCHAR(16) NOT NULL DEFAULT 'text',  -- v68: text=逐题文字答案 file=答案原文件直发
     created_by    INT,
     created_at    DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at    DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -487,7 +489,8 @@ CREATE TABLE IF NOT EXISTS answer_block_crops (
     score_breakdown  LONGTEXT,                      -- v1.9.0: 各轮评分明细 JSON
     claimed_by       INT,
     claimed_at       DATETIME,
-    claim_count      INT NOT NULL DEFAULT 0,
+    claim_count          INT NOT NULL DEFAULT 0,
+    correction_revision  BIGINT,
     created_at       DATETIME DEFAULT CURRENT_TIMESTAMP,
     UNIQUE KEY uniq_answer_block_crop_source (source_type, source_record_id, block_id, page_number, segment_index),
     FOREIGN KEY (exam_id) REFERENCES exams(id) ON DELETE CASCADE,
@@ -504,6 +507,8 @@ CREATE TABLE IF NOT EXISTS twain_scan_sessions (
     warnings_json TEXT,
     id          VARCHAR(36) PRIMARY KEY,
     card_id     VARCHAR(20) NOT NULL,
+    exam_id     INT NULL,
+    exam_origin VARCHAR(16) NULL,
     name        VARCHAR(255) NOT NULL DEFAULT '',
     dpi         INT NOT NULL DEFAULT 300,
     duplex      TINYINT NOT NULL DEFAULT 1,
@@ -824,6 +829,7 @@ CREATE INDEX IF NOT EXISTS idx_answer_overrides_exam ON answer_overrides(exam_id
 CREATE INDEX IF NOT EXISTS idx_export_templates_user ON export_templates(user_id, slot);
 CREATE INDEX IF NOT EXISTS idx_ai_providers_user ON ai_providers(user_id, provider_type);
 CREATE INDEX IF NOT EXISTS idx_twain_sessions_card ON twain_scan_sessions(card_id);
+-- v73 adds idx_twain_sessions_exam after upgrading existing session tables.
 CREATE INDEX IF NOT EXISTS idx_twain_records_session ON twain_scan_records(session_id);
 CREATE INDEX IF NOT EXISTS idx_twain_records_card ON twain_scan_records(card_id);
 CREATE INDEX IF NOT EXISTS idx_twain_records_student ON twain_scan_records(student_id);
@@ -978,3 +984,39 @@ CREATE TABLE IF NOT EXISTS scan_correction_pages (
  layout_json LONGTEXT NOT NULL, recognition_json LONGTEXT NOT NULL, revision BIGINT NOT NULL DEFAULT 0,
  modified_by INTEGER, modified_at VARCHAR(32), recovery_fingerprint VARCHAR(64), PRIMARY KEY (source_type, source_id)
 );
+
+-- v66: 问题反馈（#357）。反馈落本系统数据库，不依赖 GitHub；
+-- 用户被删除后保留反馈正文，账号信息以快照列留存。
+CREATE TABLE IF NOT EXISTS feedback_reports (
+    id           INT AUTO_INCREMENT PRIMARY KEY,
+    user_id      INT NULL,
+    username     VARCHAR(100) NOT NULL DEFAULT '',
+    display_name VARCHAR(100) NOT NULL DEFAULT '',
+    role_name    VARCHAR(32) NOT NULL DEFAULT '',
+    category     VARCHAR(20) NOT NULL DEFAULT 'problem',
+    title        VARCHAR(200) NOT NULL,
+    content      TEXT NOT NULL,
+    contact      VARCHAR(200),
+    context_json LONGTEXT,
+    status       VARCHAR(16) NOT NULL DEFAULT 'open',
+    resolved_at  DATETIME,
+    resolved_by  INT NULL,
+    created_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at   DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_feedback_status (status, created_at),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL,
+    FOREIGN KEY (resolved_by) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- v67: 反馈附件元数据（#357）。文件本体在 data/answer-card/feedback/<uuid>/，随数据目录备份。
+CREATE TABLE IF NOT EXISTS feedback_attachments (
+    id           INT AUTO_INCREMENT PRIMARY KEY,
+    feedback_id  INT NOT NULL,
+    filename     VARCHAR(255) NOT NULL,
+    stored_path  VARCHAR(500) NOT NULL,
+    mime         VARCHAR(150),
+    size_bytes   BIGINT NOT NULL,
+    created_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_feedback_attachments_feedback (feedback_id),
+    FOREIGN KEY (feedback_id) REFERENCES feedback_reports(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

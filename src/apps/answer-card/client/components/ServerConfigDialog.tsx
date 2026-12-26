@@ -48,9 +48,12 @@ function saveUrl(url: string): void {
 
 export function ServerConfigDialog({ mode, open, onOpenChange, onSaved, saveRef }: Props) {
   const [serverUrl, setServerUrl] = useState(loadUrl);
-  const [apiKey, setApiKey] = useState(() => getStoredApiKey() ?? "");
+  const [apiKey, setApiKey] = useState(() => {
+    const current = loadUrl();
+    return current ? (getStoredApiKey(current) ?? "") : "";
+  });
   const [showKey, setShowKey] = useState(false);
-  const [testStatus, setTestStatus] = useState<"" | "testing" | "ok" | "fail">("");
+  const [testStatus, setTestStatus] = useState<"" | "testing" | "reachable" | "ok" | "fail">("");
   const [testMessage, setTestMessage] = useState("");
   // 安全（R32）：跨机明文 HTTP 的显式同意。初值取「已保存地址是否曾被勾选过」，
   // 之后一旦目标 host 变化就清零——同意是给某一个 host:port 的，不随地址搬家。
@@ -71,10 +74,19 @@ export function ServerConfigDialog({ mode, open, onOpenChange, onSaved, saveRef 
     hostRef.current = typedHost;
     setAllowInsecure(false);
   }, [typedHost]);
+  // 审查 P1-4：切换目标服务器地址时自动切换到该服务器自己的密钥槽（未保存过则清空），
+  // 杜绝旧服务器 API Key 跟着地址切换一起保存到新服务器。
+  const normalizedUrlRef = useRef(typedUrl);
+  useEffect(() => {
+    if (normalizedUrlRef.current === typedUrl) return;
+    normalizedUrlRef.current = typedUrl;
+    setApiKey(typedUrl ? (getStoredApiKey(typedUrl) ?? "") : "");
+  }, [typedUrl]);
 
   const initialKey = (() => {
     try {
-      return getStoredApiKey() ?? "";
+      const current = loadUrl();
+      return current ? (getStoredApiKey(current) ?? "") : "";
     } catch {
       return "";
     }
@@ -125,8 +137,8 @@ export function ServerConfigDialog({ mode, open, onOpenChange, onSaved, saveRef 
       if (res.ok && body.ok === true && body.capabilities?.scannerClientApi === true) {
         if (!key) throw new Error("服务器可达，请填写 API Key 后验证上传权限");
         if (!sendKey) {
-          setTestStatus("ok");
-          setTestMessage(`服务器可达，但 ${base} 是跨机明文 HTTP，未发送 API Key。勾选下方确认后才能验证上传权限并保存`);
+          setTestStatus("reachable");
+          setTestMessage(`服务器可达。该地址使用明文 HTTP，已暂停发送 API Key；勾选下方确认后才能验证上传并保存`);
           return;
         }
         const authRes = await fetch(`${base}/api/scanner/upload/check`, {
@@ -173,8 +185,9 @@ export function ServerConfigDialog({ mode, open, onOpenChange, onSaved, saveRef 
       return;
     }
     saveUrl(serverUrl);
-    setServerUrl(loadUrl()); // 回显归一化后的实际生效地址
-    storeApiKey(apiKey.trim() || null);
+    const savedNormalizedUrl = loadUrl();
+    setServerUrl(savedNormalizedUrl); // 回显归一化后的实际生效地址
+    storeApiKey(apiKey.trim() || null, savedNormalizedUrl);
     // 同意只留给当前这一个 host:port；改成 https/回环时把历史明文同意一并清掉。
     // 评审 P2：已获许可的地址也要一并保住——它命中许可时 decision.reason 是
     // explicit-allowance 而不是 blocked-plaintext，下面这句只按后者补发，
@@ -200,8 +213,8 @@ export function ServerConfigDialog({ mode, open, onOpenChange, onSaved, saveRef 
   const form = (
     <div className="flex flex-col gap-3">
       <p className="m-0 text-xs text-muted-foreground">
-        扫描、识别和账号登录始终在本机完成。填入服务器地址和 API Key 后，可将扫描结果上传到远端服务器。
-        跨机部署请填写 <code className="font-mono">https://</code> 地址；明文 HTTP 只在勾选确认后才会发送凭据。
+        扫描、识别和账号登录始终在本机完成。填写服务器地址和 API Key 后，可将扫描结果上传到远端服务器。
+        跨机部署请使用 <code className="font-mono">https://</code> 地址；明文 HTTP 仅在勾选确认后发送凭据。
       </p>
       {blockedByActiveJobs && (
         <p className="m-0 rounded border border-destructive-border bg-destructive-soft px-2 py-1 text-xs text-destructive-fg">
@@ -234,20 +247,23 @@ export function ServerConfigDialog({ mode, open, onOpenChange, onSaved, saveRef 
       {insecureTarget && (
         <div className="m-0 rounded border border-warning-border bg-warning-soft px-2 py-1.5 text-xs text-warning-foreground">
           <p className="m-0">
-            <code className="font-mono">{typedHost}</code> 是<strong>跨机明文 HTTP</strong>：
-            API Key 与登录凭据会以明文经过整个网段，同网段任何人都能截走它，而这把 Key 能向服务器写入扫描结果。
-            正式部署请改用 <code className="font-mono">https://</code> 地址（本机 <code className="font-mono">127.0.0.1</code> 不受此限）。
+            <code className="font-mono">{typedHost}</code> 使用明文 HTTP。登录凭据和 API Key 会在网络中明文传输，
+            同网段的人可能截获并写入扫描结果。正式部署请改用 <code className="font-mono">https://</code> 地址；
+            本机 <code className="font-mono">127.0.0.1</code> 不受影响。
           </p>
           <label className="mt-1.5 flex cursor-pointer items-start gap-2">
             <Checkbox
               checked={allowInsecure}
-              onCheckedChange={(checked) => setAllowInsecure(checked === true)}
+              onCheckedChange={(checked) => {
+                setAllowInsecure(checked === true);
+                setTestStatus("");
+              }}
               disabled={testStatus === "testing"}
               className="mt-0.5"
             />
             <span>
-              我确认这是<strong>隔离的内网测试环境</strong>，允许向 <code className="font-mono">{typedHost}</code> 明文发送凭据。
-              未勾选时不会保存该地址，上传也不会发出 API Key。
+              我确认这是<strong>隔离的内网测试环境</strong>，允许向该地址发送凭据。
+              未勾选时不会保存该地址，也不会发送 API Key。
             </span>
           </label>
         </div>
@@ -298,6 +314,7 @@ export function ServerConfigDialog({ mode, open, onOpenChange, onSaved, saveRef 
             服务器可达，上传权限有效
           </Badge>
         )}
+        {testStatus === "reachable" && <span role="status" className="text-xs text-warning-foreground">{testMessage}</span>}
         {testStatus === "fail" && <Badge tone="danger" dot>{testMessage || "连接失败"}</Badge>}
         <Button
           variant="primary"

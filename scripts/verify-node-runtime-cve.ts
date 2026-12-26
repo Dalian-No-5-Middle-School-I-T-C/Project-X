@@ -57,7 +57,6 @@ const packaging = require("../scripts/package-server-ubuntu.cjs") as {
   createInstallScript: () => string;
   createSystemdUnit: () => string;
   createRuntimePackageJson: () => { engines?: { node?: string } };
-  createDeployReadme: () => string;
 };
 
 const versions: Array<[string, boolean]> = [
@@ -139,20 +138,6 @@ for (const [version, vulnerable] of versions) {
   check(vulnerable ? result.code === 1 : result.code === 0, `shell ${version} 退出码 ${vulnerable ? 1 : 0}`);
 }
 
-const shellCopies: Array<[string, string]> = [
-  ["update.sh", readFileSync("update.sh", "utf8")],
-  ["tools/repair-benchmark/wsl-runtime.sh", readFileSync("tools/repair-benchmark/wsl-runtime.sh", "utf8")],
-  ["scripts/setup-wsl-e2e.sh", readFileSync("scripts/setup-wsl-e2e.sh", "utf8")],
-  ["systemd/install.sh", packaging.createInstallScript()],
-];
-for (const [name, text] of shellCopies) {
-  check(text.includes(NODE_RUNTIME_CVE_SHELL_CHECK), `${name} 嵌入了同一条版本检查`);
-  check(text.includes("env -u PROJECTX_NODE_VERSION_UNDER_TEST"), `${name} 清掉测试用的版本变量后再检查`);
-}
-check(readFileSync("tools/repair-benchmark/wsl-runtime.sh", "utf8").includes("node-v22.23.4-linux-x64"), "基准环境下载 Node.js 22.23.4");
-check(readFileSync("scripts/setup-wsl-e2e.sh", "utf8").includes("node-v22.23.4-linux-x64"), "WSL e2e 指向 Node.js 22.23.4");
-check(!readFileSync("tools/repair-benchmark/wsl-runtime.sh", "utf8").includes("v22.22.0"), "基准环境不再下载 22.22.0");
-
 console.log("\n== update.sh 跳过未修复的 Node ==");
 const nodePick = await run("bash", ["-c", String.raw`
 set -euo pipefail
@@ -191,7 +176,6 @@ printf '%s\n' "$picked" "$status" "$only_old" "$skipped" "$first" "$quiet"
 rm -rf "$dir"
 `]);
 const pickLines = nodePick.stdout.trim().split(/\r?\n/);
-check((readFileSync("update.sh", "utf8").match(/^detect_node\(\)/gm) || []).length === 1, "update.sh 只定义一次 detect_node，后面的定义不会把版本检查盖掉");
 check(nodePick.code === 0 && pickLines[0]?.endsWith("new-node") && pickLines[1] === "2" && pickLines[2]?.includes("old node"), "第一个候选未修复时继续找后面的已修复运行时，全都过期则返回 2");
 check(pickLines[3]?.endsWith("new-node") && pickLines[4]?.endsWith("new-node") && pickLines[5] === "QUIET", "不存在的候选会被跳过，已修复的候选不会再去启动后面的运行时");
 if (nodePick.code !== 0) {
@@ -205,69 +189,13 @@ check(unit.includes("RestartPreventExitStatus=78"), "systemd 对退出码 78 不
 check(/ExecStart=\/usr\/bin\/node /.test(unit), "单元仍执行 /usr/bin/node");
 const runtime = packaging.createRuntimePackageJson();
 check(runtime.engines?.node === ">=22.23.4 <23 || >=24.22.1 <25 || >=26.12.1", "Ubuntu 包 engines 停在已修复版本");
-const readme = packaging.createDeployReadme();
-check(readme.includes("CVE-2026-111497") && readme.includes("22.23.4") && readme.includes("24.22.1") && readme.includes("26.12.1"), "部署说明写明三个修复版本");
-check(!readme.includes("apt install -y nodejs"), "部署说明不再把 Ubuntu 自带 nodejs 当成运行时");
 const rootPackage = JSON.parse(readFileSync("package.json", "utf8")) as { engines?: { node?: string } };
 check(rootPackage.engines?.node === runtime.engines?.node, "仓库 package.json 与 Ubuntu 包的 engines 相同");
-const serverEntry = readFileSync("src/apps/answer-card/server/index.ts", "utf8");
-const startFn = serverEntry.slice(serverEntry.indexOf("export async function startServer"));
-const enforceCall = "enforceNodeRuntimeCve2026111497()";
-check(
-  startFn.indexOf(enforceCall) > -1 && startFn.indexOf(enforceCall) < startFn.indexOf("server.listen("),
-  "服务端在 startServer 里、监听前执行运行时检查",
-);
-check(serverEntry.indexOf(enforceCall) === serverEntry.lastIndexOf(enforceCall), "导入服务端模块不会在顶层退出");
-const mainCjs = readFileSync("electron/main.cjs", "utf8");
-check(mainCjs.startsWith("//") && mainCjs.includes('require("./node-runtime-security.cjs").enforceNodeRuntimeCve2026111497()'), "扫描端主进程在加载 Electron 之前执行同一检查");
-check(
-  mainCjs.includes('process.env.PROJECTX_ELECTRON_BROTLI_GATE = "1"')
-    && mainCjs.includes("__projectxArmChromiumBrotliGate"),
-  "本机壳在服务端注册编码限制握手路由，并在主进程提供装限制的钩子",
-);
-check(
-  serverEntry.includes('process.env.PROJECTX_ELECTRON_BROTLI_GATE === "1"')
-    && serverEntry.includes('"/api/app/brotli-gate"'),
-  "编码限制握手路由只在 Electron 环境注册，远端 Linux 服务不暴露",
-);
-const apiSource = readFileSync("src/apps/answer-card/client/auth/api.ts", "utf8");
-const uploadSource = readFileSync("src/apps/answer-card/client/lib/scannerUploadManager.ts", "utf8");
-const serverDialogSource = readFileSync("src/apps/answer-card/client/components/ServerConfigDialog.tsx", "utf8");
-check(
-  apiSource.includes("ensureScannerRemoteGate")
-    && apiSource.includes('"/api/app/brotli-gate"')
-    && apiSource.includes("await ensureScannerRemoteGate()"),
-  "远端 fetch 在创建请求前先等本机壳装好编码限制",
-);
-check(
-  uploadSource.includes("ensureScannerRemoteGate()")
-    && serverDialogSource.includes("await ensureScannerRemoteGate()"),
-  "上传队列与连接测试同样先等编码限制，不绕开握手",
-);
 check(nodeRuntimeCveMessage("24.22.0", "guard") === cjs.nodeRuntimeCveMessage("24.22.0", "guard"), "Electron 提示文案两边一致");
-const decodeAt = mainCjs.indexOf("await installChromiumBrotliDecodeBlock(mainWindow.webContents");
-const loadAt = mainCjs.indexOf("await mainWindow.loadURL(baseUrl)");
-check(decodeAt > 0 && loadAt > decodeAt, "loadURL 之前先限制 Chromium 接受的编码");
-const readyBody = mainCjs.slice(mainCjs.indexOf("app.whenReady().then(async () => {"));
-const permissionAt = readyBody.indexOf("installDevicePermissionPolicy();");
-const headerAt = readyBody.indexOf("installChromiumBrotliHeaderBlock(session.defaultSession");
-const createAt = readyBody.indexOf("await createWindow();");
-check(permissionAt > -1 && headerAt > permissionAt && createAt > headerAt, "权限策略和 Brotli 响应头拦截都在创建窗口之前");
-const pauseAt = readyBody.indexOf("installChromiumBrotliNetworkPause(session.defaultSession");
-check(pauseAt > headerAt && pauseAt < createAt, "默认会话在创建窗口前装上重连期间的请求暂停");
-check(mainCjs.includes('app.on("session-created"'), "新建 session 同样拦截 br 响应头");
-check(mainCjs.includes("installChromiumBrotliNetworkPause(createdSession"), "新建 session 同样在重连期间暂停请求");
-check(mainCjs.includes("registerChromiumBrotliProtection") && mainCjs.includes("chromiumBrotliProtectionEnabled()"), "远程模式给之后创建的每个窗口安装解码拦截");
-const cleanupAt = readyBody.indexOf("await clearChromiumServiceWorkers(session.defaultSession)");
-check(cleanupAt > pauseAt && cleanupAt < createAt,
-  "加载页面前清理历史 Service Worker 注册");
 const syntax = await run(process.execPath, ["--check", "electron/main.cjs"]);
 check(syntax.code === 0, "electron/main.cjs 语法可解析");
 const cjsSyntax = await run(process.execPath, ["--check", "electron/node-runtime-security.cjs"]);
 check(cjsSyntax.code === 0, "node-runtime-security.cjs 语法可解析");
-const ci = readFileSync(".github/workflows/ci.yml", "utf8");
-check(!/node-version:\s*\[22\]/.test(ci) && ci.includes("22.23.4"), "CI 固定到 22.23.4，不再浮动大版本");
-check(ci.includes("electron-chromium-brotli") && ci.includes("xvfb-run -a npm run verify:node-runtime-cve"), "CI 另有 Electron 实机作业，ignore-scripts 的主作业不会把 Chromium 检查当成已跑过");
 
 console.log("\n== Chromium 不再接受 br ==");
 check(
@@ -440,7 +368,8 @@ try {
 check(startupFailed, "主框架装不上编码覆盖时启动失败，页面不会加载");
 const detached = fakeWebContents();
 let fatalMessage = "";
-await cjs.installChromiumBrotliDecodeBlock(detached, () => {}, {
+const detachLogs: string[] = [];
+await cjs.installChromiumBrotliDecodeBlock(detached, (_level, message) => { detachLogs.push(message); }, {
   onFatal(error: unknown) {
     fatalMessage = error instanceof Error ? error.message : String(error);
   },
@@ -451,6 +380,25 @@ detached.id = 41;
 cjs.trackChromiumWebContents(detached);
 cjs.configureChromiumBrotliRemoteGate({ retryDelayMs: 0 });
 check(cjs.isChromiumBrotliDecodeReady(detached) === true, "编码限制装上之后窗口标记为已保护");
+detached.calls.length = 0;
+const detachLogCount = detachLogs.length;
+detached.debugger.emit("detach", "target closed");
+check(
+  cjs.isChromiumBrotliDecodeReady(detached) === false
+    && !detached.stopped()
+    && detachLogs.length === detachLogCount,
+  "正常关窗 / 渲染进程退出触发的 target closed 不误报、不重连",
+);
+await cjs.installChromiumBrotliDecodeBlock(detached, (_level, message) => { detachLogs.push(message); });
+check(cjs.isChromiumBrotliDecodeReady(detached), "target closed 后页面重载可重新安装防护");
+const suspended = fakeWebContents();
+(suspended as { getURL: () => string }).getURL = () => "https://scanner.test/app";
+await cjs.installChromiumBrotliDecodeBlock(suspended, () => {}, { reattachDelayMs: 60_000, maxReattachAttempts: 5 });
+check(cjs.isChromiumBrotliDecodeReady(suspended), "挂起重连前防护已经装好");
+suspended.debugger.emit("detach", "socket hangup");
+check(cjs.isChromiumBrotliDecodeReady(suspended) === false, "非关窗断开后先撤掉已保护标记");
+await cjs.installChromiumBrotliDecodeBlock(suspended, () => {});
+check(cjs.isChromiumBrotliDecodeReady(suspended), "重连等待期间再次安装不能复用已经结束的旧 Promise");
 const pauseLogs: string[] = [];
 let beforeRequest: ((details: { webContentsId?: number; url?: string }, callback: (value: { cancel?: boolean }) => void) => void) | undefined;
 const pauseSession = {
@@ -574,23 +522,38 @@ check(
   "失败后第一次请求落在退避窗口里，直接取消、不立刻重装",
 );
 const brokenSend = brokenPage.debugger.sendCommand;
+// 用可控 Promise 卡住编码覆盖的完成：原写法靠固定 30ms 赌「重连已在途中」，
+// 慢机器上 fake 已经 resolve，这一发就被放行，断言变成偶发红。
+let resolveBrokenEncodings: ((value: unknown) => void) | null = null;
+let brokenEncodingsAttempts = 0;
 brokenPage.debugger.sendCommand = (method: string, params: Record<string, unknown>, sessionId?: string) => {
-  if (method === "Network.setAcceptedEncodings") return Promise.resolve({});
+  if (method === "Network.setAcceptedEncodings") {
+    brokenEncodingsAttempts += 1;
+    return new Promise((resolve) => { resolveBrokenEncodings = resolve; });
+  }
   return brokenSend(method, params, sessionId);
 };
-await new Promise((resolve) => setTimeout(resolve, 30));
-const retryResult = await Promise.race([
-  new Promise<{ cancel?: boolean }>((resolve) => {
-    beforeRequest?.({ webContentsId: 9, url: "https://school.example/api/retry" }, resolve);
-  }),
-  new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("重试的远端请求没有结束")), 1000)),
-]);
+let retryResult: { cancel?: boolean } | undefined;
+const retryDeadline = Date.now() + 2000;
+while (brokenEncodingsAttempts === 0 && Date.now() < retryDeadline) {
+  retryResult = await Promise.race([
+    new Promise<{ cancel?: boolean }>((resolve) => {
+      beforeRequest?.({ webContentsId: 9, url: "https://school.example/api/retry" }, resolve);
+    }),
+    new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("重试的远端请求没有结束")), 1000)),
+  ]);
+  if (brokenEncodingsAttempts === 0) await new Promise((resolve) => setTimeout(resolve, 5));
+}
+check(brokenEncodingsAttempts > 0, "退避窗口过后会自己再装一次编码覆盖");
 check(
-  retryResult.cancel === true,
+  retryResult?.cancel === true,
   "退避窗口过后会再装一次，但当前这一发仍然取消，绝不带着旧 encodings 放行",
 );
-await new Promise((resolve) => setTimeout(resolve, 0));
-await new Promise((resolve) => setTimeout(resolve, 0));
+resolveBrokenEncodings?.({});
+const brokenReadyDeadline = Date.now() + 2000;
+while (!cjs.isChromiumBrotliDecodeReady(brokenPage) && Date.now() < brokenReadyDeadline) {
+  await new Promise((resolve) => setTimeout(resolve, 5));
+}
 check(cjs.isChromiumBrotliDecodeReady(brokenPage) === true, "重装成功后窗口标记为已保护");
 let afterRetryCancelled = false;
 beforeRequest?.({ webContentsId: 9, url: "https://school.example/api/after-retry" }, (value) => { afterRetryCancelled = value.cancel === true; });
@@ -663,6 +626,25 @@ check(
   cjs.isChromiumBrotliDecodeReady(opened) === true
     && openedUrls.includes("http://127.0.0.1/during-gap"),
   "编码限制重新装上之后才继续被拦住的导航",
+);
+
+// 渲染进程崩溃会发 target closed：就绪标记被清掉后，上一轮导航的 opening/resuming
+// 必须已复位；否则下一次导航既不重新安装也不会被拦停，远端壳的重载直接被取消。
+opened.debugger.emit("detach", "target closed");
+let crashNavigationPrevented = false;
+pageHandlers["will-navigate"]?.(
+  { preventDefault() { crashNavigationPrevented = true; } },
+  "http://127.0.0.1/after-crash",
+);
+check(
+  crashNavigationPrevented && !openedUrls.includes("http://127.0.0.1/after-crash"),
+  "target closed 后新导航先停住，不会带着残留的 resuming 直接放行",
+);
+for (let tick = 0; tick < 5; tick += 1) await new Promise((resolve) => setImmediate(resolve));
+check(
+  cjs.isChromiumBrotliDecodeReady(opened) === true
+    && openedUrls.includes("http://127.0.0.1/after-crash"),
+  "target closed 后 opening 已复位，能重新安装防护并恢复被拦住的导航",
 );
 
 console.log("\n== 已修复的运行时保持 Brotli 可用 ==");

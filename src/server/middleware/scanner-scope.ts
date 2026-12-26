@@ -366,6 +366,25 @@ export function requireScannerRecordScope(params: { recordIdParam?: string } = {
 }
 
 /**
+ * 扫描端直扫与上传共用的可选 examId 严格解析器（审查 P2-1）：
+ * 仅接受正安全整数或纯数字正整数字符串，拒绝 "0x10"、"16.0"、"+16"、"1.6e1"、布尔值与数组。
+ */
+export function parseOptionalPositiveExamId(
+  raw: unknown
+): { ok: true; examId: number | null } | { ok: false; message: string } {
+  if (raw === undefined || raw === null || raw === "") {
+    return { ok: true, examId: null };
+  }
+  const parsed = typeof raw === "number"
+    ? raw
+    : (typeof raw === "string" && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : NaN);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    return { ok: false, message: "examId 必须为正整数" };
+  }
+  return { ok: true, examId: parsed };
+}
+
+/**
  * 只有 cardId 的请求共用的考试范围校验（PR #312 复核 CR3，本次抽成函数）。
  *
  * 返回值 true 表示放行；false 表示**响应已经写出**，调用方直接 return。
@@ -383,8 +402,47 @@ export async function enforceScannerCardScope(
   req: Request,
   res: Response,
   cardId: string,
-  opts: { wholePaperRead?: boolean } = {}
+  opts: { wholePaperRead?: boolean; examId?: number | null } = {}
 ): Promise<boolean> {
+  const explicitExamId = typeof opts.examId === "number" && Number.isSafeInteger(opts.examId) && opts.examId > 0
+    ? opts.examId
+    : null;
+
+  if (explicitExamId !== null) {
+    const exam = await getMysqlDb().get<{ id: number; card_id: string | null }>(
+      "SELECT id, card_id FROM exams WHERE id = ?",
+      explicitExamId
+    );
+    if (!exam) return refuseUnbound(res, "指定的考试不存在");
+    if (await isExamSoftDeleted(explicitExamId)) return refuseUnbound(res, "考试不存在或已按数据保留策略清理");
+    if (String(exam.card_id ?? "") !== cardId) {
+      res.status(409).json({ code: "EXAM_CARD_MISMATCH", message: "所选考试与答题卡不匹配，请重新选择考试" });
+      return false;
+    }
+    if (isMachineCaller(req)) {
+      const card = await new CardRepository().findById(cardId);
+      if (!card) return refuseUnbound(res, "答题卡不存在");
+      return true;
+    }
+    if (!req.user) {
+      if (isAuthEnforced()) { res.status(401).json({ message: "未提供认证令牌" }); return false; }
+      return true;
+    }
+    if (req.user.role_name === "student") {
+      res.status(403).json({ message: "权限不足：扫描原卷仅限阅卷侧访问" }); return false;
+    }
+    const visible = await getVisibleExamIds(req.user);
+    if (visible !== null && !visible.includes(explicitExamId)) {
+      res.status(403).json({ message: "权限不足：无权访问所选考试" }); return false;
+    }
+    const scope = await resolveScanPageScope(req.user, cardId, [explicitExamId]);
+    attachScanPageScope(res, scope);
+    if (opts.wholePaperRead && scope.restricted) {
+      res.status(403).json({ message: "权限不足：整卷原图预览需要整份答题卡的阅卷权限" }); return false;
+    }
+    return true;
+  }
+
   if (isMachineCaller(req)) return await enforceMachineCardBinding(res, cardId);
   if (!req.user) {
     if (isAuthEnforced()) { res.status(401).json({ message: "未提供认证令牌" }); return false; }

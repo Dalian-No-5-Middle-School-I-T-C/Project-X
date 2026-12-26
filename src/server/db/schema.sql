@@ -253,6 +253,7 @@ CREATE TABLE IF NOT EXISTS subjective_question_images (
     asset_id       TEXT NOT NULL,
     original_name  TEXT,
     width_mm       REAL,
+    placement_json TEXT,
     height_mm      REAL,
     align          TEXT DEFAULT 'left',         -- left / center / right
     sort_order     INTEGER DEFAULT 0
@@ -318,6 +319,7 @@ CREATE TABLE IF NOT EXISTS exams (
     review_enabled INTEGER DEFAULT 0,            -- v1.9.0: 0=未开启网阅 1=已开启
     exam_mode      TEXT NOT NULL DEFAULT 'formal', -- v34: quiz=晨测(全量权限) formal=大考(精细权限，默认)
     show_original_paper INTEGER DEFAULT 0,         -- v54: 0=不向学生展示原卷 1=成绩发布后可查看原卷与答案解析
+    answer_key_mode     TEXT NOT NULL DEFAULT 'text', -- v68: text=学生看逐题文字答案 file=学生看教师上传的答案原文件
     created_by    INTEGER REFERENCES users(id),
     created_at    DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at    DATETIME DEFAULT CURRENT_TIMESTAMP
@@ -465,7 +467,8 @@ CREATE TABLE IF NOT EXISTS answer_block_crops (
     score_breakdown  TEXT,
     claimed_by       INTEGER REFERENCES users(id),
     claimed_at       DATETIME,
-    claim_count      INTEGER NOT NULL DEFAULT 0,
+    claim_count          INTEGER NOT NULL DEFAULT 0,
+    correction_revision  INTEGER,
     created_at       DATETIME DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(source_type, source_record_id, block_id, page_number, segment_index)
 );
@@ -477,6 +480,8 @@ CREATE TABLE IF NOT EXISTS twain_scan_sessions (
     warnings_json TEXT,
     id          TEXT PRIMARY KEY,
     card_id     TEXT NOT NULL,
+    exam_id     INTEGER,
+    exam_origin TEXT,
     name        TEXT NOT NULL DEFAULT '',
     dpi         INTEGER NOT NULL DEFAULT 300,
     duplex      INTEGER NOT NULL DEFAULT 1,
@@ -531,6 +536,7 @@ CREATE TABLE IF NOT EXISTS twain_student_grading_results (
 );
 
 CREATE INDEX IF NOT EXISTS idx_twain_sessions_card ON twain_scan_sessions(card_id);
+-- v73 adds idx_twain_sessions_exam after upgrading existing session tables.
 CREATE INDEX IF NOT EXISTS idx_twain_records_session ON twain_scan_records(session_id);
 CREATE INDEX IF NOT EXISTS idx_twain_records_card ON twain_scan_records(card_id);
 CREATE INDEX IF NOT EXISTS idx_twain_records_student ON twain_scan_records(student_id);
@@ -845,3 +851,36 @@ CREATE TABLE IF NOT EXISTS scan_correction_pages (
  layout_json TEXT NOT NULL, recognition_json TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
  modified_by INTEGER, modified_at VARCHAR(32), recovery_fingerprint VARCHAR(64), PRIMARY KEY (source_type, source_id)
 );
+
+-- v66: 问题反馈（#357）。反馈落本系统数据库，不依赖 GitHub；
+-- 用户被删除后保留反馈正文，账号信息以快照列留存。
+CREATE TABLE IF NOT EXISTS feedback_reports (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id      INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    username     TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    role_name    TEXT NOT NULL DEFAULT '',
+    category     TEXT NOT NULL DEFAULT 'problem',
+    title        TEXT NOT NULL,
+    content      TEXT NOT NULL,
+    contact      TEXT,
+    context_json TEXT,
+    status       TEXT NOT NULL DEFAULT 'open',
+    resolved_at  DATETIME,
+    resolved_by  INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at   DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_status ON feedback_reports(status, created_at);
+
+-- v67: 反馈附件元数据（#357）。文件本体在 data/answer-card/feedback/<uuid>/，随数据目录备份。
+CREATE TABLE IF NOT EXISTS feedback_attachments (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    feedback_id  INTEGER NOT NULL REFERENCES feedback_reports(id) ON DELETE CASCADE,
+    filename     TEXT NOT NULL,
+    stored_path  TEXT NOT NULL,
+    mime         TEXT,
+    size_bytes   INTEGER NOT NULL,
+    created_at   DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_attachments_feedback ON feedback_attachments(feedback_id);

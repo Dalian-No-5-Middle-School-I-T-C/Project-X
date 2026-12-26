@@ -1355,6 +1355,90 @@ MIGRATIONS.push({ version: 64, name: "scan-correction-provenance", up(db) {
 // 这里只记录版本，保持两端迁移号对齐。
 MIGRATIONS.push({ version: 65, name: "question-number-decimals", up() {} });
 
+// v66: 问题反馈（#357）。教师和管理员都可提交，管理员在全局设置统一处理。
+MIGRATIONS.push({ version: 66, name: "feedback-reports", up(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS feedback_reports (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id      INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    username     TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    role_name    TEXT NOT NULL DEFAULT '',
+    category     TEXT NOT NULL DEFAULT 'problem',
+    title        TEXT NOT NULL,
+    content      TEXT NOT NULL,
+    contact      TEXT,
+    context_json TEXT,
+    status       TEXT NOT NULL DEFAULT 'open',
+    resolved_at  DATETIME,
+    resolved_by  INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at   DATETIME DEFAULT CURRENT_TIMESTAMP
+  ); CREATE INDEX IF NOT EXISTS idx_feedback_status ON feedback_reports(status, created_at);`);
+} });
+
+// v67: 反馈附件元数据（#357）。文件本体在 data/answer-card/feedback/<uuid>/，随数据目录备份。
+MIGRATIONS.push({ version: 67, name: "feedback-attachments", up(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS feedback_attachments (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    feedback_id  INTEGER NOT NULL REFERENCES feedback_reports(id) ON DELETE CASCADE,
+    filename     TEXT NOT NULL,
+    stored_path  TEXT NOT NULL,
+    mime         TEXT,
+    size_bytes   INTEGER NOT NULL,
+    created_at   DATETIME DEFAULT CURRENT_TIMESTAMP
+  ); CREATE INDEX IF NOT EXISTS idx_feedback_attachments_feedback ON feedback_attachments(feedback_id);`);
+} });
+
+/**
+ * 迁移 68：考试级「本次正确答案」展示模式。
+ *
+ * v54 只有一条下发通道：教师上传的答案文件留在服务端做 OCR/核对，学生永远只看到
+ * exam_answer_keys 里的文字。教师想要「把答案 PDF/扫描图原样发给学生」时，
+ * 只能指望 OCR 把内容识别得够准，识别失败就没有答案可看。
+ * 此处新增 exams.answer_key_mode：'text'（沿用文字答案，默认，历史数据行为不变）
+ * 与 'file'（把已上传的 exam_answer_key_pages 原样下发）。存量考试不迁移数据，
+ * 老库升级后仍是 'text'，不会出现「升级完答案突然变成一堆文件」的意外。
+ * 号位说明：本支最初写的是 64，合 main 时 64/65 已被占用。
+ * v66/v67 留给 #358 的 feedback-reports / feedback-attachments，本迁移登记为 68，
+ * 已跑过反馈版本的库仍会补上 answer_key_mode。
+ */
+MIGRATIONS.push({ version: 68, name: "exam-answer-key-mode", up(db) {
+  addColumnIfMissing(db, "exams", "answer_key_mode", "TEXT NOT NULL DEFAULT 'text'");
+} });
+
+// v69 (PR #373 P1): 切块行绑定订正快照 revision，upload-payload 不得混搭新快照与旧切块。
+MIGRATIONS.push({ version: 69, name: "answer-block-crops-correction-revision", up(db) {
+  addColumnIfMissing(db, "answer_block_crops", "correction_revision", "INTEGER");
+  db.exec(`
+    UPDATE answer_block_crops
+    SET correction_revision = (
+      SELECT revision FROM scan_correction_pages
+      WHERE scan_correction_pages.source_type = answer_block_crops.source_type
+        AND scan_correction_pages.source_id = answer_block_crops.source_record_id
+    )
+    WHERE correction_revision IS NULL
+      AND source_type IN ('twain_scan_record', 'scan_record')
+  `);
+} });
+
+// Pre-release v69 also stamped legacy crops whose producing image was unknown.
+MIGRATIONS.push({ version: 71, name: "invalidate-unverified-crop-revisions", up(db) {
+  db.exec("UPDATE answer_block_crops SET correction_revision = NULL WHERE correction_revision IS NOT NULL");
+} });
+
+MIGRATIONS.push({ version: 72, name: "question-image-placement", up(db) {
+  addColumnIfMissing(db, "subjective_question_images", "placement_json", "TEXT");
+} });
+
+// v73: 扫描会话显式绑定 exam_id 与 exam_origin（#392），支持扫描端按考试选择、消歧一卡多考并在服务端兜底隔离远端暂存会话。
+MIGRATIONS.push({ version: 73, name: "scanner-session-exam-id", up(db) {
+  addColumnIfMissing(db, "twain_scan_sessions", "exam_id", "INTEGER");
+  addColumnIfMissing(db, "twain_scan_sessions", "exam_origin", "TEXT");
+  if (hasTable(db, "twain_scan_sessions")) {
+    db.exec("CREATE INDEX IF NOT EXISTS idx_twain_sessions_exam ON twain_scan_sessions(exam_id)");
+  }
+} });
+
 export function runMigrations(db: Database.Database): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS schema_migrations (

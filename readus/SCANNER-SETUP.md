@@ -70,7 +70,8 @@
    - **TWAIN 扫描仪直扫**：先安装好扫描仪驱动，在工作台内直接发起扫描；检测不到数据源时**不阻止扫描**，可留空使用系统默认扫描仪或手工填写数据源名称。
    - **图片文件导入**：把提前扫好的图片文件批量导入。
 4. 系统在本机自动完成识别与客观题判分（原生 OMR 引擎），进度实时可见，可中途取消。
-5. 阅卷完成后可查看结果；「图片去向」为「上传服务器」时结果上传远端汇总分析。
+5. 按班级分批扫描时：工作台左侧在已经有批次后提供「继续扫描」，沿用当前扫描仪和分辨率再开一批。扫描设置里打开「一直待命」后，这一班扫完会自动再等下一班，把答题卡放进进纸器就会接着扫，点「结束」才停。各班结果都留在「扫描后处理」里一起核对。
+6. 阅卷完成后可查看结果；「图片去向」为「上传服务器」时结果上传远端汇总分析。
 
 > 登录页的「使用说明」按钮内置了操作帮助，遇到界面问题可随时打开查看。
 
@@ -95,6 +96,7 @@ ADF 驱动报告剩余传输数为 0、且支持托盘状态复核时，系统�
 | 连续放多张只录进 1 张（进纸照常走） | 2026-10-11 修复：原生桥扫描前显式设置 `CAP_XFERCOUNT=-1`。TWAIN 规范该能力默认值为 1，不设置时部分驱动（柯达 i3000 实测）只交付 1 页。**需使用本次及以后重新构建的 `scanner-bridge.exe`** |
 | 单次批扫张数上限 | 工作台「单次最多张数」按**张**填写（0=不限，最高 400 张），发往服务端时按单/双面折算成页数；扫描子进程超时按页数自适应，不再被旧的 10 分钟硬超时截断 |
 | 扫描推进到某张后长时间不动 | 在工作台「扫描设置」中调整**等纸超时（秒）**（默认 60 秒，可设 2–120）：老机器进纸慢可调大，调小可更快跳过空位 |
+| 想按班级分批扫，不想每班重新打开设置 | 已有批次时，工作台左侧点「继续扫描」。若要换班时不用再点，在扫描设置打开「一直待命」：这一班扫完后扫描仪继续等，放上下一班答题卡就接着扫，点「结束」停止。已扫完的各班在「扫描后处理」里一起核对 |
 | 重传旧扫描页时提示**「该扫描会话已完成，页面不可再改写」**（HTTP 409） | 2026-10-04 起的安全收紧：会话一旦完成，其上传令牌即失效，不能再覆盖已入库的图片与成绩。**新建一次扫描会话**重扫即可，已入库成绩与其阅卷切图的归属不受影响 |
 | 选择的 DPI 与驱动或图片不一致 | 更新扫描端后，桥接在所有设备配置完成后设置英寸单位与 X/Y DPI，并回读及核对每帧实际分辨率，JPEG 同步保存 DPI。现场在 `main.log` 中搜索 `ICAP_UNITS`、`DPI requested=` 和 `image DPI requested=`，可查看请求值、生效值与实际输出；驱动拒绝或覆盖设置会明确报错。显示驱动窗口时请保持 DPI 与应用选项一致 |
 | 上传被 **400 / 413** 拒绝 | 按上限处理（单一来源 `src/shared/scanUploadLimits.ts`）：单个会话最多 800 页（400 张卡双面连扫）；扫描页单张 50 MiB；题块切图单次最多 50 张、单张 12 MiB、一次请求累计 160 MiB；导入阅卷单次最多 300 张、累计 1 GiB。降低 DPI/分辨率或分批上传即可。其中「一次请求累计字节」超限会返回 `UPLOAD_BUDGET_EXCEEDED` 并在提示里写明上限，其余档位只给通用的超限文案。**这些是默认值而不是写死的数**：整套批量确实超限时，管理员可用 `PROJECTX_UPLOAD_MAX_SESSION_PAGES`、`PROJECTX_UPLOAD_MAX_BATCH_TOTAL_MIB` 等环境变量在服务端放宽（体积按 MiB 填），每档都有安全天花板，超出会被夹紧；改完重启后看启动日志 `[upload-limits] …` 一行确认实际生效值，详见 README「API 接口一览」下的上传限制说明 |
@@ -109,6 +111,7 @@ ADF 驱动报告剩余传输数为 0、且支持托盘状态复核时，系统�
 
 - macOS / Linux 使用 MinGW 交叉构建 Windows 10 32 位 MSI：`npm run package:scanner:win32:cross`；便携版使用 `npm run package:scanner:win32:portable:cross`，依赖与验收范围见 [Windows32位扫描端交叉打包](Windows32位扫描端交叉打包.md)。
 - 打包命令：`npm run electron:msi:ia32`（MSI）/ `electron:pack:ia32`（目录）/ `electron:dist:ia32`（便携版）。脚本已自动串联：构建 → better-sqlite3 ia32 重编译 → sharp ia32 二进制补齐 → **VC++ 运行库落位** → electron-builder。
+- Windows x64 的 `electron:pack` / `electron:dist` / `electron:msi` 会先运行 `electron:install`（`node node_modules/electron/install.js`），再把 `node_modules/electron/dist` 交给 electron-builder。`electron:dev` 同样先执行 `electron:install` 再启动 `electron .`。Electron 43 起 `npm install` 不会下载这份二进制。
 - VC++ 运行库由 `scripts/stage-vc-runtime.cjs`（`npm run native:runtime[:ia32]`）从本机 VS 安装中提取，落地到 `resources/native/<arch>/`，随后由 `extraResources` 整目录带入安装包（app-local 部署，免管理员权限）。因此 `resources/native/win-ia32`、`resources/native/win-x64` 下的 `msvcp140*.dll` / `vcruntime140*.dll` / `concrt140.dll` **属于随包资产，必须提交到仓库**。
 - 打包机建议设置镜像变量加速下载：`ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/`、`ELECTRON_BUILDER_BINARIES_MIRROR=https://npmmirror.com/mirrors/electron-builder-binaries/`。
 

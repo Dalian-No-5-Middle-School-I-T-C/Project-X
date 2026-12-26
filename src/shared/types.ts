@@ -1,5 +1,6 @@
 import type { HistogramBin, NormalityResult, QQPoint, ThresholdBand } from "./stats";
 import type { RichTextRun } from "./richText";
+import type { AnswerKeyMode } from "./answerKeyMode";
 
 export type ObjectiveMode = "single" | "multiple" | "indefinite";
 export type ObjectiveDensity = "loose" | "normal" | "compact" | "dense";
@@ -82,6 +83,16 @@ export type ObjectiveBlock = {
   questions?: ObjectiveQuestionConfig[];
 };
 
+export type QuestionImage = {
+  assetId: string;
+  originalName?: string;
+  widthMm: number;
+  heightMm: number;
+  align: "left" | "center" | "right";
+  /** 旧卡缺省时保留原有留白。新图默认紧凑排版，拖动后按题框左上角定位。 */
+  placement?: { lockAspectRatio: boolean; legacyFlow?: boolean; offsetXmm?: number; offsetYmm?: number };
+};
+
 export type SubjectiveQuestion = {
   id: string;
   number: SubjectiveQuestionNumber;
@@ -94,13 +105,7 @@ export type SubjectiveQuestion = {
   lineGrid?: LineGridConfig;
   essayGrid?: EssayGridConfig;
   scoreGrid?: ScoreGridConfig;
-  images?: Array<{
-    assetId: string;
-    originalName?: string;
-    widthMm: number;
-    heightMm: number;
-    align: "left" | "center" | "right";
-  }>;
+  images?: QuestionImage[];
   minHeightMm: number;
 };
 
@@ -161,7 +166,8 @@ export type AnswerCard = {
   studentInfo: StudentInfoSettings;
   bodyBlocks: BodyBlock[];
   sided: "single" | "double";
-  layoutVersion: 1 | 2;
+  /** V2 introduced compact score cells. V3 paginates objective blocks by printed height. */
+  layoutVersion: 1 | 2 | 3;
   updatedAt: string;
   /**
    * 服务端维护的保存计数器：每次 PUT 落库 +1，客户端只读。
@@ -416,7 +422,11 @@ export type RecognitionBlockCrop = {
 
 export type AnswerBlockCropSourceType = "scan_record" | "twain_scan_record";
 
+export type ReviewImage = { id: string; imageUrl: string; pageNumber: number; segmentIndex: number; widthPx: number; heightPx: number };
+
 export type AnswerBlockCrop = {
+  reviewImages?: ReviewImage[];
+  reviewIssue?: string;
   id: string;
   cardId: string;
   examId?: number | null;
@@ -544,6 +554,8 @@ export type SubjectiveQuestionGrade = {
 };
 
 export type CombinedGradingRow = ObjectiveGradingRow & {
+  inputIndex?: number;
+  uploadPayloadUrl?: string;
   objectiveScore: number;
   objectiveMaxScore: number;
   subjectiveScore: number;
@@ -556,6 +568,7 @@ export type CombinedGradingRow = ObjectiveGradingRow & {
 
 export type CombinedGradingBatchResult = {
   batchId: string;
+  cardVersion?: string;
   cardId: string;
   rows: CombinedGradingRow[];
   persistence?: GradingPersistenceResult;
@@ -835,6 +848,8 @@ export type ExamRecord = {
   score_published?: number;
   /** 原卷/答案解析可见性（v54）：0=不向学生展示 1=成绩公布后可查看；缺省视为 0 */
   show_original_paper?: number;
+  /** 正确答案展示模式（v66）：text=逐题文字答案 file=答案原文件直发；缺省视为 text */
+  answer_key_mode?: AnswerKeyMode;
   created_at: string;
 };
 
@@ -1554,6 +1569,7 @@ export interface GroupRankingRow {
 
 /** 大考排名响应 */
 export interface GroupRankingResponse {
+  totalScoreMode: "raw" | "assigned";
   groupId: number;
   groupName: string;
   totalStudents: number;
@@ -1856,6 +1872,9 @@ export interface GroupClassComparisonResponse {
 
 /** 争议卷条目 */
 export interface DisputeItem {
+  reviewImages?: ReviewImage[];
+  reviewIssue?: string;
+  questionNumbers: number[];
   cropId: string;
   studentId: number;
   studentName: string;

@@ -20,6 +20,8 @@ export interface ExamRecord {
   score_published?: number;
   /** v54: 0=不向学生展示原卷 1=成绩公布后可查看原卷与逐题答案解析 */
   show_original_paper?: number;
+  /** v66: 正确答案展示模式 text=逐题文字答案 file=答案原文件直发（缺列的旧库按 text） */
+  answer_key_mode?: string;
   assigned_formula: string | null;
   retention_policy_id: number | null;
   exam_mode?: string;
@@ -40,11 +42,14 @@ export interface ScanRecordInput {
 }
 
 export class ExamRepository {
-  private db: DbAdapter;
+  /** 显式传入的是事务连接，必须固定；否则每次取当前单例，恢复后不能还拿着已关闭的库。 */
+  private readonly bound?: DbAdapter;
 
-  constructor(db: DbAdapter = getMysqlDb()) {
-    this.db = db;
+  constructor(db?: DbAdapter) {
+    this.bound = db;
   }
+
+  private get db(): DbAdapter { return this.bound ?? getMysqlDb(); }
 
   async createExam(params: {
     name: string; card_id: string; grade_id?: number; class_id?: number;
@@ -94,9 +99,19 @@ export class ExamRepository {
   }): Promise<ExamRecord[]> {
     // 考试日期语义与 listExamsForSelection 保持一致：取答题卡 exam_date，缺省回退创建日期
     // #246 auto_delete：按保留策略软删除（exam_archives.is_deleted=1）的考试不再出现在列表
-    let sql = `SELECT e.*, COALESCE(ac.exam_date, date(e.created_at)) as exam_date
+    // #392：补齐答题卡标题、年级/班级名与应考/已录统计，使扫描端本机与远端模式展示一致
+    let sql = `SELECT e.*,
+        ac.title as card_title,
+        ac.sided as card_sided,
+        g.name as grade_name,
+        c.name as class_name,
+        COALESCE(ac.exam_date, date(e.created_at)) as exam_date,
+        (SELECT COUNT(*) FROM exam_participants ep WHERE ep.exam_id = e.id) as participant_count,
+        (SELECT COUNT(*) FROM student_scores ss WHERE ss.exam_id = e.id) as graded_count
       FROM exams e
       LEFT JOIN answer_cards ac ON ac.id = e.card_id
+      LEFT JOIN grades g ON g.id = e.grade_id
+      LEFT JOIN classes c ON c.id = e.class_id
       WHERE 1=1
         AND NOT EXISTS (SELECT 1 FROM exam_archives ea WHERE ea.exam_id = e.id AND ea.is_deleted = 1)`;
     const params: unknown[] = [];

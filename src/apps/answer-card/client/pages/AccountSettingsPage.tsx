@@ -4,6 +4,7 @@ import {
   BrainCircuit,
   Database,
   Gauge,
+  MessageSquareWarning,
   Monitor,
   Moon,
   Sun,
@@ -15,6 +16,7 @@ import { fetchJson, authFetch } from "../auth/api";
 import { backgroundWriteSession } from "../lib/backgroundOpacityWrites";
 import { cn } from "../lib/utils";
 import { SkinSwitcher, SKIN_OPTIONS } from "../components/SkinSwitcher";
+import { FeedbackSection } from "../components/FeedbackSection";
 import {
   Button,
   Checkbox,
@@ -32,7 +34,7 @@ import {
   TabsTrigger,
 } from "../components/ui/v2";
 
-type SettingsTab = "grading" | "client" | "ai" | "db";
+type SettingsTab = "grading" | "client" | "ai" | "feedback" | "db";
 
 /**
  * /account-settings 路由页：个人「账号设置」（阅卷/客户端/AI/数据存储）。
@@ -80,6 +82,10 @@ export function AccountSettingsPage() {
   // 本来就该保留：无脑回退会把学生的 AI 页签也锁死。
   const activeSettingsTab: SettingsTab =
     !canEditGradingSettings && settingsTab === "grading" ? "client" : settingsTab;
+  // 单机免登录模式没有提交人身份：不显示反馈入口，避免「看得见但提交必 401」。
+  const canUseFeedback = Boolean(user) && !isStudent;
+  const visibleSettingsTab: SettingsTab =
+    !canUseFeedback && activeSettingsTab === "feedback" ? "client" : activeSettingsTab;
   // 五轮C1：侧边栏自动展开（客户端级 localStorage 设置，原误放系统级配置页，迁至此「外观/皮肤」区）
   const [railAutoExpand, setRailAutoExpand] = useState(() => {
     try { return localStorage.getItem("projectx-rail-auto-expand") === "true"; } catch { return false; }
@@ -296,14 +302,20 @@ export function AccountSettingsPage() {
           <div className="min-w-0">
             <h1 className="mb-0 text-lg font-semibold text-foreground">账号设置</h1>
             <p className="m-0 mt-1.5 text-xs text-muted-foreground">
-              {canEditGradingSettings ? "阅卷 · 客户端 · AI 服务商 · 数据存储" : "客户端 · AI 服务商"}
+              {[
+                canEditGradingSettings ? "阅卷" : null,
+                "客户端",
+                "AI 服务商",
+                isAdmin && isElectron ? "数据存储" : null,
+                canUseFeedback ? "问题反馈" : null,
+              ].filter(Boolean).join(" · ")}
             </p>
           </div>
         </div>
 
         {/* v2 Tabs 默认横向：顶部 Tab 条 + 内容区全宽自然排布（绕开 vertical 列布局塌缩） */}
         <Tabs
-          value={activeSettingsTab}
+          value={visibleSettingsTab}
           onValueChange={(v) => setSettingsTab(v as SettingsTab)}
         >
           <TabsList className="px-5">
@@ -319,6 +331,11 @@ export function AccountSettingsPage() {
             <TabsTrigger value="ai">
               <BrainCircuit size={15} /> AI 设置
             </TabsTrigger>
+            {canUseFeedback && (
+              <TabsTrigger value="feedback">
+                <MessageSquareWarning size={15} /> 问题反馈
+              </TabsTrigger>
+            )}
             {isAdmin && isElectron && (
               <TabsTrigger value="db">
                 <Database size={15} /> 数据存储
@@ -408,7 +425,7 @@ export function AccountSettingsPage() {
                     />
                   }
                   label="明暗模式"
-                  description="亮色/暗色即时生效，为设备级偏好（仅皮肤随账号同步）"
+                  description="亮色/暗色即时生效，仅在本设备保存；界面皮肤会跟随账号。"
                 />
                 <ControlRow
                   reverse
@@ -423,7 +440,7 @@ export function AccountSettingsPage() {
                     />
                   }
                   label="侧边栏自动展开"
-                  description="收起后鼠标移到侧边栏时自动展开；关闭后仍可点击圆形按钮展开并正常导航（仅本机当前浏览器生效）"
+                  description="收起后，鼠标移到侧边栏会自动展开；关闭后可用圆形按钮展开。仅在本机浏览器生效。"
                 />
               </section>
 
@@ -499,6 +516,12 @@ export function AccountSettingsPage() {
               AI 服务由管理员在「全局设置」中统一配置。所有账号共用当前启用的服务商；如需切换或配置 API，请联系管理员。
             </div>
           </TabsContent>
+
+          {canUseFeedback && (
+            <TabsContent value="feedback" className="px-5 py-5">
+              <FeedbackSection mode="mine" />
+            </TabsContent>
+          )}
 
           <TabsContent value="db" className="flex flex-col gap-4 px-5 py-5">
             <div className="flex max-w-xl flex-col gap-4">

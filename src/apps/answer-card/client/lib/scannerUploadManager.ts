@@ -3,14 +3,20 @@
 // 协议沿用服务端既有三步接口：POST sessions → POST pages(逐页 multipart) → POST complete。
 // 韧性：单页自动重试 2 次（退避 1s/3s，同 token 服务端幂等覆盖）；断线/api_disabled 转 paused，
 // 网络恢复自动续传；存在彻底失败页时不发 complete（服务端会话保持可续传态）。
-import { authFetch, ensureScannerRemoteGate, getStoredApiKey, remoteScannerFetch } from "../auth/api";
+import {
+  authFetch,
+  ensureScannerRemoteGate,
+  getStoredApiKey,
+  isResolvedUrlMatchingServerBase,
+  remoteScannerFetch,
+} from "../auth/api";
 import { SERVER_URL_KEY, readServerUrl } from "./scannerMode";
 import { assertCredentialTransportAllowed } from "./remoteCredentialTransport";
 import { serverStatus, type ServerStatusKind } from "./remoteServerStatus";
 import { applyScanStudentId, uniqueScanConflictCards } from "../../../../shared/scanPages";
-import { damagedScanUploadRecoverySessionId, forgetScanUploadRecovery, scanUploadRecoveryState, readScanUploadRecovery, rememberQueuedGroup, writeScanUploadRecovery } from "./scannerUploadLedger";
+import { damagedScanUploadRecoverySessionId, forgetScanUploadRecovery, hasCompletedScanUploadRecovery, isGroupQueued, scanUploadRecoveryState, readScanUploadRecovery, rememberQueuedGroup, writeScanUploadRecovery } from "./scannerUploadLedger";
 import type { ScanBatchFailure, ScanConflictCard, ScanBatchResponse } from "../../../../shared/scanPages";
-import type { CombinedGradingRow } from "../../../../shared/types";
+import type { CombinedGradingRow, CombinedRecognitionResult } from "../../../../shared/types";
 
 export type UploadJobKind = "scan" | "import";
 export type UploadJobStatus =
@@ -41,17 +47,27 @@ export function isUploadLocking(status: UploadJobStatus, remoteSessionId?: strin
 /** 改分锁的来源，决定界面文案与能不能「放弃续传」。 */
 export type GroupUploadBlock = "in-flight" | "partial-pages" | "completion-pending" | "recovery-damaged" | null;
 
+type UploadRecognition = CombinedRecognitionResult & {
+  cropImages?: Array<Record<string, unknown> & { dataBase64: string }>;
+  cardVersion?: string;
+  correctionRevision?: number;
+};
+
 export interface UploadPageInput {
   pageNum: number;
   side: "front" | "back";
   getBlob: () => Promise<Blob>;
+  uploadPayloadUrl?: string;
   getCorrection?: () => Promise<import("../../../../shared/types").CombinedRecognitionResult | undefined>;
   /** Stable card group and layout page from the local session summary. */
   groupId?: string;
   layoutPage?: number;
   /** Local immutable scan record used to verify a restored page mapping. */
   recordId?: string;
+  /** 上传进行中的显式改号。有订正快照时不使用，避免用入队时的旧学号盖住新订正。 */
   studentId?: string;
+  /** 已保存的分组学号，供没有坐标快照的旧卷回退。 */
+  fallbackStudentId?: string;
 }
 
 export interface StartUploadInput {
@@ -71,6 +87,14 @@ export interface StartUploadInput {
   paperSize?: string;
   /** 本机扫描会话。同一张卡的 groupId 会跨会话重号，有它才能判断是不是同一份原卷。 */
   localSessionId?: string;
+  /** 本场考试。远端重复卷按姓名匹配时用；没有就只能手输考号。 */
+  examId?: number | null;
+  /**
+   * 审查 P1-1：仅当用户明确从远端服务器列表选中考试时携带的权威远端考试 ID 与来源地址。
+   * 绝不能把本机推断/回退的 examId 混发给远端 /api/scanner/upload/sessions。
+   */
+  remoteExamId?: number | null;
+  remoteExamServerUrl?: string;
   pages: UploadPageInput[];
 }
 
@@ -94,6 +118,8 @@ export interface UploadJobSnapshot {
   /** 非终态提示：相关联的冲突（如重复学号撤出），不影响任务继续上传 */
   notice?: string;
   canCorrectStudentId: boolean;
+  /** 上传时已知的考试。远端冲突卡用它做姓名联想。 */
+  examId?: number | null;
 }
 
 export interface UploadManagerSnapshot {
@@ -113,6 +139,8 @@ interface PageRecord {
   studentId?: { status: string; value: string };
   anchor?: PageRecord;
   pairingError?: string;
+  prepared?: { image: Blob; recognition: UploadRecognition; cropForm?: FormData; cropCount: number };
+  imageUploaded?: boolean;
 }
 
 interface JobRecord {
@@ -128,6 +156,9 @@ interface JobRecord {
   name: string;
   cardId: string;
   localSessionId?: string;
+  examId?: number | null;
+  remoteExamId?: number | null;
+  remoteExamServerUrl?: string;
   /** 安全 R35：随会话创建上报的卡版本指纹，服务端据此拒绝旧版本上传 */
   cardVersion: string;
   dpi: number;
@@ -144,8 +175,10 @@ interface JobRecord {
   /** 快照：创建时的远端地址与 Key，后续 page/complete 始终发往同一服务器，避免切服后把 A 的 session 发往 B */
   remoteBase: string;
   apiKey: string | null;
-  /** 用户取消标志：暂停/队列中任务被取消后置真，使挂起的 runWithRetry 原地退出 */
+  /** 取消后，挂起的上传在恢复时退出，后续响应不再写入恢复记录。 */
   cancelled: boolean;
+  /** 取消任务时立刻中断在途请求与退避等待，避免卡住串行队列。 */
+  abortController: AbortController;
   failures?: ScanBatchFailure[];
   /** 非终态提示：相关联的冲突（如重复学号撤出），不影响任务继续上传 */
   notice?: string;
@@ -189,7 +222,8 @@ function readRemoteBase(): string {
 
 function defaultTimeoutSignal(ms: number): AbortSignal {
   const controller = new AbortController();
-  setTimeout(() => void controller.abort(), ms);
+  const timer = setTimeout(() => void controller.abort(), ms);
+  (timer as unknown as { unref?: () => void }).unref?.();
   return controller.signal;
 }
 
@@ -216,21 +250,23 @@ function isConfigError(err: unknown): boolean {
   return typeof status === "number" && status >= 400 && status < 500;
 }
 
-async function httpError(res: Response): Promise<Error & { status?: number }> {
+async function httpError(res: Response): Promise<Error & { status: number; code?: string }> {
+  let code: string | undefined;
   let message = `HTTP ${res.status}`;
   try {
-    const body = (await res.json()) as { message?: string };
+    const body = (await res.json()) as { message?: string; code?: string };
+    if (typeof body.code === "string") code = body.code;
     if (typeof body.message === "string" && body.message) message = body.message;
   } catch {
     /* ignore */
   }
-  const err = new Error(message) as Error & { status?: number };
-  err.status = res.status;
-  return err;
+  return Object.assign(new Error(message), { status: res.status, code });
 }
 
 /** 页面数据用后即弃：ia32 目标内存有限，Blob/File 闭包不能整场滞留 */
 function releasePage(page: PageRecord): void {
+  page.prepared = undefined;
+  page.input.getCorrection = undefined;
   page.input.getBlob = () => Promise.reject(new Error("页面数据已释放"));
 }
 
@@ -243,13 +279,47 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
   const pageTimeoutMs = deps.pageTimeoutMs ?? 120_000;
   const genId = deps.genId ?? defaultGenId;
 
+  function linkedRequestSignal(j: JobRecord, upstream?: AbortSignal | null): { signal: AbortSignal; cleanup: () => void } {
+    if (!upstream) return { signal: j.abortController.signal, cleanup: () => {} };
+    const merged = new AbortController();
+    const forward = () => merged.abort();
+    if (j.abortController.signal.aborted || upstream.aborted) {
+      merged.abort();
+      return { signal: merged.signal, cleanup: () => {} };
+    }
+    j.abortController.signal.addEventListener("abort", forward, { once: true });
+    upstream.addEventListener("abort", forward, { once: true });
+    return {
+      signal: merged.signal,
+      cleanup: () => {
+        j.abortController.signal.removeEventListener("abort", forward);
+        upstream.removeEventListener("abort", forward);
+      },
+    };
+  }
+
   function jobFetch(j: JobRecord): (url: string, init?: RequestInit) => Promise<Response> {
-    // 注入的 mock（冒烟测试）直接使用，不走快照
-    if (baseRemoteFetch !== remoteScannerFetch) return baseRemoteFetch;
+    // 注入的 mock（冒烟测试）仍绑定任务取消信号，让强制取消可立刻中断在途请求。
+    if (baseRemoteFetch !== remoteScannerFetch || !j.remoteBase) {
+      return (url: string, init?: RequestInit) => {
+        if (j.cancelled) return Promise.reject(cancelledError(j));
+        const { signal, cleanup } = linkedRequestSignal(j, init?.signal);
+        try {
+          return baseRemoteFetch(url, { ...init, signal }).finally(cleanup);
+        } catch (error) {
+          cleanup();
+          return Promise.reject(error);
+        }
+      };
+    }
     // 快照：用创建时的 base/key，避免切服后把 A 的 session 发往 B
-    if (!j.remoteBase) return baseRemoteFetch;
     return (url: string, init?: RequestInit) => {
       const headers = new Headers(init?.headers);
+      const isAbsolute = /^[a-z][a-z0-9+.-]*:/i.test(url);
+      const resolved = isAbsolute ? url : `${j.remoteBase}${url.startsWith("/") ? url : `/${url}`}`;
+      if (isAbsolute && !isResolvedUrlMatchingServerBase(resolved, j.remoteBase)) {
+        return Promise.reject(new Error("上传请求目标与任务绑定服务器不一致，拒绝发送凭据"));
+      }
       const sendsCredential = Boolean(j.apiKey) || headers.has("X-Api-Key") || headers.has("Authorization");
       // 安全（R32）：快照里记的是**建任务时**的地址，闸门必须按这个地址判，
       // 否则「先配 https 建任务、再改成 http」会把 Key 送到明文目标上。
@@ -262,9 +332,12 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
         }
       }
       if (j.apiKey && !headers.has("X-Api-Key")) headers.set("X-Api-Key", j.apiKey);
-      const resolved = /^[a-z][a-z0-9+.-]*:/i.test(url) ? url : `${j.remoteBase}${url.startsWith("/") ? url : `/${url}`}`;
       // 与 remoteScannerFetch 同一口径：先装好编码限制，再创建远端请求。
-      return ensureScannerRemoteGate().then(() => fetch(resolved, { ...init, headers }));
+      return ensureScannerRemoteGate().then(() => {
+        if (j.cancelled) throw cancelledError(j);
+        const { signal, cleanup } = linkedRequestSignal(j, init?.signal);
+        return fetch(resolved, { ...init, headers, signal }).finally(cleanup);
+      });
     };
   }
 
@@ -295,6 +368,7 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
   }
 
   function persistRecovery(job: JobRecord, completed = false): void {
+    if (job.cancelled) return;
     const groupId = recoveryGroup(job);
     if (groupId === null || !job.remoteSessionId) return;
     writeScanUploadRecovery(job.cardId, job.localSessionId!, groupId, {
@@ -359,6 +433,7 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
         notice: j.notice,
         canCorrectStudentId: new Set(j.pages.map(p => p.input.groupId ?? `sheet:${p.input.pageNum}`)).size === 1,
         reviewCards: j.reviewCards,
+        examId: j.examId ?? null,
         results: j.results,
         resultRows: j.resultRows,
       })),
@@ -392,6 +467,8 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
     if (j && j.remoteBase) {
       const currentBase = readRemoteBase();
       if (currentBase && j.remoteBase !== currentBase) return true;
+      // 审查 P1-1：绑定了远端考试的任务必须发往原服务器；若服务器配置被清空同样暂停。
+      if (j.remoteExamId !== null && !currentBase) return true;
     }
     const kind = getServerKind();
     return kind === "offline" || kind === "api_disabled";
@@ -403,13 +480,22 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
     });
   }
 
+  function wakePausedJob(j: JobRecord): void {
+    const waiter = j.pauseWaiter;
+    j.pauseWaiter = null;
+    waiter?.();
+  }
+
 /** 网络/探活变化时由接线层调用：放行满足恢复条件的暂停任务（孤悬任务维持暂停） */
   function notifyNetworkChanged(): void {
+    const currentBase = readRemoteBase();
     for (const j of jobs) {
       if (j.status === "paused" && !shouldPauseNow(j)) {
-        const w = j.pauseWaiter;
-        j.pauseWaiter = null;
-        w?.();
+        // 审查 P1-4：切回原服务器时，仅从原服务器专属槽位刷新尚未建会话任务的 API Key，绝不混入其他服务器密钥。
+        if (!j.remoteSessionId && j.remoteBase && j.remoteBase === currentBase) {
+          j.apiKey = getStoredApiKey(j.remoteBase);
+        }
+        wakePausedJob(j);
       }
     }
   }
@@ -422,11 +508,30 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
       throw Object.assign(new Error("未能确定本机答题卡版本，请重新选择该答题卡（联网同步）后再上传"), { noRetry: true });
     }
     const fetcher = jobFetch(j);
+    // 审查 P1-1：已显式绑定远端考试的任务必须严格匹配原服务器地址，禁止省略 examId 退化上传到另一台服务器。
+    const normalizedOrigin = (j.remoteExamServerUrl ?? "").trim().replace(/\/+$/, "");
+    let explicitExamId: number | undefined;
+    if (j.remoteExamId != null) {
+      if (
+        !Number.isSafeInteger(j.remoteExamId)
+        || j.remoteExamId <= 0
+        || !normalizedOrigin
+        || normalizedOrigin !== j.remoteBase
+        || (readRemoteBase() && readRemoteBase() !== j.remoteBase)
+      ) {
+        throw Object.assign(
+          new Error("所选远端考试与当前服务器不一致，已阻止上传；请切回原服务器后重试"),
+          { noRetry: true }
+        );
+      }
+      explicitExamId = j.remoteExamId;
+    }
     const res = await fetcher("/api/scanner/upload/sessions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         cardId: j.cardId,
+        ...(explicitExamId !== undefined ? { examId: explicitExamId } : {}),
         cardVersion: j.cardVersion,
         name: j.name,
         dpi: j.dpi,
@@ -444,17 +549,49 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
     return { sessionId: data.sessionId, tokens: data.uploadTokens };
   }
 
-  async function uploadPageOnce(j: JobRecord, page: PageRecord): Promise<void> {
-    const blobData = await page.input.getBlob();
-    // Linux receives recognition data; the Windows client owns the native recognizer.
+  /**
+   * 扫描端复用缓存：404 / 超时 / 5xx / 畸形 JSON 都当未命中，退回本机 includeCrops 识别。
+   * 401/403 与版本冲突仍向上抛出，不能静默吞掉。
+   */
+  async function tryReuseScanUploadPayload(
+    payloadUrl: string,
+    cardVersion: string,
+  ): Promise<UploadRecognition | null> {
+    try {
+      const cached = await (deps.localFetch ?? authFetch)(payloadUrl, { signal: timeoutSignal(pageTimeoutMs) });
+      if (cached.ok) {
+        let result: UploadRecognition;
+        try {
+          result = await cached.json() as UploadRecognition;
+        } catch {
+          return null;
+        }
+        if (result.cardVersion && result.cardVersion !== cardVersion) {
+          throw Object.assign(new Error("答题卡版本已变化，请重新识别后上传"), { noRetry: true });
+        }
+        return result;
+      }
+      if (cached.status === 404) return null;
+      if (cached.status === 401 || cached.status === 403) throw await httpError(cached);
+      return null;
+    } catch (error) {
+      if (error && typeof error === "object" && "noRetry" in error) throw error;
+      const status = (error as { status?: number }).status;
+      if (status === 401 || status === 403) throw error;
+      return null;
+    }
+  }
+
+  async function recognizeFreshPage(j: JobRecord, page: PageRecord, blobData: Blob): Promise<UploadRecognition> {
     const localForm = new FormData();
     localForm.append("file", blobData, `page_${page.input.pageNum}.jpg`);
     localForm.append("page", String(page.input.layoutPage ?? (page.input.side === "back" ? 2 : 1)));
     localForm.append("dpi", String(j.dpi));
     localForm.append("includeCrops", "1");
     localForm.append("identityMode", j.identityMode);
+    localForm.append("cardVersion", j.cardVersion);
     const recognized = await (deps.localFetch ?? authFetch)(`/api/cards/${encodeURIComponent(j.cardId)}/recognition`, {
-      method: "POST", body: localForm,
+      method: "POST", body: localForm, signal: timeoutSignal(pageTimeoutMs),
     });
     if (!recognized.ok) {
       const error = await httpError(recognized);
@@ -462,23 +599,46 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
         ? `单张图片 ${(blobData.size / 1024 / 1024).toFixed(1)} MiB 超过接收限制，请降低扫描分辨率或转换为 PNG/JPEG 后重试`
         : error.message;
       error.message = `本机识别失败（HTTP ${recognized.status}）：${detail}`;
-      // Preserve the status so deterministic 4xx failures are not uploaded repeatedly.
       throw error;
     }
-    const recognition = await recognized.json();
-    // Recognition still produces fresh crops; explicit local edits remain authoritative.
-    const corrected = await page.input.getCorrection?.();
-    if (corrected) {
-      recognition.questions = corrected.questions;
-      recognition.subjectiveQuestions = corrected.subjectiveQuestions;
-      recognition.studentId = corrected.studentId;
-      if (recognition.geometry && recognition.identity?.status !== "rejected") recognition.status = "ok";
+    return await recognized.json() as UploadRecognition;
+  }
+
+  async function prepareUploadPage(j: JobRecord, page: PageRecord): Promise<void> {
+    const blobData = await page.input.getBlob();
+    if (j.cancelled) return;
+    // Linux receives recognition data; the Windows client owns the native recognizer.
+    const recordId = page.input.recordId;
+    const payloadUrl = j.kind === "scan" && recordId
+      ? `/api/scanner/record/${encodeURIComponent(recordId)}/upload-payload` : page.input.uploadPayloadUrl;
+    const cached = payloadUrl ? await tryReuseScanUploadPayload(payloadUrl, j.cardVersion) : null;
+    if (j.cancelled) return;
+    const recognition = cached ?? await recognizeFreshPage(j, page, blobData);
+    if (j.cancelled) return;
+    // Versioned upload-payload may embed a correction snapshot, but teachers can still save
+    // newer edits after the job was queued — always re-read the persisted correction document.
+    const savedCorrection = await page.input.getCorrection?.();
+    if (j.cancelled) return;
+    if (savedCorrection) {
+      recognition.questions = savedCorrection.questions;
+      recognition.subjectiveQuestions = savedCorrection.subjectiveQuestions;
+      recognition.studentId = savedCorrection.studentId;
+      if (recognition.geometry && (recognition.identity as { status?: string } | undefined)?.status !== "rejected") recognition.status = "ok";
     }
-    // Dependencies are fixed when the job is created, independent of array adjacency,
-    // retry counts or network latency. Never borrow an ID across physical cards.
-    if (!corrected && page.input.studentId) {
-      applyScanStudentId(recognition, page.input.studentId);
-    } else if (page.anchor) {
+    let historicalId: string | undefined;
+    if (!cached && !savedCorrection && !page.input.studentId && page.input.fallbackStudentId && recordId) {
+      const response = await (deps.localFetch ?? authFetch)(`/api/scanner/record/${encodeURIComponent(recordId)}`, {
+        signal: timeoutSignal(pageTimeoutMs),
+      });
+      if (!response.ok) throw await httpError(response);
+      const record = await response.json() as { student_id?: string | null };
+      if (j.cancelled) return;
+      // A later side with no stored ID must be checked against its anchor using its own OCR.
+      historicalId = record.student_id || (page.anchor ? undefined : page.input.fallbackStudentId);
+    }
+    const override = page.input.studentId || historicalId;
+    if (!savedCorrection && override) applyScanStudentId(recognition, override);
+    if (page.anchor) {
       const inherited = page.anchor.studentId;
       if (recognition.studentId?.value && recognition.studentId.value !== inherited?.value) {
         throw new Error("同一份答题卡正反面学号不一致，请核对后重新上传");
@@ -488,7 +648,25 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
     if (recognition.status === "failed" || !recognition.studentId?.value) {
       throw new Error("本机未识别到有效学号，请检查答题卡后重试上传");
     }
-    page.studentId = recognition.studentId;
+    page.studentId = { status: recognition.studentId.status, value: recognition.studentId.value };
+    let cropForm: FormData | undefined;
+    if (recognition.cropImages?.length) {
+      cropForm = new FormData();
+      const manifest = recognition.cropImages.map(({ dataBase64, ...crop }, index) => {
+        const fileName = `crop_${index}.png`;
+        const bytes = Uint8Array.from(atob(dataBase64), c => c.charCodeAt(0));
+        cropForm!.append("crops", new Blob([bytes], { type: "image/png" }), fileName);
+        return { ...crop, fileName };
+      });
+      cropForm.append("manifest", JSON.stringify(manifest));
+    }
+    const cropCount = recognition.cropImages?.length ?? 0;
+    delete recognition.cropImages;
+    page.prepared = { image: blobData, recognition, cropForm, cropCount };
+  }
+
+  async function uploadPageImage(j: JobRecord, page: PageRecord): Promise<void> {
+    const { image: blobData, recognition } = page.prepared!;
     const form = new FormData();
     form.append("image", blobData, `page_${page.input.pageNum}.jpg`);
     form.append("token", page.token);
@@ -505,23 +683,35 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
       body: form,
       signal: timeoutSignal(pageTimeoutMs),
     });
+    if (j.cancelled) return;
     if (!res.ok) throw await httpError(res);
-    const cropImages = recognition.cropImages ?? [];
-    if (cropImages.length > 0) {
-      const cropForm = new FormData();
-      const manifest = cropImages.map(({ dataBase64, ...crop }: any, index: number) => {
-        const fileName = `crop_${index}.png`;
-        const bytes = Uint8Array.from(atob(dataBase64), c => c.charCodeAt(0));
-        cropForm.append("crops", new Blob([bytes], { type: "image/png" }), fileName);
-        return { ...crop, fileName };
-      });
-      cropForm.append("manifest", JSON.stringify(manifest));
+    if (page.prepared!.cropForm) {
+      const { fileName } = await res.json() as { fileName?: string };
+      if (j.cancelled) return;
+      if (fileName) page.prepared!.cropForm.set("imageReceipt", fileName);
+    }
+    page.imageUploaded = true;
+  }
+
+  async function uploadPageCrops(j: JobRecord, page: PageRecord): Promise<void> {
+    const { cropForm, cropCount } = page.prepared!;
+    if (cropForm) {
+      const fetcher = jobFetch(j);
       const cropResponse = await fetcher(`/api/scanner/upload/sessions/${j.remoteSessionId}/pages/${page.token}/crops`, {
         method: "POST", body: cropForm, signal: timeoutSignal(pageTimeoutMs),
       });
-      if (!cropResponse.ok) throw await httpError(cropResponse);
+      if (j.cancelled) return;
+      if (!cropResponse.ok) {
+        const error = await httpError(cropResponse);
+        if (j.cancelled) return;
+        if (error.status === 409 && error.code === "SCAN_IMAGE_REPLACED") {
+          page.imageUploaded = false;
+          page.prepared = undefined;
+        }
+        throw error;
+      }
       const saved = await cropResponse.json();
-      if (saved.skipped || saved.count !== cropImages.length) throw new Error("部分阅卷图块保存失败，请重试上传");
+      if (saved.skipped || saved.count !== cropCount) throw new Error("部分阅卷图块保存失败，请重试上传");
     }
   }
 
@@ -535,8 +725,10 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
       body: JSON.stringify({ cardVersion: j.cardVersion }),
       signal: timeoutSignal(pageTimeoutMs),
     });
+    if (j.cancelled) return;
     if (!res.ok) {
       const body = await res.clone().json().catch(() => ({}));
+      if (j.cancelled) return;
       if (Array.isArray(body.failures)) {
         j.failures = body.failures;
         j.reviewCards = pendingReviewCards(j.remoteSessionId!, body);
@@ -559,9 +751,10 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
       }
       throw await httpError(res);
     }
+    const body = await res.json().catch(() => ({}));
+    if (j.cancelled) return;
     j.failures = undefined;
     j.notice = undefined;
-    const body = await res.json().catch(() => ({}));
     j.reviewCards = body.reviewCards;
   }
 
@@ -573,24 +766,28 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
    *   转入暂停（保留重试机会），否则上抛；
    * - 恢复后从当前操作原地继续（resumePhase 由调用方维护）。
    */
-  /** 用户取消后让挂起的死跑退出：抛出可识别的取消错误 */
   function cancelledError(j: JobRecord): Error {
-    return Object.assign(new Error(`上传任务 ${j.id} 已取消`), { isJobCancelled: true });
+    return new Error(`上传任务 ${j.id} 已取消`);
   }
 
   async function runWithRetry<T>(j: JobRecord, phaseLabel: string, fn: () => Promise<T>): Promise<T> {
     let tries = 0;
     for (;;) {
-if (j.cancelled) throw cancelledError(j);
+      if (j.cancelled) throw cancelledError(j);
       if (shouldPauseNow(j)) {
+        const paused = waitForResume(j);
+        const currentBase = readRemoteBase();
+        const serverSwitched = Boolean(j.remoteBase && currentBase !== j.remoteBase);
         setStatus(
           j,
           "paused",
-          j.remoteBase && readRemoteBase() && j.remoteBase !== readRemoteBase()
-            ? `${phaseLabel}暂停：服务器已切换，原任务需取消后重新上传`
+          serverSwitched
+            ? (j.remoteExamId !== null
+              ? `${phaseLabel}暂停：所选考试属于原服务器（${j.remoteBase}），请切回原服务器后继续`
+              : `${phaseLabel}暂停：服务器已切换，原任务需取消后重新上传`)
             : `${phaseLabel}中断：已断线，网络恢复后将自动续传`,
         );
-        await waitForResume(j);
+        await paused;
         if (j.cancelled) throw cancelledError(j);
         setStatus(j, j.resumePhase, `网络已恢复，继续${phaseLabel}`);
         continue;
@@ -604,15 +801,25 @@ if (j.cancelled) throw cancelledError(j);
         if (tries > AUTO_RETRY_EXTRA) {
           if (shouldPauseNow(j)) {
             tries = 0; // 暂停后恢复重新给满重试预算
+            const paused = waitForResume(j);
             setStatus(j, "paused", `${phaseLabel}失败：${friendlyErr(err)}，已断线等待恢复…`);
-            await waitForResume(j);
+            await paused;
             if (j.cancelled) throw cancelledError(j);
             setStatus(j, j.resumePhase, `网络已恢复，继续${phaseLabel}`);
             continue;
           }
           throw err;
         }
-        await sleep(RETRY_BACKOFF_MS[Math.min(tries - 1, RETRY_BACKOFF_MS.length - 1)]);
+        const backoffMs = RETRY_BACKOFF_MS[Math.min(tries - 1, RETRY_BACKOFF_MS.length - 1)];
+        await new Promise<void>((resolve) => {
+          if (j.cancelled || j.abortController.signal.aborted) { resolve(); return; }
+          const onAbort = () => resolve();
+          j.abortController.signal.addEventListener("abort", onAbort, { once: true });
+          void sleep(backoffMs).then(() => {
+            j.abortController.signal.removeEventListener("abort", onAbort);
+            resolve();
+          });
+        });
       }
     }
   }
@@ -624,6 +831,7 @@ if (j.cancelled) throw cancelledError(j);
       setStatus(j, "creating", "正在创建上传会话…");
       try {
         const { sessionId, tokens } = await runWithRetry(j, "创建会话", () => createSession(j));
+        if (j.cancelled) return;
         j.remoteSessionId = sessionId;
         rememberSessionVersion(j, sessionId);
         j.pages.forEach((p, i) => {
@@ -632,7 +840,7 @@ if (j.cancelled) throw cancelledError(j);
         // Save the remote identity before sending pages. Closing a failed card can then restore this same session.
         persistRecovery(j);
       } catch (err) {
-        if ((err as { isJobCancelled?: boolean }).isJobCancelled) return;
+        if (j.cancelled) return;
         setStatus(j, "error", `创建会话失败：${friendlyErr(err)}`);
         return;
       }
@@ -651,6 +859,7 @@ if (j.cancelled) throw cancelledError(j);
           });
           if (!response.ok) throw await httpError(response);
           const batch = await response.json() as ScanBatchResponse;
+          if (j.cancelled) return;
           const completed = j.pages.filter(page => page.done);
           const groups = [...batch.results.map(result => ({ ...result, saved: result.saved })),
             ...batch.failures.map(failure => ({ ...failure, saved: false })),
@@ -667,14 +876,16 @@ if (j.cancelled) throw cancelledError(j);
               method: "POST", headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ groupId, studentId: j.pendingStudentId }), signal: timeoutSignal(pageTimeoutMs),
             });
+            if (j.cancelled) return;
             if (!corrected.ok) throw await httpError(corrected);
           }
           for (const page of completed) page.studentId = { status: "ok", value: j.pendingStudentId! };
         });
+        if (j.cancelled) return;
         j.pendingStudentId = undefined;
         persistRecovery(j);
       } catch (error) {
-        if ((error as { isJobCancelled?: boolean }).isJobCancelled) return;
+        if (j.cancelled) return;
         // Keep a failed-page marker so correction can be retried with another ID.
         for (const page of j.pages) if (!page.done) page.failed = true;
         setStatus(j, "error", `订正已上传面失败：${friendlyErr(error)}`);
@@ -686,24 +897,29 @@ if (j.cancelled) throw cancelledError(j);
     j.resumePhase = "uploading";
     let lastErrMsg = "";
     for (const page of j.pages) {
+      if (j.cancelled) return;
       if (page.done || page.failed) continue;
       setStatus(j, "uploading", `正在上传第 ${j.pages.indexOf(page) + 1}/${j.pages.length} 面（第 ${page.input.pageNum} 张${page.input.side === "front" ? "正面" : "背面"}）`);
       try {
         if (page.pairingError) throw new Error(page.pairingError);
         if (page.anchor && !page.anchor.done) throw new Error("同份答题卡的首页尚未成功，请重试失败页；背面不会借用其他学生的学号");
-        await runWithRetry(j, "上传", () => uploadPageOnce(j, page));
+        if (!page.prepared) await runWithRetry(j, "准备识别结果", () => prepareUploadPage(j, page));
+        if (!page.imageUploaded) await runWithRetry(j, "上传原图", () => uploadPageImage(j, page));
+        await runWithRetry(j, "上传切图", () => uploadPageCrops(j, page));
+        if (j.cancelled) return;
         page.done = true;
         persistRecovery(j);
         releasePage(page);
         notify();
       } catch (err) {
-        if ((err as { isJobCancelled?: boolean }).isJobCancelled) return;
+        if (j.cancelled) return;
         page.failed = true;
         lastErrMsg = friendlyErr(err);
         notify();
       }
     }
 
+    if (j.cancelled) return;
     const failedPages = j.pages.filter((p) => p.failed);
     if (failedPages.length > 0) {
       const nums = failedPages.map(p => `第 ${p.input.pageNum} 张${p.input.side === "front" ? "正面" : "背面"}`).join("、");
@@ -725,6 +941,7 @@ if (j.cancelled) throw cancelledError(j);
       // A restart after complete succeeds must retry only complete, never overwrite completed pages.
       persistRecovery(j);
       await runWithRetry(j, "提交会话", () => completeSession(j));
+      if (j.cancelled) return;
       persistRecovery(j, true);
       const groupId = recoveryGroup(j);
       if (groupId !== null && rememberQueuedGroup(j.cardId, j.localSessionId!, groupId)) {
@@ -733,7 +950,7 @@ if (j.cancelled) throw cancelledError(j);
       for (const p of j.pages) releasePage(p);
       setStatus(j, "done", `上传完成，${j.pages.length} 页已提交到服务器`);
     } catch (err) {
-      if ((err as { isJobCancelled?: boolean }).isJobCancelled) return;
+      if (j.cancelled) return;
       for (const p of j.pages) {
         if (p.done && !p.failed) releasePage(p);
       }
@@ -754,7 +971,7 @@ if (j.cancelled) throw cancelledError(j);
           await runJob(next);
         } catch (err) {
           // 兜底：runJob 内部异常不应卡死队列
-          if ((err as { isJobCancelled?: boolean }).isJobCancelled) continue;
+          if (next.cancelled) continue;
           if (next.status !== "done" && next.status !== "error" && next.status !== "cancelled") {
             next.status = "error";
             next.message = `上传任务异常中断：${err instanceof Error ? err.message : String(err)}`;
@@ -808,16 +1025,16 @@ if (j.cancelled) throw cancelledError(j);
    */
   function abandonGroupUpload(cardId: string, groupId: string, localSessionId: string): { ok: true } | { ok: false; message: string } {
     const block = groupUploadBlock(cardId, groupId, localSessionId);
-    if (block === "in-flight") return { ok: false, message: "这一卷正在上传，请等它传完或在进度卡里取消任务" };
+    if (block === "in-flight") return { ok: false, message: "这卷正在上传，请等上传完成或在进度卡里取消任务。" };
     if (block === "completion-pending") {
-      return { ok: false, message: "这一卷的页面都已上传，只差提交（重复学号这类冲突由服务器拒的）；请点「重试保存」或先处理冲突卷，放弃会再传出一份原卷" };
+      return { ok: false, message: "这卷的页面已上传，只差提交。请先重试保存或处理冲突卷；放弃会再传出一份原卷。" };
     }
     if (block === "recovery-damaged") {
-      return { ok: false, message: "本机恢复记录已损坏，无法确认服务器上这份卷是否已经入库；请先核对原上传会话，再用「已核对服务器，清除损坏记录」" };
+      return { ok: false, message: "本机上传记录已损坏，无法确认服务器上这份卷是否已入库。请先核对原上传会话，再清除本机记录。" };
     }
     const groupJobs = lockableGroupJobs(cardId, groupId, localSessionId);
     const foreign = groupJobs.filter(job => job.pages.some(page => page.input.groupId !== groupId));
-    if (foreign.length > 0) return { ok: false, message: "这一条任务里还有其他试卷，请在进度卡里逐条重试或取消" };
+    if (foreign.length > 0) return { ok: false, message: "这条任务里还有其他试卷，请在进度卡里逐条重试或取消。" };
     for (const job of groupJobs) {
       for (const page of job.pages) releasePage(page);
       const index = jobs.indexOf(job);
@@ -837,7 +1054,7 @@ if (j.cancelled) throw cancelledError(j);
 
   /**
    * 教师已按提示到服务器核对过原会话（那一卷没有已保存的成绩）后，清掉损坏的恢复记录。
-   * 这是唯一能解开 `recovery-damaged` 的入口：它删掉的可能是「已入库」的唯一线索，
+   * 清掉的记录可能是「已入库」的唯一线索，
    * 所以只在该状态下开放，且由调用方在核对后显式确认。
    */
   function discardDamagedRecovery(cardId: string, groupId: string, localSessionId: string): { ok: true; remoteSessionId: string | null } | { ok: false; message: string } {
@@ -876,13 +1093,49 @@ if (j.cancelled) throw cancelledError(j);
     return recovery && !recovery.completed ? "这份卷尚未上传完成，请恢复上传后再删除本机原图" : null;
   }
 
-  function releaseGroupForLocalDelete(cardId: string, groupId: string, localSessionId: string):
+  function releaseGroupForLocalDelete(
+    cardId: string, groupId: string, localSessionId: string, { force = false }: { force?: boolean } = {},
+  ):
     { ok: true; forgetLedger: boolean } | { ok: false; message: string } {
+    const matching = scanGroupJobs(cardId, groupId, localSessionId);
+    if (force) {
+      const isMixed = (job: JobRecord) => job.pages.some(page => page.input.groupId !== groupId);
+      if (matching.some(job => isMixed(job) && job.status !== "done" && job.status !== "cancelled"
+        && (job.status === "creating" || job.remoteSessionId !== null))) {
+        // 远端已按任务内的全部卷分配页槽，不能删减其中一组。
+        return { ok: false, message: "这份卷与其他卷共用上传会话，请先完成或取消该上传任务，再删除本机原图" };
+      }
+      // 成功提交后，完成标记接替恢复记录；若完成标记落盘失败，completed 恢复记录就是唯一的持久化回执，
+      // 强制删本机原图（DELETE 请求可能失败）前必须显式保留，避免重开后处理重复建新远端会话。
+      const hasCompletedReceipt = hasCompletedScanUploadRecovery(cardId, localSessionId, groupId);
+      const forgetLedger = !matching.some(job => job.status === "done") && !isGroupQueued(cardId, localSessionId, groupId);
+      if (!hasCompletedReceipt && scanUploadRecoveryState(cardId, localSessionId, groupId) !== "none") {
+        forgetScanUploadRecovery(cardId, localSessionId, groupId);
+      }
+      for (const job of matching) {
+        if (isMixed(job)) {
+          if (job.status === "done") continue;
+          job.pages = job.pages.filter(page => {
+            if (page.input.groupId !== groupId) return true;
+            releasePage(page);
+            return false;
+          });
+          continue;
+        }
+        if (job.status === "done" && job.reviewCards?.length) continue;
+        job.cancelled = true;
+        job.abortController.abort();
+        removeJob(job);
+        wakePausedJob(job);
+      }
+      if (matching.length > 0) notify();
+      return { ok: true, forgetLedger };
+    }
     const message = localGroupDeleteBlock(cardId, groupId, localSessionId);
     if (message) return { ok: false, message };
-    const matching = scanGroupJobs(cardId, groupId, localSessionId);
     // 已经建出远端会话或已经传完的，留下入队标记，避免删掉本机图后再开一份回执。
-    const forgetLedger = !matching.some(job => job.status === "done" || job.remoteSessionId != null);
+    const forgetLedger = !matching.some(job => job.status === "done" || job.remoteSessionId != null)
+      && !isGroupQueued(cardId, localSessionId, groupId);
     for (const job of matching) {
       if (job.status === "queued") cancelJob(job.id);
       else if (job.status === "error" || job.status === "cancelled") dismissJob(job.id);
@@ -917,12 +1170,35 @@ if (j.cancelled) throw cancelledError(j);
         else if (page !== anchor) page.anchor = anchor;
       }
     }
+    // 审查 P2-1：严格区分「未指定远端考试（undefined/null）」与「非法显式参数」，后者直接拒绝建任务，
+    // 禁止静默降级为无 examId 上传。
+    let parsedRemoteExamId: number | null = null;
+    let pinnedExamOrigin = "";
+    if (input.remoteExamId !== undefined && input.remoteExamId !== null) {
+      const origin = (input.remoteExamServerUrl ?? "").trim().replace(/\/+$/, "");
+      if (
+        typeof input.remoteExamId !== "number"
+        || !Number.isSafeInteger(input.remoteExamId)
+        || input.remoteExamId <= 0
+        || !origin
+      ) {
+        throw new Error("非法的远端考试参数，已阻止创建上传任务");
+      }
+      parsedRemoteExamId = input.remoteExamId;
+      pinnedExamOrigin = origin;
+    }
+    const currentRemoteBase = readRemoteBase();
+    // 审查 P1-1 + P1-4：显式远端考试任务将 remoteBase 锁死在原考试所属服务器，且仅读取该服务器专属 API Key。
+    const pinnedRemoteBase = pinnedExamOrigin || currentRemoteBase;
     const job: JobRecord = {
       id: genId(),
       kind: input.kind,
       name: input.name,
       cardId: input.cardId,
       localSessionId: input.localSessionId,
+      examId: input.examId ?? null,
+      remoteExamId: parsedRemoteExamId,
+      remoteExamServerUrl: pinnedExamOrigin,
       cardVersion: input.cardVersion,
       dpi: input.dpi ?? 300,
       paperSize: input.paperSize ?? "A4",
@@ -935,9 +1211,10 @@ if (j.cancelled) throw cancelledError(j);
       message: "",
       createdAt: Date.now(),
       pauseWaiter: null,
-      remoteBase: readRemoteBase(),
-      apiKey: getStoredApiKey(),
+      remoteBase: pinnedRemoteBase,
+      apiKey: pinnedRemoteBase ? getStoredApiKey(pinnedRemoteBase) : null,
       cancelled: false,
+      abortController: new AbortController(),
     };
     restoreRecovery(job);
     jobs.push(job);
@@ -954,11 +1231,14 @@ if (j.cancelled) throw cancelledError(j);
     // snapshot. Existing sessions remain owned by the original key, and a key
     // configured for another server must never be sent to this job's server.
     if (!j.remoteSessionId && j.remoteBase === readRemoteBase()) {
-      j.apiKey = getStoredApiKey();
+      j.apiKey = j.remoteBase ? getStoredApiKey(j.remoteBase) : null;
     }
     try { persistRecovery(j); }
     catch (error) { setStatus(j, "error", friendlyErr(error)); return; }
-    for (const p of j.pages) p.failed = false;
+    for (const p of j.pages) {
+      if (p.failed && !p.imageUploaded) p.prepared = undefined;
+      p.failed = false;
+    }
     j.message = "";
     j.status = "queued";
     notify();
@@ -968,41 +1248,44 @@ if (j.cancelled) throw cancelledError(j);
   /** 手动触发暂停任务的立即重试（若仍断线会再次进入暂停，作为反馈） */
   function retryPaused(jobId: string): void {
     const j = jobs.find((x) => x.id === jobId);
-    if (!j || j.status !== "paused") return;
-    const w = j.pauseWaiter;
-    j.pauseWaiter = null;
-    w?.();
+    if (j?.status === "paused") wakePausedJob(j);
   }
 
-  /**
-   * 取消任务（队列中或已暂停）：
-   * - 队列中：直接从数组移除；
-   * - 已暂停：置 cancelled 并唤醒挂起的 runWithRetry 使其原地退出，同时解除串行泵占用；
-   * - 其余状态（mid-flight / done / error）不允许取消，避免打断在途上传或已完成结果。
-   */
-  function cancelJob(jobId: string): void {
-    const idx = jobs.findIndex((x) => x.id === jobId);
-    if (idx < 0) return;
-    const j = jobs[idx];
+  function removeJob(job: JobRecord): void {
+    for (const page of job.pages) releasePage(page);
+    jobs.splice(jobs.indexOf(job), 1);
+  }
+
+  function cancelPendingJob(j: JobRecord): void {
+    j.cancelled = true;
+    j.abortController.abort();
     if (j.status === "queued") {
-      for (const p of j.pages) releasePage(p);
-      jobs.splice(idx, 1);
-      notify();
+      removeJob(j);
       return;
     }
-    if (j.status === "paused") {
-      j.cancelled = true;
-      // 全部页面释放（含未上传页）：getBlob 闭包持有 File/Blob，ia32 内存有限，
-      // 取消后不得再被任务引用（审查 P2：此前只释放已完成页）
-      for (const p of j.pages) releasePage(p);
-      const w = j.pauseWaiter;
-      j.pauseWaiter = null;
-      j.status = "cancelled";
-      j.message = "任务已取消";
-      w?.();
+    for (const page of j.pages) releasePage(page);
+    j.status = "cancelled";
+    j.message = "任务已取消";
+    wakePausedJob(j);
+  }
+
+  /** 取消排队任务和已暂停的任务。暂停任务显示取消结果，挂起的上传随即退出。 */
+  function cancelJob(jobId: string): void {
+    const job = jobs.find(j => j.id === jobId);
+    if (job && (job.status === "queued" || job.status === "paused")) {
+      cancelPendingJob(job);
       notify();
-      return;
     }
+  }
+
+  function cancelPendingJobs(): void {
+    const pending = jobs.filter(job => job.status === "queued" || job.status === "paused");
+    for (const job of pending) cancelPendingJob(job);
+    if (pending.length > 0) notify();
+  }
+
+  function isTerminal(job: JobRecord): boolean {
+    return job.status === "cancelled" || job.status === "done" || job.status === "error";
   }
 
   /**
@@ -1010,16 +1293,17 @@ if (j.cancelled) throw cancelledError(j);
    * 供进度卡「关闭」按钮调用——取消后的卡片不再悬浮到重启（审查 P2）。
    */
   function dismissJob(jobId: string): boolean {
-    const idx = jobs.findIndex((x) => x.id === jobId);
-    if (idx < 0) return false;
-    const j = jobs[idx];
-    if (j.status !== "cancelled" && j.status !== "done" && j.status !== "error") {
-      return false;
-    }
-    for (const p of j.pages) releasePage(p);
-    jobs.splice(idx, 1);
+    const job = jobs.find(j => j.id === jobId);
+    if (!job || !isTerminal(job)) return false;
+    removeJob(job);
     notify();
     return true;
+  }
+
+  function dismissTerminalJobs(scope: "all" | "error" = "all"): void {
+    const terminal = jobs.filter(job => scope === "error" ? job.status === "error" : isTerminal(job));
+    for (const job of terminal) removeJob(job);
+    if (terminal.length > 0) notify();
   }
 
   function subscribe(listener: () => void): () => void {
@@ -1049,7 +1333,7 @@ if (j.cancelled) throw cancelledError(j);
       });
       if (!response.ok) throw await httpError(response);
       const body = await response.json() as ScanBatchResponse;
-      if (revision !== job.resultRevision) return;
+      if (!jobs.includes(job) || revision !== job.resultRevision) return;
       job.results = body;
       if (job.trackResults) {
         job.resultRows = body.results.flatMap(result => result.pages.flatMap(page =>
@@ -1086,7 +1370,10 @@ if (j.cancelled) throw cancelledError(j);
       if (!job || job.status !== "error" || !job.pages.some(p => p.failed)) throw new Error("此任务没有可订正的失败页");
       if (!/^[0-9A-Za-z_-]{1,64}$/.test(studentId)) throw new Error("请输入有效学号");
       if (new Set(job.pages.map(p => p.input.groupId ?? `sheet:${p.input.pageNum}`)).size !== 1) throw new Error("请逐份答题卡订正学号");
-      for (const page of job.pages) page.input.studentId = studentId;
+      for (const page of job.pages) {
+        page.input.studentId = studentId;
+        if (!page.done) { page.prepared = undefined; page.imageUploaded = false; }
+      }
       if (job.pages.some(page => page.done)) job.pendingStudentId = studentId;
       retryFailed(id);
     },
@@ -1112,6 +1399,17 @@ if (j.cancelled) throw cancelledError(j);
       return jobFetch(job)(url, init);
     },
     startUpload,
+    /** 考试信息晚于入队到达时，只补上还不知道考试的本机会话任务。 */
+    assignLocalSessionExamId(localSessionId: string, examId: number): void {
+      let changed = false;
+      for (const job of jobs) {
+        if (job.localSessionId === localSessionId && job.examId == null) {
+          job.examId = examId;
+          changed = true;
+        }
+      }
+      if (changed) notify();
+    },
     hasGroupUpload,
     groupUploadBlock,
     abandonGroupUpload,
@@ -1122,7 +1420,9 @@ if (j.cancelled) throw cancelledError(j);
     retryFailed,
     retryPaused,
     cancelJob,
+    cancelPendingJobs,
     dismissJob,
+    dismissTerminalJobs,
     notifyNetworkChanged,
     subscribe,
     getState,

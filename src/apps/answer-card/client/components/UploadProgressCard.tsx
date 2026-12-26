@@ -1,8 +1,7 @@
+import { createPortal } from "react-dom";
 import { CardCorrectionButton } from "./CardCorrectionEditor";
-// v2.5.1: 右上角下弹上传进度卡（直扫/导入共用）。
-// 数据源 scannerUploadManager 单例；成功 3 秒自动收起，失败保留并可重试。
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { CheckCircle2, CloudUpload, PauseCircle, RefreshCw, X, XCircle } from "lucide-react";
+import { CheckCircle2, ChevronDown, ChevronUp, CloudUpload, PauseCircle, RefreshCw, X, XCircle } from "lucide-react";
 import { Button, Input, Progress, Spinner } from "./ui/v2";
 import { ScanPreviewModal, type ScanPage } from "./ScanPreviewModal";
 import { scannerUploadManager } from "../lib/scannerUploadManager";
@@ -24,12 +23,12 @@ const BORDER_BY_STATUS: Record<UploadJobSnapshot["status"], string> = {
   cancelled: "border-border-subtle",
 };
 
-export function UploadProgressCard() {
+export function UploadProgressCard({ region }: { region?: HTMLElement | null }) {
   const snap = useSyncExternalStore(scannerUploadManager.subscribe, scannerUploadManager.getState);
   const [dismissed, setDismissed] = useState<Set<string>>(() => new Set());
   const [entered, setEntered] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
 
-  // 入场下弹动画（挂载后下一帧过渡到位）
   useEffect(() => {
     const raf = requestAnimationFrame(() => setEntered(true));
     return () => cancelAnimationFrame(raf);
@@ -54,8 +53,22 @@ export function UploadProgressCard() {
   const visible = snap.jobs.filter((j) => !dismissed.has(j.id) || j.status === "error" || Boolean(j.reviewCards?.length));
   if (visible.length === 0) return null;
 
+  const counts = { active: 0, queued: 0, paused: 0, error: 0, done: 0, cancelled: 0 };
+  for (const { status } of visible) {
+    if (status === "creating" || status === "uploading" || status === "completing") counts.active++;
+    else counts[status]++;
+  }
+  const pendingCount = counts.queued + counts.paused;
+  const summary = [
+    counts.active > 0 && `上传中 ${counts.active}`,
+    counts.queued > 0 && `排队 ${counts.queued}`,
+    counts.paused > 0 && `已暂停 ${counts.paused}`,
+    counts.error > 0 && `失败 ${counts.error}`,
+    counts.done > 0 && `已完成 ${counts.done}`,
+    counts.cancelled > 0 && `已取消 ${counts.cancelled}`,
+  ].filter(Boolean).join(" · ");
   const seen = new Set<string>();
-  const conflictCards = new Map(visible.map(job => [job.id, uniqueScanConflictCards([
+  const conflictCards = new Map((collapsed ? [] : visible).map(job => [job.id, uniqueScanConflictCards([
     ...(job.reviewCards ?? []), ...(job.failures ?? []).flatMap(f => f.conflicts ?? []),
   ]).filter(card => {
     const key = JSON.stringify([card.sessionId, card.groupId]);
@@ -64,34 +77,80 @@ export function UploadProgressCard() {
     return true;
   })]));
 
-  return (
-    <div
-      className={`fixed right-4 top-14 z-50 flex max-h-[calc(100vh-5rem)] w-80 flex-col gap-2 overflow-y-auto transition-all duration-200 ${
-        entered ? "translate-y-0 opacity-100" : "-translate-y-2 opacity-0"
-      }`}
+  const panel = (
+    <section
+      aria-label={region ? "后台上传任务" : "上传任务"}
+      className={region
+        ? "flex max-h-[35dvh] flex-col overflow-hidden border-b border-border-subtle bg-background px-3 py-1.5"
+        : `fixed right-[var(--px-scanner-upload-right,1rem)] bottom-[var(--px-scanner-upload-bottom,3.75rem)] z-(--px-z-sticky) flex max-w-[calc(100vw-2rem)] flex-col overflow-hidden transition-[transform,opacity] duration-200 ${
+          entered ? "translate-y-0 opacity-100" : "translate-y-2 opacity-0"
+        } ${
+          collapsed
+            ? "w-auto rounded-full shadow-1"
+            : "max-h-[min(60vh,calc(100vh_-_var(--px-scanner-upload-bottom,3.75rem)_-_12rem))] w-80 rounded-lg border border-border bg-card shadow-2"
+        }`}
     >
-      <div className="flex justify-end pr-1">
-        <ServerStatusIndicator />
+      <div className={`flex shrink-0 items-center gap-2 ${region ? "justify-end pr-1" : collapsed ? "" : "justify-between px-2 pt-2"}`}>
+        {(!collapsed || region) && <ServerStatusIndicator />}
+        <Button
+          variant="outline"
+          size="sm"
+          type="button"
+          aria-expanded={!collapsed}
+          aria-label={collapsed ? `展开上传（${visible.length}） · ${summary}` : undefined}
+          title={collapsed ? summary : undefined}
+          className={region
+            ? "h-7 min-w-0 max-w-full shrink bg-card px-2 text-xs shadow-1"
+            : `h-7 max-w-full px-2 text-xs ${collapsed ? "min-w-0 shrink rounded-full" : ""}`}
+          icon={region
+            ? (collapsed ? <ChevronDown className="size-3.5" aria-hidden /> : <ChevronUp className="size-3.5" aria-hidden />)
+            : (collapsed ? <ChevronUp className="size-3.5" aria-hidden /> : <ChevronDown className="size-3.5" aria-hidden />)}
+          onClick={() => setCollapsed(value => !value)}
+        >
+          {collapsed ? <span className="truncate tabular-nums">{summary}</span> : "收起上传"}
+        </Button>
       </div>
-      {visible.map((job) => (
-        <UploadJobCard
-          key={job.id}
-          job={job}
-          conflictCards={conflictCards.get(job.id) ?? []}
-          queuedCount={snap.queuedCount}
-          onDismiss={(id) => {
-            // 审查 P2:关闭需真正移除任务并释放页面资源,不能只从视图收起
-            scannerUploadManager.dismissJob(id);
-            setDismissed((prev) => {
-              const next = new Set(prev);
-              next.add(id);
-              return next;
-            });
-          }}
-        />
-      ))}
-    </div>
+      {!collapsed && (
+        <>
+          {(counts.error > 0 || pendingCount > 0) && (
+            <div className={`flex shrink-0 flex-wrap justify-end gap-1.5 ${region ? "pt-1.5" : "px-2 pt-2"}`}>
+              {counts.error > 0 && (
+                <Button variant="outline" size="sm" type="button" className="h-7 px-2 text-xs"
+                  onClick={() => scannerUploadManager.dismissTerminalJobs("error")}>
+                  清空失败（{counts.error}）
+                </Button>
+              )}
+              {pendingCount > 0 && (
+                <Button variant="outline" size="sm" type="button" className="h-7 px-2 text-xs"
+                  onClick={() => scannerUploadManager.cancelPendingJobs()}>
+                  取消排队（{pendingCount}）
+                </Button>
+              )}
+            </div>
+          )}
+          <div
+            role="region"
+            aria-label="上传任务列表"
+            tabIndex={0}
+            className={region
+              ? "grid min-h-0 flex-1 gap-2 overflow-y-auto pt-2 sm:grid-cols-2 xl:grid-cols-3"
+              : "flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2"}
+          >
+            {visible.map((job) => (
+              <UploadJobCard
+                key={job.id}
+                job={job}
+                conflictCards={conflictCards.get(job.id) ?? []}
+                queuedCount={snap.queuedCount}
+                onDismiss={scannerUploadManager.dismissJob}
+              />
+            ))}
+          </div>
+        </>
+      )}
+    </section>
   );
+  return region ? createPortal(panel, region) : panel;
 }
 
 function UploadJobCard({
@@ -114,7 +173,7 @@ function UploadJobCard({
   const busy = job.status === "creating" || job.status === "uploading" || job.status === "completing";
 
   return (
-    <div className={`rounded-lg border bg-card p-3 shadow-md ${BORDER_BY_STATUS[job.status]}`}>
+    <div className={`shrink-0 rounded-lg border bg-card p-3 shadow-md ${BORDER_BY_STATUS[job.status]}`}>
       <div className="flex items-center gap-2">
         <CloudUpload size={15} className="shrink-0 text-muted-foreground" />
         <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
@@ -127,7 +186,7 @@ function UploadJobCard({
         )}
       </div>
 
-      {conflictCards.length > 0 && <ScannerConflictCards cards={conflictCards} remote
+      {conflictCards.length > 0 && <ScannerConflictCards cards={conflictCards} remote remoteSessionId={job.remoteSessionId ?? null} examId={job.examId ?? null}
         request={(url, init) => scannerUploadManager.requestJob(job.id, url, init)}
         saveSession={(sessionId, groupId) => scannerUploadManager.saveSession(job.id, sessionId, groupId)}
         onChanged={sessionId => scannerUploadManager.refreshResults(job.id, [sessionId])} />}

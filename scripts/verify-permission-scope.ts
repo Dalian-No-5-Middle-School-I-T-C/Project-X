@@ -17,15 +17,18 @@
  *
  * 用法: npm run verify:permission-scope
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { createServer, type Server } from "node:http";
+import { createServer, request as httpRequest, type Server } from "node:http";
 
 const tmpDir = mkdtempSync(path.join(tmpdir(), "projectx-perm-scope-"));
+/** scan-image 只允许读数据目录内的文件，夹具图片也必须放进去，才能验证「授权教师真能取到图」。 */
+let scanImageDir = "";
 process.env.PROJECTX_DB_PATH = path.join(tmpDir, "verify.db");
 process.env.PROJECTX_TOKEN_DIR = path.join(tmpDir, "tokens");
+process.env.ANSWER_CARD_DATA_DIR = path.join(tmpDir, "answer-card-data");
 for (const key of [
   "PROJECTX_MARIADB_HOST", "PROJECTX_MARIADB_PORT", "PROJECTX_MARIADB_USER",
   "PROJECTX_MARIADB_PASSWORD", "PROJECTX_MARIADB_DATABASE", "PROJECTX_MYSQL_HOST",
@@ -36,8 +39,12 @@ for (const key of [
   "PROJECTX_UPLOAD_MAX_CROPS_PER_REQUEST", "PROJECTX_UPLOAD_MAX_CROP_IMAGE_MIB",
   "PROJECTX_UPLOAD_MAX_CROPS_TOTAL_MIB", "PROJECTX_UPLOAD_MAX_PAGE_REQUEST_TOTAL_MIB",
   "PROJECTX_UPLOAD_MAX_BATCH_FILES", "PROJECTX_UPLOAD_MAX_BATCH_TOTAL_MIB",
-  "PROJECTX_REVIEW_MAX_HELD_PER_BLOCK", "PROJECTX_REVIEW_MAX_HELD_TOTAL", "PROJECTX_REVIEW_CLAIM_LOCK_TIMEOUT_MS"
+  "PROJECTX_REVIEW_MAX_HELD_PER_BLOCK", "PROJECTX_REVIEW_MAX_HELD_TOTAL", "PROJECTX_REVIEW_CLAIM_LOCK_TIMEOUT_MS",
+  // 原卷请求预算用 1 MiB 夹具验证「最后一个 chunk 越过预算」的拒绝路径，其余档位清掉避免宿主机污染
+  "PROJECTX_PAPER_MAX_FILE_MIB", "PROJECTX_PAPER_MAX_FILES_PER_REQUEST",
+  "PROJECTX_PAPER_MAX_PAGES_PER_CARD", "PROJECTX_PAPER_MAX_BYTES_PER_CARD_MIB", "PROJECTX_PAPER_MAX_TOTAL_MIB"
 ]) delete process.env[key];
+process.env.PROJECTX_PAPER_MAX_REQUEST_MIB = "1";
 
 let passed = 0;
 let failed = 0;
@@ -49,7 +56,7 @@ function ok(cond: boolean, label: string): void {
 async function main(): Promise<void> {
   const { initializeDatabase, ensureDefaultAdmin, getDatabase, closeDatabase } = await import("../src/server/db/index");
   initializeDatabase();
-  await ensureDefaultAdmin();
+  const bootstrap = await ensureDefaultAdmin();
   const db = getDatabase();
   const { createApp } = await import("../src/apps/answer-card/server/index");
   const { UserRepository } = await import("../src/server/repositories/UserRepository");
@@ -111,6 +118,11 @@ async function main(): Promise<void> {
   const tokenA = (await authService.login(teacherA.username, "pass-1234")).token!;
   const tokenB = (await authService.login(teacherB.username, "pass-1234")).token!;
   const tokenS1 = (await authService.login("s-9001", "pass-1234")).token!;
+  const adminPassword = readFileSync(bootstrap.passwordFile, "utf8").trim();
+  const adminChangedPassword = "PermScopeAdmin-2026!";
+  const changed = await authService.changePassword(adminId, adminPassword, adminChangedPassword);
+  assert.equal(changed.success, true, "测试管理员必须完成首次改密");
+  const adminToken = (await authService.login("admin", adminChangedPassword)).token!;
   const json = async (urlPath: string, init?: RequestInit): Promise<{ status: number; body: any }> => {
     const r = await fetch(`${base}${urlPath}`, init);
     return { status: r.status, body: await r.json().catch(() => ({})) };
@@ -125,12 +137,276 @@ async function main(): Promise<void> {
     ).run(teacherId, extra.class_id ?? null, extra.block_id ?? null, extra.can_view_scores ?? 1, extra.can_view_students ?? 1, extra.can_grade ?? 1);
   const clearMatrix = (teacherId: number) => db.prepare("DELETE FROM teacher_permissions WHERE teacher_id = ?").run(teacherId);
 
+  console.log("\n== 数据目录上传与备份 / 恢复共享锁 ==");
+  const { withAnswerCardDataMutationLock } = await import("../src/server/lib/answerCardDataLock");
+  const tinyPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZQmcAAAAASUVORK5CYII=",
+    "base64",
+  );
+  async function assertUploadWaitsForDataLock(urlPath: string, label: string): Promise<void> {
+    let release!: () => void;
+    const held = withAnswerCardDataMutationLock(() => new Promise<void>((resolve) => { release = resolve; }));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(typeof release, "function", `${label}应排在上一笔数据变更之后取得锁`);
+    const form = new FormData();
+    form.append("file", new Blob([tinyPng], { type: "image/png" }), "locked.png");
+    let settled = false;
+    const pending = fetch(`${base}${urlPath}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: form,
+    });
+    pending.then(() => { settled = true; }, () => { settled = true; });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    ok(!settled, `${label}在数据锁释放前不能完成`);
+    release();
+    await held;
+    const response = await pending;
+    ok(response.ok, `${label}取得数据锁后正常完成（实际 ${response.status}）`);
+  }
+  await assertUploadWaitsForDataLock(`/api/cards/${cardId}/assets`, "答题卡资源上传");
+  await assertUploadWaitsForDataLock("/api/users/me/background", "自定义背景上传");
+  {
+    const { dataDir } = await import("../src/apps/answer-card/server/storage");
+    const teacherBackground = path.join(dataDir, "backgrounds", `${teacherA.id}.jpg`);
+    assert.equal(existsSync(teacherBackground), false, "降权测试前教师背景文件不应存在");
+    let release!: () => void;
+    const held = withAnswerCardDataMutationLock(() => new Promise<void>((resolve) => { release = resolve; }));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const form = new FormData();
+    form.append("file", new Blob([tinyPng], { type: "image/png" }), "demoted.png");
+    const pending = fetch(`${base}/api/users/me/background`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tokenA}` },
+      body: form,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    db.prepare("UPDATE users SET role_id = ? WHERE id = ?").run(3, teacherA.id);
+    release();
+    await held;
+    const response = await pending;
+    ok(response.status === 403, `等锁期间账号被降权后，背景上传按新角色拒绝（实际 ${response.status}）`);
+    ok(!existsSync(teacherBackground), "降权后的背景上传不得落盘");
+    db.prepare("UPDATE users SET role_id = ? WHERE id = ?").run(2, teacherA.id);
+  }
+
+  console.log("\n== 答题卡写入、背景删除与恢复串行 ==");
+  {
+    // POST /api/cards：等锁期间管理员被恢复替换为其它角色，必须按新角色拒绝且不落库。
+    let releasePost!: () => void;
+    const postHeld = withAnswerCardDataMutationLock(() => new Promise<void>((resolve) => { releasePost = resolve; }));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    let postSettled = false;
+    const pendingPost = fetch(`${base}/api/cards`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ subject: "math", title: "锁内新建卡", examDate: "2026-09-01" }),
+    }).then((response) => { postSettled = true; return response; });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    ok(!postSettled, "新建答题卡在数据锁释放前不能完成");
+    db.prepare("UPDATE users SET role_id = 3 WHERE id = ?").run(adminId);
+    releasePost();
+    await postHeld;
+    const postResponse = await pendingPost;
+    ok(postResponse.status === 403, `等锁期间管理员被降级后，新建答题卡按新角色拒绝（实际 ${postResponse.status}）`);
+    ok(db.prepare("SELECT 1 FROM answer_cards WHERE title = '锁内新建卡'").get() === undefined,
+      "降级后的新建答题卡不得落库");
+    db.prepare("UPDATE users SET role_id = 1 WHERE id = ?").run(adminId);
+
+    // PUT /api/cards/:cardId：同一把锁 + 锁内重校验，避免把旧身份下的保存写进恢复后的库。
+    const originalCard = await get(`/api/cards/${cardId}`, adminToken);
+    let releasePut!: () => void;
+    const putHeld = withAnswerCardDataMutationLock(() => new Promise<void>((resolve) => { releasePut = resolve; }));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    let putSettled = false;
+    const pendingPut = fetch(`${base}/api/cards/${cardId}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ ...originalCard.body, title: "锁内改名" }),
+    }).then((response) => { putSettled = true; return response; });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    ok(!putSettled, "保存答题卡在数据锁释放前不能完成");
+    db.prepare("UPDATE users SET role_id = 3 WHERE id = ?").run(adminId);
+    releasePut();
+    await putHeld;
+    const putResponse = await pendingPut;
+    ok(putResponse.status === 403, `等锁期间管理员被降级后，保存答题卡按新角色拒绝（实际 ${putResponse.status}）`);
+    ok((db.prepare("SELECT title FROM answer_cards WHERE id = ?").get(cardId) as { title?: string } | undefined)?.title === "权限卡",
+      "降级后的保存不得改写答题卡");
+    db.prepare("UPDATE users SET role_id = 1 WHERE id = ?").run(adminId);
+
+    // GET /api/cards/:cardId/layout 会写盘：同样要与备份 / 恢复串行。
+    let releaseLayout!: () => void;
+    const layoutHeld = withAnswerCardDataMutationLock(() => new Promise<void>((resolve) => { releaseLayout = resolve; }));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    let layoutSettled = false;
+    const pendingLayout = get(`/api/cards/${cardId}/layout`, adminToken).then((result) => {
+      layoutSettled = true;
+      return result;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    ok(!layoutSettled, "读取并写盘 layout 在数据锁释放前不能完成");
+    releaseLayout();
+    await layoutHeld;
+    ok((await pendingLayout).status === 200, "layout 取得数据锁后正常返回");
+
+    const { layoutPath } = await import("../src/apps/answer-card/server/storage");
+    const layoutFile = layoutPath(cardId);
+    const layoutText = (): string => existsSync(layoutFile) ? readFileSync(layoutFile, "utf8") : "";
+    ok(layoutText().includes("权限卡"), "layout 首次读取已把当前标题写盘");
+
+    db.prepare("UPDATE answer_cards SET title = ? WHERE id = ?").run("锁内改过的标题", cardId);
+    let releaseDowngrade!: () => void;
+    const downgradeHeld = withAnswerCardDataMutationLock(() => new Promise<void>((resolve) => { releaseDowngrade = resolve; }));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    let downgradeSettled = false;
+    const pendingDowngrade = get(`/api/cards/${cardId}/layout`, adminToken).then((result) => {
+      downgradeSettled = true;
+      return result;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    ok(!downgradeSettled, "降权场景的 layout 请求在锁释放前不能完成");
+    db.prepare("UPDATE users SET role_id = 3 WHERE id = ?").run(adminId);
+    releaseDowngrade();
+    await downgradeHeld;
+    const downgradeResponse = await pendingDowngrade;
+    ok(downgradeResponse.status === 403, `等锁期间管理员被降为学生后，layout 按新角色拒绝（实际 ${downgradeResponse.status}）`);
+    ok(!layoutText().includes("锁内改过的标题"), "降权后的 layout 请求不得把新标题写进布局文件");
+    db.prepare("UPDATE users SET role_id = 1 WHERE id = ?").run(adminId);
+
+    const layoutTeacher = await users.createUser({
+      username: "t-layout", password: "pass-1234", name: "布局教师", role_id: 2, teacher_role: "subject_teacher", subject: "数学",
+    });
+    const tokenLayout = (await authService.login("t-layout", "pass-1234")).token!;
+    let releaseRevoke!: () => void;
+    const revokeHeld = withAnswerCardDataMutationLock(() => new Promise<void>((resolve) => { releaseRevoke = resolve; }));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    let revokeSettled = false;
+    const pendingRevoke = get(`/api/cards/${cardId}/layout`, tokenLayout).then((result) => {
+      revokeSettled = true;
+      return result;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    ok(!revokeSettled, "吊销场景的 layout 请求在锁释放前不能完成");
+    authService.revokeUserTokens(layoutTeacher.id);
+    releaseRevoke();
+    await revokeHeld;
+    const revokeResponse = await pendingRevoke;
+    ok(revokeResponse.status === 401, `等锁期间令牌被吊销后，layout 拒绝旧请求（实际 ${revokeResponse.status}）`);
+    ok(!layoutText().includes("锁内改过的标题"), "吊销后的 layout 请求不得写盘");
+
+    db.prepare("UPDATE answer_cards SET title = ? WHERE id = ?").run("权限卡", cardId);
+    const teacherRead = await get(`/api/cards/${cardId}/layout`, tokenA);
+    ok(teacherRead.status === 200 && layoutText().includes("权限卡"), "教师取得数据锁并复核身份后仍可读取 layout");
+
+    // 背景删除：文件删除与透明度归零都必须落在同一把锁内。
+    const backgroundForm = new FormData();
+    backgroundForm.append("file", new Blob([tinyPng], { type: "image/png" }), "teacher.png");
+    const backgroundUpload = await fetch(`${base}/api/users/me/background`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tokenA}` },
+      body: backgroundForm,
+    });
+    ok(backgroundUpload.ok, "教师上传背景图供删除锁测试");
+    const { dataDir } = await import("../src/apps/answer-card/server/storage");
+    const teacherBackground = path.join(dataDir, "backgrounds", `${teacherA.id}.jpg`);
+    let releaseDelete!: () => void;
+    const deleteHeld = withAnswerCardDataMutationLock(() => new Promise<void>((resolve) => { releaseDelete = resolve; }));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    let deleteSettled = false;
+    const pendingDelete = fetch(`${base}/api/users/me/background`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${tokenA}` },
+    }).then((response) => { deleteSettled = true; return response; });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    ok(!deleteSettled, "删除背景图在数据锁释放前不能完成");
+    releaseDelete();
+    await deleteHeld;
+    const deleteResponse = await pendingDelete;
+    ok(deleteResponse.status === 200 && !existsSync(teacherBackground), "背景删除取得数据锁后完成文件与透明度清理");
+
+    // 管理员清退学生背景同样持有数据锁。
+    let releasePurge!: () => void;
+    const purgeHeld = withAnswerCardDataMutationLock(() => new Promise<void>((resolve) => { releasePurge = resolve; }));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    let purgeSettled = false;
+    const pendingPurge = fetch(`${base}/api/admin/backgrounds/purge-students`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminToken}` },
+    }).then((response) => { purgeSettled = true; return response; });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    ok(!purgeSettled, "清退学生背景在数据锁释放前不能完成");
+    releasePurge();
+    await purgeHeld;
+    ok((await pendingPurge).status === 200, "清退学生背景取得数据锁后正常完成");
+
+    // 资源上传在答题卡不存在时的 404 分支：Multer 已建目录并落盘，必须把无主文件与空目录一起回收。
+    const missingCardId = "missing-card-404";
+    const assetForm = new FormData();
+    assetForm.append("file", new Blob([tinyPng], { type: "image/png" }), "orphan.png");
+    const orphanAsset = await fetch(`${base}/api/cards/${missingCardId}/assets`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminToken}` },
+      body: assetForm,
+    });
+    ok(orphanAsset.status === 404, `不存在的答题卡上传资源返回 404（实际 ${orphanAsset.status}）`);
+    ok(!existsSync(path.join(dataDir, "assets", missingCardId)), "404 分支回收 Multer 已落盘的资源文件与空目录");
+
+    // 原卷上传最后一个 chunk 越过请求预算：Multer 按成功回调，但业务 handler 不得继续落库 / 建目录。
+    const paperCardDir = path.join(dataDir, "papers", cardId);
+    const paperTmp = path.join(dataDir, "papers", "_tmp");
+    const boundary = `----paperbudget${Date.now()}`;
+    const partHead = Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="files"; filename="over.png"\r\nContent-Type: image/png\r\n\r\n`
+    );
+    const partTail = Buffer.from(`\r\n--${boundary}--\r\n`);
+    const budgetResult = await new Promise<{ status: number; text: string }>((resolve) => {
+      const outbound = httpRequest({
+        hostname: "127.0.0.1",
+        port: Number(new URL(base).port),
+        path: `/api/cards/${cardId}/paper`,
+        method: "POST",
+        agent: false,
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          "Content-Type": `multipart/form-data; boundary=${boundary}`,
+          "Transfer-Encoding": "chunked",
+        },
+      }, (incoming) => {
+        let text = "";
+        incoming.setEncoding("utf8");
+        incoming.on("data", (chunk) => { text += chunk; });
+        incoming.on("end", () => resolve({ status: incoming.statusCode ?? 0, text }));
+      });
+      outbound.on("error", (error) => resolve({ status: 0, text: String(error) }));
+      // 先发一段接近预算上限的正文，最后一段小 chunk 才越过 1 MiB 并同时结束请求：
+      // 这样服务端判负时请求体已经读完，才能复现「Multer 按成功回调」的时序。
+      outbound.write(partHead);
+      outbound.write(Buffer.alloc(1_020_000, 97), () => {
+        setTimeout(() => {
+          outbound.write(Buffer.alloc(30 * 1024, 98));
+          outbound.end(partTail);
+        }, 30);
+      });
+    });
+    let budgetBody: { code?: string } = {};
+    try { budgetBody = JSON.parse(budgetResult.text || "{}") as { code?: string }; } catch { /* 连接被断开时不是 JSON */ }
+    ok(budgetResult.status === 413 && budgetBody.code === "UPLOAD_BUDGET_EXCEEDED",
+      `最后一个 chunk 越过预算仍只返回一次 413（实际 ${budgetResult.status}/${budgetBody.code || budgetResult.text.slice(0, 60)}）`);
+    ok(!existsSync(paperCardDir), "被 413 拒绝的原卷请求不得进入业务 handler 建立 papers/<cardId>");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    ok(!existsSync(paperTmp) || readdirSync(paperTmp).length === 0, "被 413 拒绝的原卷请求不在临时目录残留文件");
+  }
+
   console.log("\n== R21 花名册按可访问班级收敛 ==");
   db.prepare("INSERT INTO teacher_classes (teacher_id, class_id, subject) VALUES (?, ?, '数学')").run(teacherA.id, classA);
   ok((await get(`/api/classes/${classA}/students`, tokenA)).status === 200, "任教教师可读自己班级花名册");
   const r21Other = await get(`/api/classes/${classB}/students`, tokenA);
   ok(r21Other.status === 403, `任教教师读其它班级花名册被 403（实际 ${r21Other.status}）`);
   ok((await get(`/api/classes/${classB}/students`, tokenA)).body?.message?.includes("花名册") === true, "越权花名册返回可读原因");
+  matrix(teacherA.id, { class_id: classA, block_id: "assigned-question", can_view_students: 0 });
+  ok((await get(`/api/classes/${classA}/students`, tokenA)).status === 403, "仅有题块授权的教师不能读取全班名单");
+  clearMatrix(teacherA.id);
   matrix(teacherA.id, { class_id: classA, can_view_students: 0 });
   ok((await get(`/api/classes/${classA}/students`, tokenA)).status === 403, "矩阵关闭 can_view_students 后本人班级也 403");
   clearMatrix(teacherA.id);
@@ -483,6 +759,10 @@ async function main(): Promise<void> {
   ok(pageB1 > 0 && pageB2 > 0 && pageB1 !== pageB2,
     `夹具自校验：两个题块分处不同排版页（实际 ${pageB1} / ${pageB2}，共 ${scanLayout.pages.length} 页）`);
 
+  const { dataDir: appDataDir } = await import("../src/apps/answer-card/server/storage");
+  scanImageDir = path.join(appDataDir, "verify-permission-scope-images");
+  mkdirSync(scanImageDir, { recursive: true });
+
   const examScan = makeExam("扫描范围考", { classId: classA, subject: "数学", createdBy: adminId, published: true, card: scanCardId });
   const scanSession = "perm-scan-session";
   db.prepare("INSERT INTO twain_scan_sessions (id, card_id, name, status, identity_mode, page_count) VALUES (?, ?, '范围验收', 'completed', 'strict', 2)")
@@ -491,7 +771,8 @@ async function main(): Promise<void> {
     db.prepare(
       `INSERT INTO twain_scan_records (id, session_id, card_id, student_id, image_path, page_num, side, ocr_status, identity_json)
        VALUES (?, ?, ?, '9001', ?, ?, 'front', 'uploaded', '{}')`
-    ).run(rec, scanSession, scanCardId, path.join(tmpDir, `${rec}.png`), page);
+    ).run(rec, scanSession, scanCardId, path.join(scanImageDir, `${rec}.png`), page);
+    writeFileSync(path.join(scanImageDir, `${rec}.png`), "fake-image-for-preview");
     // 两条识别结果都同时含 B1/B2：即使在同一排版页上，他人题块也不该外发。
     db.prepare(
       `INSERT INTO twain_recognition_results (id, scan_record_id, objective_json, subjective_json, total_score, max_score, grade_status)
@@ -501,6 +782,26 @@ async function main(): Promise<void> {
       { blockId: "B2", questionNumber: 22, score: 15 }
     ]));
   }
+  // 原卷预览按本场考试的回执圈定页面，不能只凭 card_id + student_id。
+  db.prepare(
+    `INSERT INTO scanner_submissions (exam_id, session_id, group_id, student_number, state, pages_json)
+     VALUES (?, ?, '0', '9001', 'saved', ?)`
+  ).run(examScan, scanSession, JSON.stringify([{ recordId: "rec-p1" }, { recordId: "rec-p2" }]));
+
+  // 同一张卡、同一名学生、另一场考试也扫过：预览必须只返回各自考试的回执页面。
+  const examScanB = makeExam("扫描范围考B", { classId: classA, subject: "数学", createdBy: adminId, published: true, card: scanCardId });
+  const scanSessionB = "perm-scan-session-b";
+  db.prepare("INSERT INTO twain_scan_sessions (id, card_id, name, status, identity_mode, page_count) VALUES (?, ?, '范围验收B', 'completed', 'strict', 1)")
+    .run(scanSessionB, scanCardId);
+  db.prepare(
+    `INSERT INTO twain_scan_records (id, session_id, card_id, student_id, image_path, page_num, side, ocr_status, identity_json)
+     VALUES ('rec-p3', ?, ?, '9001', ?, 1, 'front', 'uploaded', '{}')`
+  ).run(scanSessionB, scanCardId, path.join(scanImageDir, "rec-p3.png"));
+  writeFileSync(path.join(scanImageDir, "rec-p3.png"), "fake-image-for-preview-b");
+  db.prepare(
+    `INSERT INTO scanner_submissions (exam_id, session_id, group_id, student_number, state, pages_json)
+     VALUES (?, ?, '0', '9001', 'saved', ?)`
+  ).run(examScanB, scanSessionB, JSON.stringify([{ recordId: "rec-p3" }]));
 
   // CR3：只带 cardId / sessionId 的列表与进度端点，此前完全绕开考试范围。
   const foreignSessions = await get(`/api/scanner/sessions/${scanCardId}`, tokenB);
@@ -516,12 +817,30 @@ async function main(): Promise<void> {
   ok(foreignPreview.status === 403, `范围外教师读评分表原卷预览被 403（实际 ${foreignPreview.status}）`);
   const foreignImage = await get(`/api/scanner/grading-image/${scanCardId}/x.png`, tokenB);
   ok(foreignImage.status === 403, `阅卷上传目录的图片读取按答题卡范围收口（实际 ${foreignImage.status}）`);
-  ok((await get(`/api/scanner/exam/${examScan}/student/${sids["9001"]}/scans`, tokenA)).status === 200,
-    "整卷授权的本场教师仍能正常预览");
+  const ownPreview = await get(`/api/scanner/exam/${examScan}/student/${sids["9001"]}/scans`, tokenA);
+  ok(ownPreview.status === 200, "整卷授权的本场教师仍能正常预览");
+  const ownPreviewPages = (ownPreview.body as { pages?: Array<{ recordId?: string; imageUrl?: string }> }).pages ?? [];
+  ok(ownPreviewPages.length === 2 && ownPreviewPages.every(page => page.imageUrl?.startsWith("/api/scanner/scan-image/")),
+    `评分表预览读取扫描端原卷（实际 ${JSON.stringify(ownPreviewPages).slice(0, 120)}）`);
+  ok(!ownPreviewPages.some(page => page.recordId === "rec-p3"),
+    "同卡另一场考试的扫描页不能混进本场预览");
+  // 预览里给出的地址必须真的能取到图：讲师端 <img> 走 cookie 认证，接口 200 但图片 403 同样是白屏。
+  const ownPreviewImage = await get(ownPreviewPages[0]?.imageUrl ?? "", tokenA);
+  ok(ownPreviewImage.status === 200, `本场教师按预览返回的地址能读到原卷图片（实际 ${ownPreviewImage.status}）`);
+  const foreignPreviewImage = await get(ownPreviewPages[0]?.imageUrl ?? "", tokenB);
+  ok(foreignPreviewImage.status === 403, `范围外教师读同一张原卷图片被 403（实际 ${foreignPreviewImage.status}）`);
+  const previewB = await get(`/api/scanner/exam/${examScanB}/student/${sids["9001"]}/scans`, tokenA);
+  const previewBPages = (previewB.body as { pages?: Array<{ recordId?: string }> }).pages ?? [];
+  ok(previewB.status === 200 && previewBPages.length === 1 && previewBPages[0]?.recordId === "rec-p3",
+    `另一场考试只返回自己回执里的原卷（实际 ${JSON.stringify(previewBPages).slice(0, 120)}）`);
+  // 清掉第二场考试，避免影响后面“卡只被归档考试引用”等范围断言。
+  db.prepare("DELETE FROM scanner_submissions WHERE exam_id = ?").run(examScanB);
+  db.prepare("DELETE FROM twain_scan_records WHERE id = 'rec-p3'").run();
+  db.prepare("DELETE FROM twain_scan_sessions WHERE id = ?").run(scanSessionB);
+  db.prepare("DELETE FROM exams WHERE id = ?").run(examScanB);
 
   // 评审 B1：`/api/cards/:cardId/grading/preview/:fileName` 与扫描端的 grading-image
   // 读的是同一个物理目录（`recognition/uploads/<cardId>/`），CR3 的收口却只挂在扫描端那一侧。
-  const { dataDir: appDataDir } = await import("../src/apps/answer-card/server/storage");
   const previewDir = path.join(appDataDir, "recognition", "uploads", scanCardId);
   mkdirSync(previewDir, { recursive: true });
   const previewFile = path.join(previewDir, "b1-page.png");
@@ -530,6 +849,155 @@ async function main(): Promise<void> {
   ok(ownCardsPreview.status === 200, `整卷授权教师走 cards 路径读原卷预览正常（实际 ${ownCardsPreview.status}）`);
   const foreignCardsPreview = await get(`/api/cards/${scanCardId}/grading/preview/b1-page.png`, tokenB);
   ok(foreignCardsPreview.status === 403, `范围外教师走 cards 路径读同一张图同样 403（同级路由不再是收口的绕道，实际 ${foreignCardsPreview.status}）`);
+
+  // PR #373：upload-payload 须带齐持久化切块；题块范围账号不得复用部分页缓存（404），GET /record 仍按块过滤。
+  const { cardFingerprint } = await import("../src/shared/cardVersion");
+  const { parseQuestionNumbersFromDb } = await import("../src/apps/answer-card/server/scanner/scan-upload-payload");
+  ok(
+    parseQuestionNumbersFromDb('["21","22"]')?.join(",") === "21,22",
+    "upload-payload 切块题号：SQLite 文本 JSON 可解析",
+  );
+  ok(
+    parseQuestionNumbersFromDb([21, 22])?.join(",") === "21,22",
+    "upload-payload 切块题号：MariaDB 已解码数组可解析",
+  );
+  const scanCardFp = cardFingerprint(scanCard!);
+  const { storeImportUploadPayload } = await import("../src/apps/answer-card/server/import-upload-payload");
+  const importPayloadUrl = await storeImportUploadPayload(scanCardId, scanCardFp, previewFile,
+    { status: "ok", questions: [], subjectiveQuestions: [], studentId: { status: "ok", value: "91001" } });
+  ok((await get(importPayloadUrl, tokenA)).status === 200, "整卷教师可以读取导入上传缓存");
+  ok((await get(importPayloadUrl, tokenB)).status === 403, "范围外教师不能读取导入上传缓存");
+
+  const uploadGeom = {
+    imageWidth: 100, imageHeight: 100,
+    imageToLayout: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+    layoutToImage: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+  };
+  const uploadLayoutJson = JSON.stringify(scanLayout.pages.find(p => p.pageNumber === pageB1));
+  const uploadRecognitionJson = JSON.stringify({
+    status: "ok",
+    pageNumber: pageB1,
+    geometry: uploadGeom,
+    studentId: { status: "ok", value: "9001" },
+    questions: [],
+    subjectiveQuestions: [
+      { blockId: "B1", questionId: "q-B1", questionNumber: 21, score: 20, maxScore: 20, status: "ok", confidence: 1, validCells: [], invalidCells: [] },
+    ],
+  });
+  db.prepare(
+    `INSERT OR REPLACE INTO scan_correction_pages (source_type, source_id, card_version, layout_json, recognition_json, revision)
+     VALUES ('twain_scan_record', 'rec-p1', ?, ?, ?, 0)`
+  ).run(scanCardFp, uploadLayoutJson, uploadRecognitionJson);
+  const uploadCorrectionRevision = Number((db.prepare(
+    "SELECT revision FROM scan_correction_pages WHERE source_type='twain_scan_record' AND source_id='rec-p1'"
+  ).get() as { revision: number }).revision);
+  const uploadCropDir = path.join(process.env.ANSWER_CARD_DATA_DIR!, "recognition", "crops");
+  const uploadCropRectJson = JSON.stringify({ x: 0, y: 0, width: 10, height: 10 });
+  mkdirSync(uploadCropDir, { recursive: true });
+  const { expectedCropSegmentsForLayoutPage } = await import("../src/apps/answer-card/server/scanner/scan-upload-payload");
+  const uploadSegmentMeta = new Map<string, { segmentIndex: number; questionKey: string; pageNumber: number }>();
+  for (const page of scanLayout.pages) {
+    for (const s of expectedCropSegmentsForLayoutPage(page)) {
+      uploadSegmentMeta.set(s.blockId, { segmentIndex: s.segmentIndex, questionKey: s.questionKey, pageNumber: s.pageNumber });
+    }
+  }
+  {
+    const metaB1 = uploadSegmentMeta.get("B1");
+    if (!metaB1) throw new Error("upload-payload 夹具：无法在布局页上解析 B1 切块元数据");
+    const cropPathB1 = path.join(uploadCropDir, "rec-p1-B1.png");
+    writeFileSync(cropPathB1, "crop-B1");
+    db.prepare(
+      `INSERT OR REPLACE INTO answer_block_crops
+       (id, card_id, source_type, source_record_id, block_id, block_type, page_number, segment_index, question_numbers, rect_json, image_path, width_px, height_px, dpi, correction_revision)
+       VALUES ('upload-crop-B1', ?, 'twain_scan_record', 'rec-p1', 'B1', 'subjective', ?, ?, ?, ?, ?, 10, 10, 300, ?)`
+    ).run(scanCardId, metaB1.pageNumber, metaB1.segmentIndex, metaB1.questionKey, uploadCropRectJson, cropPathB1, uploadCorrectionRevision);
+  }
+  const wholeUploadPayload = await get(`/api/scanner/record/rec-p1/upload-payload`, tokenA);
+  const wholeCrops = (wholeUploadPayload.body as { cropImages?: Array<{ blockId: string }> })?.cropImages ?? [];
+  ok(wholeUploadPayload.status === 200 && wholeCrops.length === 1 && wholeCrops[0]?.blockId === "B1",
+    `整卷授权教师 upload-payload 返回本页完整切块（实际 ${wholeUploadPayload.status} / ${wholeCrops.length}）`);
+  db.prepare("DELETE FROM answer_block_crops WHERE id = 'upload-crop-B1'").run();
+  rmSync(path.join(uploadCropDir, "rec-p1-B1.png"), { force: true });
+  const missingCropPayload = await get(`/api/scanner/record/rec-p1/upload-payload`, tokenA);
+  ok(missingCropPayload.status === 404,
+    `切块不齐时 upload-payload 按缓存未命中返回 404（实际 ${missingCropPayload.status}）`);
+  const metaB1Restore = uploadSegmentMeta.get("B1")!;
+  writeFileSync(path.join(uploadCropDir, "rec-p1-B1.png"), "crop-B1");
+  db.prepare(
+    `INSERT OR REPLACE INTO answer_block_crops
+     (id, card_id, source_type, source_record_id, block_id, block_type, page_number, segment_index, question_numbers, rect_json, image_path, width_px, height_px, dpi, correction_revision)
+     VALUES ('upload-crop-B1', ?, 'twain_scan_record', 'rec-p1', 'B1', 'subjective', ?, ?, ?, ?, ?, 10, 10, 300, ?)`
+  ).run(scanCardId, metaB1Restore.pageNumber, metaB1Restore.segmentIndex, metaB1Restore.questionKey, uploadCropRectJson, path.join(uploadCropDir, "rec-p1-B1.png"), uploadCorrectionRevision);
+
+  {
+    const dupPayload = await get(`/api/scanner/record/rec-p1/upload-payload`, tokenA);
+    ok(
+      dupPayload.status === 200 && Array.isArray((dupPayload.body as { cropImages?: unknown }).cropImages)
+        && (dupPayload.body as { cropImages: unknown[] }).cropImages.length === 1,
+      `本页期望切段齐全时 upload-payload 命中缓存（实际 ${dupPayload.status}）`,
+    );
+    // 库表对 (source, record, block, page, segment_index) 有唯一约束，无法用第二行模拟「同段重复」；
+    // 走错题号并集（一道切段写成两题题号）会偏离期望段落键 → 须未命中。
+    db.prepare("UPDATE answer_block_crops SET question_numbers = ? WHERE id = 'upload-crop-B1'").run('["21","99"]');
+    const wrongQuestionKeyPayload = await get(`/api/scanner/record/rec-p1/upload-payload`, tokenA);
+    ok(wrongQuestionKeyPayload.status === 404,
+      `题号集合与版式切段不一致时 upload-payload 按整页未命中处理（实际 ${wrongQuestionKeyPayload.status}）`);
+    db.prepare("UPDATE answer_block_crops SET question_numbers = ? WHERE id = 'upload-crop-B1'").run(metaB1Restore.questionKey);
+    const afterRestoreKey = await get(`/api/scanner/record/rec-p1/upload-payload`, tokenA);
+    ok(afterRestoreKey.status === 200, `恢复正确题号后缓存再次命中（实际 ${afterRestoreKey.status}）`);
+  }
+  {
+    const mismatchedRecognition = JSON.parse(uploadRecognitionJson) as {
+      studentId?: { status: string; value: string };
+    };
+    mismatchedRecognition.studentId = { status: "ok", value: "9999" };
+    db.prepare(
+      "UPDATE scan_correction_pages SET recognition_json=? WHERE source_type='twain_scan_record' AND source_id='rec-p1'"
+    ).run(JSON.stringify(mismatchedRecognition));
+    const studentMismatchPayload = await get(`/api/scanner/record/rec-p1/upload-payload`, tokenA);
+    ok(
+      studentMismatchPayload.status === 404,
+      `扫描主行学号与订正快照学号不一致时 upload-payload 按未命中处理（实际 ${studentMismatchPayload.status}）`,
+    );
+    db.prepare(
+      "UPDATE scan_correction_pages SET recognition_json=? WHERE source_type='twain_scan_record' AND source_id='rec-p1'"
+    ).run(uploadRecognitionJson);
+    const studentAlignedPayload = await get(`/api/scanner/record/rec-p1/upload-payload`, tokenA);
+    ok(
+      studentAlignedPayload.status === 200
+        && (studentAlignedPayload.body as { studentId?: { value?: string } })?.studentId?.value === "9001",
+      `学号与快照对齐后 upload-payload 恢复命中（实际 ${studentAlignedPayload.status}）`,
+    );
+  }
+  {
+    const bumpedRecognition = JSON.parse(uploadRecognitionJson) as {
+      subjectiveQuestions: Array<{ blockId?: string; score?: number }>;
+    };
+    const b1 = bumpedRecognition.subjectiveQuestions.find(q => q.blockId === "B1");
+    if (b1) b1.score = 18;
+    db.prepare(
+      "UPDATE scan_correction_pages SET recognition_json=?, revision=revision+1 WHERE source_type='twain_scan_record' AND source_id='rec-p1'"
+    ).run(JSON.stringify(bumpedRecognition));
+    const splitSnapshotPayload = await get(`/api/scanner/record/rec-p1/upload-payload`, tokenA);
+    ok(
+      splitSnapshotPayload.status === 404,
+      `订正 revision 已升而切块仍绑旧 revision 时 upload-payload 不得命中（实际 ${splitSnapshotPayload.status}）`,
+    );
+    const alignedRevision = Number((db.prepare(
+      "SELECT revision FROM scan_correction_pages WHERE source_type='twain_scan_record' AND source_id='rec-p1'"
+    ).get() as { revision: number }).revision);
+    db.prepare("UPDATE answer_block_crops SET correction_revision=? WHERE id='upload-crop-B1'").run(alignedRevision);
+    const repairedPayload = await get(`/api/scanner/record/rec-p1/upload-payload`, tokenA);
+    ok(
+      repairedPayload.status === 200
+        && (repairedPayload.body as { subjectiveQuestions?: Array<{ score?: number }> })?.subjectiveQuestions?.[0]?.score === 18,
+      `切块 revision 与快照对齐后 upload-payload 恢复命中（实际 ${repairedPayload.status}）`,
+    );
+    db.prepare(
+      "UPDATE scan_correction_pages SET recognition_json=?, revision=? WHERE source_type='twain_scan_record' AND source_id='rec-p1'"
+    ).run(uploadRecognitionJson, uploadCorrectionRevision);
+    db.prepare("UPDATE answer_block_crops SET correction_revision=? WHERE id='upload-crop-B1'").run(uploadCorrectionRevision);
+  }
 
   // CR5：题块教师只能读到含本人题块的排版页，同页他人题块与整卷总分一并剔除。
   matrix(teacherA.id, { class_id: classA, block_id: "B1" });
@@ -541,6 +1009,38 @@ async function main(): Promise<void> {
     `本人页上他人题块的识别结果被剔除（实际 ${ownObjective.slice(0, 90)}）`);
   ok(scopedOwnPage.body?.recognition?.total_score === null && scopedOwnPage.body?.recognition?.max_score === null,
     "整卷总分不再随识别结果外发");
+  const scopedUploadPayload = await get(`/api/scanner/record/rec-p1/upload-payload`, tokenA);
+  ok(scopedUploadPayload.status === 404,
+    `题块教师 upload-payload 不得返回部分页缓存（须 404 迫使本机整页重识别，实际 ${scopedUploadPayload.status}）`);
+  clearMatrix(teacherA.id);
+  // PR #373：复用的识别结果会直接变成正式成绩，只能读已提交的那一份。
+  // SQLite 是一条连接，BEGIN..COMMIT 之间同连接的其它读看得到未提交行；本地模式必须
+  // 把这份读排进扫描提交链，并在事务开着时按缓存未命中（404）退回扫描端重新识别。
+  const uncommittedRecognition = (() => {
+    const parsed = JSON.parse(uploadRecognitionJson) as { subjectiveQuestions: Array<{ blockId?: string; score?: number }> };
+    const own = parsed.subjectiveQuestions.find(q => q.blockId === "B1");
+    if (own) own.score = 19;
+    return JSON.stringify(parsed);
+  })();
+  db.prepare("BEGIN").run();
+  db.prepare("UPDATE scan_correction_pages SET recognition_json=? WHERE source_type='twain_scan_record' AND source_id='rec-p1'").run(uncommittedRecognition);
+  const duringTxPayload = await get(`/api/scanner/record/rec-p1/upload-payload`, tokenA);
+  db.prepare("ROLLBACK").run();
+  ok(duringTxPayload.status === 404,
+    `订正事务尚未提交时 upload-payload 不外发未提交标记（实际 ${duringTxPayload.status}）`);
+  const afterTxPayload = await get(`/api/scanner/record/rec-p1/upload-payload`, tokenA);
+  ok(afterTxPayload.status === 200 && !JSON.stringify(afterTxPayload.body).includes('"score":19'),
+    `回滚后同一请求只读回已提交结果（实际 ${afterTxPayload.status}）`);
+  // 答题卡版本变了：快照里的坐标、题号与切块都属旧版卡，不能当现行版的识别结果外发。
+  const storedPageVersion = (db.prepare(
+    "SELECT card_version AS v FROM scan_correction_pages WHERE source_type='twain_scan_record' AND source_id='rec-p1'").get() as { v: string | null }).v;
+  db.prepare("UPDATE scan_correction_pages SET card_version=? WHERE source_type='twain_scan_record' AND source_id='rec-p1'").run("f".repeat(24));
+  const staleVersionPayload = await get(`/api/scanner/record/rec-p1/upload-payload`, tokenA);
+  db.prepare("UPDATE scan_correction_pages SET card_version=? WHERE source_type='twain_scan_record' AND source_id='rec-p1'").run(storedPageVersion);
+  ok(staleVersionPayload.status === 404,
+    `答题卡版本与快照不一致时 upload-payload 按未命中处理（实际 ${staleVersionPayload.status}）`);
+
+  matrix(teacherA.id, { class_id: classA, block_id: "B1" });
   const scopedSessionView = await get(`/api/scanner/scan/${scanSession}`, tokenA);
   const listedRecords = (scopedSessionView.body?.records ?? []).map((r: { id: string }) => r.id);
   ok(scopedSessionView.status === 200 && listedRecords.length === 1 && listedRecords[0] === "rec-p1",
@@ -557,6 +1057,10 @@ async function main(): Promise<void> {
   const scopedCardsPreview = await get(`/api/cards/${scanCardId}/grading/preview/b1-page.png`, tokenA);
   ok(scopedCardsPreview.status === 403,
     `题块级教师走 cards 路径读整卷原图同样 403（grading-image 的收口不再有绕道，实际 ${scopedCardsPreview.status}）`);
+  const blockedImport = await get(importPayloadUrl, tokenA);
+  ok(blockedImport.status === 404 && !JSON.stringify(blockedImport.body).includes("91001"),
+    `题块教师的导入缓存按未命中返回，上传才能退回本机识别（实际 ${blockedImport.status} ${JSON.stringify(blockedImport.body).slice(0, 80)}）`);
+  rmSync(`${previewFile}.upload.json`, { force: true });
   rmSync(previewFile, { force: true });
   clearMatrix(teacherA.id);
   const wholePaperResults = await get(`/api/scanner/session/${scanSession}/results`, tokenA);
@@ -713,8 +1217,71 @@ async function main(): Promise<void> {
   ok(limits.describeReviewPoolLimits().includes("claimLockTimeoutMs=3000"), "锁预算进入启动摘要");
 
   console.log("\n== R06 删除答题卡不得改写/点名范围外考试（破坏性步骤，放在最后） ==");
+  // P1 回归：原卷上传中途断连时，multer 错误分支会跳过响应；数据锁必须在清理后释放，
+  // 否则下面第一个 DELETE 会永远排不到锁。
+  const dropBoundary = `----lockdrop${Date.now()}`;
+  await new Promise<void>((resolve) => {
+    const drop = httpRequest({
+      hostname: "127.0.0.1",
+      port: Number(new URL(base).port),
+      path: `/api/cards/${cardId}/paper`,
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tokenA}`,
+        "Content-Type": `multipart/form-data; boundary=${dropBoundary}`,
+        "Content-Length": String(1024 * 1024),
+      },
+    }, (response) => { response.resume(); });
+    drop.on("error", () => resolve());
+    drop.write(`--${dropBoundary}\r\nContent-Disposition: form-data; name="files"; filename="drop.bin"\r\nContent-Type: application/octet-stream\r\n\r\n`);
+    drop.write(Buffer.alloc(64 * 1024));
+    setTimeout(() => { drop.destroy(); resolve(); }, 100);
+  });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  ok(true, "原卷上传中途断连后继续执行后续取锁请求");
   const referencedCount = (db.prepare("SELECT COUNT(*) AS n FROM exams WHERE card_id = ?").get(cardId) as { n: number }).n;
   ok(referencedCount >= 2, `夹具自校验：本卡被多场考试引用（实际 ${referencedCount}）`);
+  const preflightOwn = await json(`/api/cards/${cardId}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${tokenA}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ preflight: true })
+  });
+  ok(
+    preflightOwn.status === 200
+      && preflightOwn.body?.preflight === true
+      && Number(preflightOwn.body?.referencedExamCount) === referencedCount
+      && (preflightOwn.body?.referencedExamNames ?? []).length > 0,
+    `预检返回本卡被引用的考试数量与可管理名称（实际 ${preflightOwn.status} ${JSON.stringify(preflightOwn.body).slice(0, 140)}）`
+  );
+  ok((db.prepare("SELECT COUNT(*) AS n FROM exams WHERE card_id = ?").get(cardId) as { n: number }).n === referencedCount,
+    "只读预检不删除卡、也不解绑考试");
+  const preflightForeign = await json(`/api/cards/${cardId}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${tokenB}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ preflight: true })
+  });
+  ok(
+    preflightForeign.status === 200
+      && (preflightForeign.body?.referencedExamNames ?? []).length === 0
+      && Number(preflightForeign.body?.outOfScopeExamCount) === referencedCount,
+    `无归属关系的教师预检只得到范围外数量，拿不到考试名单（实际 ${JSON.stringify(preflightForeign.body).slice(0, 140)}）`
+  );
+  // 最危险的分支：没有任何考试引用的卡，预检必须命中只读分支返回，而不是直接删卡。
+  const orphanCardId = "PERMORPHAN001";
+  db.prepare(
+    `INSERT INTO answer_cards (id, title, subject, subject_label, exam_date, paper_size, orientation, student_fields, student_number_digits, sided, layout_version, created_by)
+     VALUES (?, '无引用卡', 'math', '数学', '2026-09-01', 'A4', 'portrait', '{}', 4, 'single', 1, ?)`
+  ).run(orphanCardId, adminId);
+  const orphanPreflight = await json(`/api/cards/${orphanCardId}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${tokenA}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ preflight: true })
+  });
+  ok(orphanPreflight.status === 200 && orphanPreflight.body?.preflight === true
+    && Number(orphanPreflight.body?.referencedExamCount) === 0,
+  `无引用卡的预检也走只读分支（实际 ${orphanPreflight.status} ${JSON.stringify(orphanPreflight.body).slice(0, 120)}）`);
+  ok(Boolean(await new CardRepository().findById(orphanCardId)), "预检请求不能把无引用卡直接删掉");
+  await json(`/api/cards/${orphanCardId}`, { method: "DELETE", headers: { Authorization: `Bearer ${tokenA}` } });
   const blockedNames = await json(`/api/cards/${cardId}`, {
     method: "DELETE",
     headers: { Authorization: `Bearer ${tokenB}`, "Content-Type": "application/json" },
@@ -752,6 +1319,9 @@ async function main(): Promise<void> {
 }
 
 function removeTmpDir(): void {
+  if (scanImageDir) {
+    try { rmSync(scanImageDir, { recursive: true, force: true }); } catch { /* 句柄未释放时交给系统清理 */ }
+  }
   // Windows 上句柄未释放时 rmSync 会 EPERM，临时目录由系统清理，不影响验收结论
   try {
     rmSync(tmpDir, { recursive: true, force: true });

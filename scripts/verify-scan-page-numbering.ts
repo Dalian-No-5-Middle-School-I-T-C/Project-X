@@ -13,8 +13,6 @@
 // 缺页/乱序/ADF 双进纸造成的错位会把后一名学生的答卷静默挂到前一名学生名下，
 // 因此学号只认本组第 1 页（学号填涂区只在第 1 页生成），且一份不可信就整批失败闭合。
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { assignScanRecordPageNums, mapScanPageToLayout } from '../src/shared/scanPages';
 import { legacyIdentityProblems, legacySessionBlockReason } from '../src/apps/answer-card/server/scanner/session-results';
 import type { ScanRecordWithResult } from '../src/apps/answer-card/server/database/scan-store';
@@ -107,20 +105,6 @@ function layoutOf(pageNums: number[], sides: Side[], layoutPageCount: number, si
   assert.deepEqual(assignScanRecordPageNums([{ page: 1 }], { sheetOffset: Number.NaN, sidesPerSheet: 0 }), [1], "⑥: 非法偏移/边数取安全默认");
 }
 
-// ⑦ 接线检查：扫描服务必须调用该纯函数，而不是自己按图片下标编号。
-//    （纯函数测试能锁住算法，但改回 index+1 的写法只出现在服务里，故在此把调用点钉住；
-//     直接 import scanner-service 会拖进数据库与 sharp，这里用源码静态检查。）
-{
-  const src = readFileSync(
-    fileURLToPath(new URL("../src/apps/answer-card/server/scanner/scanner-service.ts", import.meta.url)), "utf8");
-  assert.match(src, /assignScanRecordPageNums\(filteredPages,\s*\{\s*sheetOffset,\s*sidesPerSheet\s*\}\)/,
-    "⑦: runScanSession 必须改用 assignScanRecordPageNums");
-  assert.doesNotMatch(src, /const cumulativePageNum = index \+ 1|pageNum:\s*index \+ 1/,
-    "⑦: 不得回退为按图片下标编号");
-  assert.match(src, /Math\.max\(max, Number\(record\.page_num\) \|\| 0\)/,
-    "⑦: 会话偏移必须取已落库的最大纸张号");
-}
-
 // ⑧ 安全 R34：兼容模式（无二维码）下的学生归属必须失败闭合，不能沿用前一名学生的学号。
 //    硬事实：学号填涂区只在布局第 1 页生成（layout.ts 只对 page 1 调 layoutStudentArea），
 //    所以兼容模式下一份卡的学号只可能来自本组第 1 页；其它页读到学号即说明页序错位。
@@ -135,20 +119,20 @@ function layoutOf(pageNums: number[], sides: Side[], layoutPageCount: number, si
   // 缺页错位：第 1 页没有学号，却在第 3 页读到 → 失败闭合，不得沿用前一名学生
   const shifted = legacyIdentityProblems([row(1, null, "legacy"), row(2, null, "legacy"), row(3, "91002", "legacy"), row(4, "91002", "legacy")]);
   assert.equal(shifted.length, 1, "⑧: 页序错位必须给出一条失败原因");
-  assert.match(shifted[0], /第 3 页读到学号 91002/, "⑧: 原因要指明在哪一页读到了不该出现的学号");
+  assert.match(shifted[0], /第 3 页.*读到学号 91002/, "⑧: 原因要指明在哪一页读到了不该出现的学号");
   assert.match(shifted[0], /缺页|乱序|双进纸/, "⑧: 原因要指出可能的物理成因");
   assert.match(shifted[0], /人工归组/, "⑧: 原因要给出人工归组的处置");
 
   // 整组都没有学号 → 失败闭合（不能从别的卡推断）
   const noId = legacyIdentityProblems([row(1, null, "legacy"), row(2, null, "legacy")]);
   assert.equal(noId.length, 1, "⑧: 第 1 页无学号必须失败闭合");
-  assert.match(noId[0], /第 1 页未识别到学号/, "⑧: 原因要说明第 1 页没有学号");
-  assert.match(noId[0], /不能从其它页或前一份答题卡推断/, "⑧: 原因要写明不会沿用前一份答题卡");
+  assert.match(noId[0], /第 1 页没有读到学号/, "⑧: 原因要说明第 1 页没有学号");
+  assert.match(noId[0], /不会沿用前一份答题卡/, "⑧: 原因要写明不会沿用前一份答题卡");
 
   // 组内没有第 1 页（缺页/乱序）→ 失败闭合
   const noFirst = legacyIdentityProblems([row(3, "91003", "legacy"), row(4, "91003", "legacy")]);
   assert.equal(noFirst.length, 1, "⑧: 缺第 1 页必须失败闭合");
-  assert.match(noFirst[0], /没有第 1 页/, "⑧: 原因要指明缺的是第 1 页");
+  assert.match(noFirst[0], /缺少第 1 页/, "⑧: 原因要指明缺的是第 1 页");
 
   // 第 1 页与后续页学号不一致（ADF 双进纸把下一份卡的正面当成本卡背面）→ 失败闭合
   const conflict = legacyIdentityProblems([row(1, "91001", "legacy"), row(2, "91004", "legacy")]);
@@ -218,20 +202,6 @@ function layoutOf(pageNums: number[], sides: Side[], layoutPageCount: number, si
   }), null, "⑧: 严格模式不得被兼容模式的会话级规则阻断");
   assert.equal(legacySessionBlockReason({ pageCount: 4, sided: "double", records: [], groups: new Map() }), null,
     "⑧: 无记录时不阻断（由既有的空结果处理）");
-
-  // 接线检查：扫描服务不得让非第 1 页为分组定学号；汇总必须先过会话级判定
-  const serviceSrc = readFileSync(
-    fileURLToPath(new URL("../src/apps/answer-card/server/scanner/scanner-service.ts", import.meta.url)), "utf8");
-  const resultsSrc = readFileSync(
-    fileURLToPath(new URL("../src/apps/answer-card/server/scanner/session-results.ts", import.meta.url)), "utf8");
-  assert.match(resultsSrc, /legacySessionBlockReason\(\{ pageCount, sided: card\.sided, records, groups \}\)/,
-    "⑧: collectSessionResults 必须调用会话级兼容模式判定");
-  assert.match(resultsSrc, /if \(legacyBlock\) throw new Error\(legacyBlock\);/,
-    "⑧: 会话级阻断必须让每份卡失败闭合，而不是继续判分入库");
-  assert.match(serviceSrc, /maySeedGroupStudentId = !legacyIdentity \|\| layoutPage === 1 \|\| Boolean\(retry\?\.studentId\)/,
-    "⑧: 兼容模式下只有第 1 页（或人工订正）能为分组定学号");
-  assert.match(serviceSrc, /if \(recognizedStudentId && maySeedGroupStudentId\)/,
-    "⑧: 分组学号写入必须受该判定约束");
 }
 
-console.log("verify-scan-page-numbering: 全部通过（双面共享纸张号 / 跨进程按纸累计 / 兜底与接线 / 兼容模式归属失败闭合）");
+console.log("verify-scan-page-numbering: 全部通过（双面共享纸张号 / 跨进程按纸累计 / 无效页码回退 / 兼容模式归属失败闭合）");

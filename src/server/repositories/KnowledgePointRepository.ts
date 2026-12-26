@@ -18,16 +18,119 @@ export interface KnowledgePointRow {
 export interface KnowledgePointInput {
   question_number: number;
   point_text: string;
-  category?: string;
+  category?: string | null;
   sort_order?: number;
 }
 
-export class KnowledgePointRepository {
-  private db: DbAdapter;
-
-  constructor() {
-    this.db = getMysqlDb();
+export class KnowledgePointValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "KnowledgePointValidationError";
   }
+}
+
+const MAX_KNOWLEDGE_POINTS_PER_CARD = 2000;
+const MAX_QUESTION_NUMBER = 100_000;
+const MAX_POINT_TEXT_LENGTH = 50;
+const MAX_CATEGORY_LENGTH = 50;
+const MAX_INT32 = 2_147_483_647;
+
+/**
+ * 校验并规范化知识点写入载荷，兼容驼峰/下划线别名，
+ * 支持 v65 小数题号（如 13.1/17.1），按 MariaDB 大小写不敏感口径去重，
+ * 并杜绝 undefined、超长文本与整数溢出流入 MariaDB (mysql2) / SQLite 参数绑定。
+ */
+export function normalizeKnowledgePointInputs(rawPoints: unknown[]): Array<{
+  question_number: number;
+  point_text: string;
+  category: string | null;
+  sort_order: number;
+}> {
+  if (rawPoints.length > MAX_KNOWLEDGE_POINTS_PER_CARD) {
+    throw new KnowledgePointValidationError(`单张答题卡最多保存 ${MAX_KNOWLEDGE_POINTS_PER_CARD} 条知识点`);
+  }
+
+  const result: Array<{
+    question_number: number;
+    point_text: string;
+    category: string | null;
+    sort_order: number;
+  }> = [];
+  const seen = new Set<string>();
+
+  for (let i = 0; i < rawPoints.length; i++) {
+    const raw = rawPoints[i];
+    if (!raw || typeof raw !== "object") {
+      throw new KnowledgePointValidationError(`第 ${i + 1} 条知识点数据格式无效`);
+    }
+    const item = raw as Record<string, unknown>;
+    const rawQn = item.question_number ?? item.questionNumber;
+    const qn = typeof rawQn === "number"
+      ? rawQn
+      : (typeof rawQn === "string" && rawQn.trim() !== "" ? Number(rawQn.trim()) : NaN);
+    if (!Number.isFinite(qn) || qn <= 0 || qn > MAX_QUESTION_NUMBER) {
+      throw new KnowledgePointValidationError(`第 ${i + 1} 条知识点缺少有效的正数题号`);
+    }
+
+    const rawText = item.point_text ?? item.pointText;
+    const text = typeof rawText === "string" ? rawText.trim() : "";
+    if (!text) {
+      throw new KnowledgePointValidationError(`第 ${i + 1} 条知识点内容不能为空`);
+    }
+    if (Array.from(text).length > MAX_POINT_TEXT_LENGTH) {
+      throw new KnowledgePointValidationError(`第 ${i + 1} 条知识点内容不能超过 ${MAX_POINT_TEXT_LENGTH} 个字符`);
+    }
+
+    const rawCategory = item.category;
+    const category = typeof rawCategory === "string" && rawCategory.trim() !== ""
+      ? rawCategory.trim()
+      : null;
+    if (category && Array.from(category).length > MAX_CATEGORY_LENGTH) {
+      throw new KnowledgePointValidationError(`第 ${i + 1} 条知识点分类不能超过 ${MAX_CATEGORY_LENGTH} 个字符`);
+    }
+
+    // MariaDB 默认校对规则大小写不敏感，统一按小写去重避免触发 ER_DUP_ENTRY
+    const dedupeKey = `${qn}\0${text.toLowerCase()}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    const rawOrder = item.sort_order ?? item.sortOrder;
+    const parsedOrder = typeof rawOrder === "number"
+      && Number.isInteger(rawOrder)
+      && rawOrder >= 0
+      && rawOrder <= MAX_INT32
+      ? rawOrder
+      : result.length;
+
+    result.push({
+      question_number: qn,
+      point_text: text,
+      category,
+      sort_order: parsedOrder,
+    });
+  }
+
+  return result;
+}
+
+function truncateUtf8Bytes(input: string, maxBytes: number): string {
+  if (Buffer.byteLength(input, "utf8") <= maxBytes) return input;
+  let bytes = 0;
+  let out = "";
+  for (const ch of input) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (bytes + chBytes > maxBytes) break;
+    out += ch;
+    bytes += chBytes;
+  }
+  return out;
+}
+
+const MAX_KNOWLEDGE_POINTS_TEXT_BYTES = 60_000;
+
+export class KnowledgePointRepository {
+  /** 每次取当前连接。恢复备份会关掉旧库并重置适配器，启动时缓存的实例不能继续用。 */
+  private get db(): DbAdapter { return getMysqlDb(); }
 
   async findByCardId(cardId: string): Promise<KnowledgePointRow[]> {
     return await this.db.all(
@@ -47,17 +150,32 @@ export class KnowledgePointRepository {
     return Array.from(map.entries()).map(([question_number, points]) => ({ question_number, points }));
   }
 
-  async replaceAll(cardId: string, points: KnowledgePointInput[]): Promise<void> {
+  async replaceAll(
+    cardId: string,
+    points: KnowledgePointInput[],
+    options?: { syncCardTextBackup?: boolean }
+  ): Promise<number> {
+    const normalized = normalizeKnowledgePointInputs(points);
     await this.db.transaction(async (tx) => {
       await tx.run("DELETE FROM knowledge_points WHERE card_id = ?", cardId);
-      for (let i = 0; i < points.length; i++) {
-        const p = points[i];
+      for (const p of normalized) {
         await tx.run(
           "INSERT INTO knowledge_points (card_id, question_number, point_text, category, sort_order) VALUES (?, ?, ?, ?, ?)",
-          cardId, p.question_number, p.point_text, p.category || null, p.sort_order ?? i
+          cardId, p.question_number, p.point_text, p.category, p.sort_order
+        );
+      }
+      if (options?.syncCardTextBackup) {
+        const textBackup = truncateUtf8Bytes(
+          normalized.map((p) => `${p.question_number}. ${p.point_text}`).join("\n"),
+          MAX_KNOWLEDGE_POINTS_TEXT_BYTES
+        );
+        await tx.run(
+          "UPDATE answer_cards SET knowledge_points_text = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+          textBackup, cardId
         );
       }
     });
+    return normalized.length;
   }
 
   async deleteByCardId(cardId: string): Promise<void> {
@@ -65,8 +183,9 @@ export class KnowledgePointRepository {
   }
 
   /** 建议 8：合并写入（已有 (card, question, point) 保留），不覆盖既有标注。 */
-  async mergeByCard(cardId: string, points: KnowledgePointInput[]): Promise<void> {
-    if (points.length === 0) return;
+  async mergeByCard(cardId: string, points: KnowledgePointInput[]): Promise<number> {
+    if (points.length === 0) return 0;
+    const normalized = normalizeKnowledgePointInputs(points);
     const insert = buildInsertIgnore(
       this.db.dialect,
       "knowledge_points",
@@ -74,14 +193,14 @@ export class KnowledgePointRepository {
     );
     // 逐题去重、计数可作为 sort_order 的有序复现；已有相同 point 会被 IGNORE 跳过
     await this.db.transaction(async (tx) => {
-      for (let i = 0; i < points.length; i++) {
-        const p = points[i];
+      for (const p of normalized) {
         await tx.run(
           insert,
-          cardId, p.question_number, p.point_text, p.category || null, p.sort_order ?? i
+          cardId, p.question_number, p.point_text, p.category, p.sort_order
         );
       }
     });
+    return normalized.length;
   }
 
   async getWeaknessesForExam(examId: number, classId?: number | null): Promise<Array<KnowledgeWeaknessItem>> {

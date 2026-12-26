@@ -4,7 +4,7 @@ import type { AnswerCard, ObjectiveOptionLayout } from "../../shared/types";
 import { normalizeObjectiveQuestions } from "../../shared/grading";
 import { DEFAULT_STUDENT_INFO } from "../../shared/defaultCard";
 import type { StudentInfoSettings } from "../../shared/types";
-import { createDefaultCard } from "../../shared/defaultCard";
+import { createDefaultCard, normalizeLayoutVersion } from "../../shared/defaultCard";
 import { validateCardScores } from "../../shared/cardScoreValidation";
 import { analysisCache } from "../services/analysisCache";
 
@@ -65,11 +65,14 @@ function orderBlocksByCardSequence(entries: Array<{ sortOrder: number; block: an
 }
 
 export class CardRepository {
-  private db: DbAdapter;
+  /** 显式传入的是事务连接，必须固定；否则每次取当前单例，恢复后不能还拿着已关闭的库。 */
+  private readonly bound?: DbAdapter;
 
   constructor(db?: DbAdapter) {
-    this.db = db ?? getMysqlDb();
+    this.bound = db;
   }
+
+  private get db(): DbAdapter { return this.bound ?? getMysqlDb(); }
 
   async createCard(card: AnswerCard, createdBy?: number): Promise<void> {
     await this.db.run(
@@ -233,9 +236,10 @@ export class CardRepository {
           for (let ii = 0; ii < q.images.length; ii++) {
             const img = q.images[ii];
             await tx.run(
-              `INSERT INTO subjective_question_images (question_id, asset_id, original_name, width_mm, height_mm, align, sort_order)
-               VALUES (?, ?, ?, ?, ?, ?, ?)`,
-              q.id, img.assetId, img.originalName, img.widthMm, img.heightMm, img.align ?? "left", ii
+              `INSERT INTO subjective_question_images (question_id, asset_id, original_name, width_mm, height_mm, align, sort_order, placement_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+              q.id, img.assetId, img.originalName, img.widthMm, img.heightMm, img.align ?? "left", ii,
+              img.placement ? JSON.stringify(img.placement) : null
             );
           }
         }
@@ -263,7 +267,7 @@ export class CardRepository {
       paper: { size: cardRow.paper_size, orientation: cardRow.orientation },
       studentInfo: parseStudentInfo(cardRow.student_fields, cardRow.student_number_digits),
       bodyBlocks: [], sided: (cardRow.sided as "single" | "double") ?? "double",
-      layoutVersion: cardRow.layout_version === 2 ? 2 : 1, updatedAt: cardRow.updated_at,
+      layoutVersion: normalizeLayoutVersion(cardRow.layout_version), updatedAt: cardRow.updated_at,
       revision: Number(cardRow.revision ?? 0)
     };
     const persistedBlocks: Array<{ sortOrder: number; block: any }> = [];
@@ -317,7 +321,8 @@ export class CardRepository {
           id: q.id, number: q.number, score: q.score, style: q.style, kind: q.kind,
           annotation: q.annotation ?? undefined, minHeightMm: q.min_height_mm, lineGrid, essayGrid, scoreGrid,
           blanks: q.blanks_count ? { count: q.blanks_count, widthMm: q.blanks_width_mm, heightMm: q.blanks_height_mm, labelStyle: q.blanks_label_style ?? undefined, items: q.blanks_items_json ? JSON.parse(q.blanks_items_json) : undefined } : undefined,
-          images: images.map((img: any) => ({ assetId: img.asset_id, originalName: img.original_name, widthMm: img.width_mm, heightMm: img.height_mm, align: img.align }))
+          images: images.map((img: any) => ({ assetId: img.asset_id, originalName: img.original_name, widthMm: img.width_mm, heightMm: img.height_mm, align: img.align,
+            placement: img.placement_json ? JSON.parse(img.placement_json) : undefined }))
         };
       }));
       persistedBlocks.push({

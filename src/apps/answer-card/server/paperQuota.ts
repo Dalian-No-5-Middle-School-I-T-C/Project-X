@@ -79,7 +79,11 @@ export const DEFAULT_PAPER_LIMITS = DEFAULT_PAPER_STORAGE_LIMITS;
  * 路由自身的 `finally` 只能覆盖「进入了处理函数」的那部分，所以再补一道「只删超过存活期的普通文件」的
  * 兜底清理，由上传入口顺带触发（不引入定时器，重启后第一次上传即自愈）。
  */
-export async function purgeStaleTmpUploads(tmpDir: string, maxAgeMs = 60 * 60_000): Promise<number> {
+export async function purgeStaleTmpUploads(
+  tmpDir: string,
+  maxAgeMs = 60 * 60_000,
+  skipPaths?: ReadonlySet<string>
+): Promise<number> {
   const now = Date.now();
   let removed = 0;
   let entries;
@@ -91,6 +95,7 @@ export async function purgeStaleTmpUploads(tmpDir: string, maxAgeMs = 60 * 60_00
   for (const entry of entries) {
     if (!entry.isFile()) continue; // 目录与符号链接一律不碰
     const full = path.join(tmpDir, entry.name);
+    if (skipPaths?.has(path.resolve(full))) continue; // 活跃上传自己的临时文件
     try {
       const info = await stat(full);
       if (now - info.mtimeMs < maxAgeMs) continue;
@@ -208,7 +213,7 @@ export interface IncomingPaperUpload {
   pages: number;
   /**
    * 本次增量的字节数。admission 阶段只有上传件本身的体积可看，只能当下界用；
-   * 落盘之后由 `assertWrittenPaperWithinQuota` 按实际写入量复测（原卷转换会变大）。
+   * 落盘之后由 `assertStagedPaperWithinQuota` 按实际写入量复测（原卷转换会变大）。
    */
   bytes: number;
 }
@@ -239,21 +244,21 @@ export function evaluatePaperQuota(
     return {
       ok: false,
       reason: "pages",
-      message: `原卷页数超出单张答题卡上限：已有 ${snapshot.cardPages} 页，本次 ${incoming.pages} 页，最多 ${limits.maxPaperPagesPerCard} 页（可由 PROJECTX_PAPER_MAX_PAGES_PER_CARD 调整，上限 600）`,
+      message: `原卷页数超过单张答题卡上限：已有 ${snapshot.cardPages} 页，本次 ${incoming.pages} 页，最多 ${limits.maxPaperPagesPerCard} 页。请拆分后上传。`,
     };
   }
   if (snapshot.cardBytes + incoming.bytes > limits.maxPaperBytesPerCard) {
     return {
       ok: false,
       reason: "card-bytes",
-      message: `该答题卡原卷累计体积已达上限：已占 ${mib(snapshot.cardBytes)}，本次 ${mib(incoming.bytes)}，单卡最多 ${mib(limits.maxPaperBytesPerCard)}（可由 PROJECTX_PAPER_MAX_BYTES_PER_CARD_MIB 调整）`,
+      message: `该答题卡原卷已达到体积上限（最多 ${mib(limits.maxPaperBytesPerCard)}）。请删除不用的页面后重试。`,
     };
   }
   if (snapshot.totalBytes + incoming.bytes > limits.maxPaperBytesTotal) {
     return {
       ok: false,
       reason: "total-bytes",
-      message: `服务器原卷存储总量已达上限：当前 ${mib(snapshot.totalBytes)}，本次需要 ${mib(incoming.bytes)}，总量最多 ${mib(limits.maxPaperBytesTotal)}（可由 PROJECTX_PAPER_MAX_TOTAL_MIB 调整）。请先清理不再需要的原卷或扩容后重试`,
+      message: "服务器原卷存储空间已满，请清理不再使用的原卷后重试。",
     };
   }
   return { ok: true };
@@ -270,37 +275,14 @@ export class PaperQuotaRollbackError extends Error {
 }
 
 /**
- * 用**实际落盘体积**复测容量闸门（PR #312 CR14）。
- *
- * 上传 admission 只能按输入字节估算，而原卷是要转换的：一张 844 KiB 的 JPEG 会同时落成
- * jpg 与配对 PDF，实测约 1.41 MiB——单看输入，1 MiB 的额度会被穿透。所以写入完成后必须
- * 按磁盘真实增量再判一次，越界就抛错：事务回滚掉这一批 DB 行，已落盘的文件由调用方删除。
- *
- * - 单卡这一维**重新实测**：卡目录最多几百个文件，扫得起，而且这才是刚写出来的真相；
- *   基线取「实测值减去本轮写入量」，不引入会漂移的计数器。
- * - 全局这一维沿用 admission 读到的缓存值 + 本轮实测增量：每次上传都强制重扫整个 `papers/`
- *   会把 60 秒缓存的收益全部赔掉。缓存若恰好在本次请求期间被别人刷新过，这一维会把自己
- *   算两次——方向是保守的（宁多少拒一次）。
- *
- * 必须在事务内用 `tx` 调用，才看得见本次尚未提交的页行。
+ * 转换产物暂存在 _tmp 中。登记页行和移动文件前，按转换后的真实字节数核对所有上限。
  */
-export async function assertWrittenPaperWithinQuota(
+export async function assertStagedPaperWithinQuota(
   db: DbAdapter,
   cardId: string,
-  admission: PaperQuotaSnapshot,
-  written: { pages: number; bytes: number },
+  staged: IncomingPaperUpload,
   limits?: Parameters<typeof evaluatePaperQuota>[2]
 ): Promise<void> {
-  const post = await readPaperQuota(db, cardId);
-  const verdict = evaluatePaperQuota(
-    {
-      cardPages: Math.max(0, post.cardPages - written.pages),
-      cardBytes: Math.max(0, post.cardBytes - written.bytes),
-      totalBytes: admission.totalBytes,
-      totalExact: admission.totalExact && post.totalExact,
-    },
-    { pages: written.pages, bytes: written.bytes },
-    limits
-  );
+  const verdict = evaluatePaperQuota(await readPaperQuota(db, cardId), staged, limits);
   if (!verdict.ok) throw new PaperQuotaRollbackError(verdict.reason, verdict.message);
 }

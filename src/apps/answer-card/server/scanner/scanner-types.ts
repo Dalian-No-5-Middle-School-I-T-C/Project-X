@@ -68,6 +68,10 @@ export interface BridgeScanResult {
 export interface ScanSessionConfig {
   identityMode?: "strict" | "legacy";
   cardId: string;
+  /** 扫描端按考试入口发起时显式绑定的考试 ID；多场活跃考试共用同一张答题卡时用于消歧 */
+  examId?: number | null;
+  /** 会话考试来源（'remote' 表示远端考试在本机暂存，服务端一律禁入本机正式成绩并隔离本机历史回执） */
+  examOrigin?: "remote" | "local" | null;
   sessionName: string;
   sourceName: string;
   dpi: number;
@@ -84,6 +88,11 @@ export interface ScanSessionConfig {
   pageTimeoutMs?: number;
 }
 
+export interface LiveObjectiveAnswerSummary {
+  q: number;
+  a: string;
+}
+
 export interface ScanProgressEvent {
   ocrStatus?: string;
   sessionId: string;
@@ -96,8 +105,31 @@ export interface ScanProgressEvent {
   recordId?: string;
   pageNum?: number;
   side?: string;
+  /** 排版页序号、所属学生份分组索引及每份物理纸张数（用于多页/双面实时份数统计） */
+  layoutPage?: number;
+  groupIndex?: number;
+  totalLayoutPages?: number;
+  sheetsPerStudent?: number;
   totalPages?: number;
+  /** 实时流式扫描/识别计数器（随扫随增） */
+  scannedCount?: number;
+  recognizedCount?: number;
+  failedCount?: number;
+  ocrQueueSize?: number;
+  /** page_done 携带的图像尺寸与实际 DPI */
+  width?: number;
+  height?: number;
+  dpiX?: number;
+  dpiY?: number;
+  /** ocr_page_done 携带的实时监控摘要 */
   studentId?: string | null;
   studentConf?: number;
+  objectiveAnswers?: LiveObjectiveAnswerSummary[];
+  objectiveScore?: number | null;
+  subjectiveScore?: number | null;
+  totalScore?: number | null;
+  maxScore?: number | null;
+  needsReviewCount?: number;
+  scanQuality?: number | null;
   message?: string;
 }

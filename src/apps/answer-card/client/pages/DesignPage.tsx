@@ -20,9 +20,11 @@ import {
 import { Group, Panel as ResizePanel, Separator, useDefaultLayout, usePanelRef } from "react-resizable-panels";
 import { useWorkspace } from "../WorkspaceContext";
 import type { ObjectiveBlock, SubjectiveBlock } from "../../../../shared/types";
+import { CURRENT_LAYOUT_VERSION } from "../../../../shared/defaultCard";
 import type { AnswerCard, LayoutDocument } from "../../../../shared/types";
 import { fetchJson } from "../auth/api";
 import { cn } from "../lib/utils";
+import { editablePlacement } from "./QuestionImageControls";
 import { CardPreview, ObjectiveEditor, SubjectiveEditor } from "./DesignEditors";
 import {
   Button,
@@ -406,7 +408,14 @@ export function DesignPage() {
               包装层，fit-page 的 ResizeObserver 测量会与 SVG 高度互相反馈导致无限放大。 */}
           <div className="flex min-h-0 flex-1 flex-col overflow-auto p-6">
             {card && layout ? (
-              <CardPreview card={card} layout={layout} />
+              <CardPreview card={card} layout={layout} onMoveImage={(blockId, questionId, index, offsetXmm, offsetYmm) => {
+                setSelectedBlockId(blockId);
+                updateBlock(blockId, block => {
+                  if (block.type !== "subjective") return;
+                  const image = block.questions.find(q => q.id === questionId)?.images?.[index];
+                  if (image) image.placement = { ...editablePlacement(image), offsetXmm, offsetYmm };
+                });
+              }} />
             ) : (
               <EmptyState
                 icon={<SquarePen />}
@@ -472,7 +481,7 @@ export function DesignPage() {
                       ) : (
                         <SubjectiveEditor
                           block={selectedBlock as SubjectiveBlock}
-                          layoutVersion={(card.layoutVersion ?? 1) as 1 | 2}
+                          layoutVersion={card.layoutVersion ?? 1}
                           onChange={(mutator) => updateBlock(selectedBlock.id, mutator)}
                           onUpload={uploadImage}
                         />
@@ -580,21 +589,21 @@ function BasicInfoPanel({
             </SelectContent>
           </Select>
         </Field>
-        {card.layoutVersion !== 2 && (
+        {(card.layoutVersion ?? 1) < CURRENT_LAYOUT_VERSION && (
           <div className="rounded-md border border-info-border bg-info-soft p-2.5 text-xs text-info-fg">
-            <strong className="block text-sm font-semibold">当前使用 V1 兼容排版</strong>
-            <p className="mt-1">旧打印件仍按原分数格坐标识别。升级后将使用紧凑分数区和更大的作答空间。</p>
+            <strong className="block text-sm font-semibold">当前使用兼容排版</strong>
+            <p className="mt-1">本卡沿用原印刷坐标。新版按客观题的实际高度分页，升级后请重新打印答题卡。</p>
             <Button
               variant="outline"
               size="sm"
               className="mt-2"
               onClick={() => {
-                if (confirm("升级到 V2 后，已经打印的旧答题卡不能再按此卡片的新坐标识别。确认升级并立即重排吗？")) {
-                  updateCard((d) => void (d.layoutVersion = 2));
+                if (confirm("升级后，已经打印的旧答题卡不能再按新坐标识别。确认升级并立即重排吗？")) {
+                  updateCard((d) => void (d.layoutVersion = CURRENT_LAYOUT_VERSION));
                 }
               }}
             >
-              升级到紧凑排版 V2
+              升级到新排版
             </Button>
           </div>
         )}

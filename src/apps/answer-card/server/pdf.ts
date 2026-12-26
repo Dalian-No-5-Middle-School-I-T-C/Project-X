@@ -370,9 +370,10 @@ function drawEssayGrid(
 }
 
 function drawSubjectiveQuestion(doc: PDFKit.PDFDocument, card: AnswerCard, question: SubjectiveRenderItem, frameRect?: Rect) {
-  const isV2 = card.layoutVersion === 2;
+  const isV2 = card.layoutVersion >= 2;
+  // 解答题也能选填空样式。仅有题组公共外框时才跳过单题框。
+  if (!frameRect) drawRect(doc, question.rect, { stroke: "#222", lineWidth: 0.25 });
   if (question.kind !== "blank") {
-    drawRect(doc, question.rect, { stroke: "#222", lineWidth: 0.25 });
     drawText(doc, `${question.questionNumber}.（${question.score}分）`, question.rect.x + 2, isV2 ? question.rect.y + 1.2 : question.contentRect.y + 2, 8);
   } else {
     drawText(doc, String(question.questionNumber), question.contentRect.x + 3, question.contentRect.y + 3.2, 8);

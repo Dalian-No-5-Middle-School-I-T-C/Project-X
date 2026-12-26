@@ -139,6 +139,7 @@ import {
   optionLabelsForQuestion
 } from "../../../shared/grading";
 import {
+  subjectiveBlockTotalScore,
   validateCardScores
 } from "../../../shared/cardScoreValidation";
 import { buildLayout } from "../../../shared/layout";
@@ -503,16 +504,16 @@ function App() {
   }, [card]);
 
   // v1.9.4: 拉取全局原卷标志（认证即可读），驱动导出拦截/自动弹窗/侧边栏高亮
-  const refreshGlobalPaper = useCallback(() => {
-    return fetchJson<{ ok: boolean; data: { requireOriginalPaper: number; highlightMissingPaper: number } }>(
+  useEffect(() => {
+    if (!user?.id || user.passwordChangeRequired) return;
+    let active = true;
+    void fetchJson<{ ok: boolean; data: { requireOriginalPaper: number; highlightMissingPaper: number } }>(
       "/api/system-settings/public"
-    )
-      .then((r) => {
-        if (r?.ok && r.data) setGlobalPaper(r.data);
-      })
-      .catch(() => {});
-  }, []);
-  useEffect(() => { void refreshGlobalPaper(); }, [refreshGlobalPaper]);
+    ).then((result) => {
+      if (active && result.ok && result.data) setGlobalPaper(result.data);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [user?.id, user?.passwordChangeRequired]);
 
   useEffect(() => {
     if (!user) return;
@@ -668,7 +669,7 @@ function App() {
   // 全局 ESC 返回上一级 (v1.4.7)
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key !== "Escape") return;
+      if (e.key !== "Escape" || e.defaultPrevented) return;
       // 检查是否有输入框聚焦，跳过（让用户正常退出输入）
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
@@ -803,7 +804,7 @@ function App() {
       settled = next;
     }
     if (editRevisionRef.current !== savedRevisionRef.current) {
-      setStatus("答题卡仍在持续改动，已取消导出：请停手一两秒后重试");
+      setStatus("答题卡还在保存，导出已取消。请稍候几秒再试。");
       return null;
     }
     return settled;
@@ -1176,7 +1177,7 @@ function App() {
 
   function updateCard(mutator: (draft: AnswerCard) => void) {
     if (!card) return;
-    const draft = cloneCard(card);
+    const draft = cloneCard(latestCardRef.current?.id === card.id ? latestCardRef.current : card);
     mutator(draft);
     // v1.4.7: 自动为题块生成序号标题
     autoNameBlocks(draft);
@@ -1226,7 +1227,7 @@ function App() {
         }
         const prefix = toChineseBlockIndex(index + 1);
         const count = sub.questions.length;
-        const total = sub.questions.reduce((sum, q) => sum + (q.score || 0), 0);
+        const total = subjectiveBlockTotalScore(sub);
         block.title = buildAutoBlockTitle(prefix, typeName, count, total);
       }
       index++;
@@ -1321,12 +1322,31 @@ function App() {
 
   async function uploadImage(blockId: string, questionId: string, file: File) {
     if (!card) return;
+    // PDFKit 直接嵌入 PNG/JPEG，浏览器能解码的其他格式会在导出时失败。
+    const header = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+    if (!(header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) &&
+        !(header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47)) {
+      setStatus("答题卡图片仅支持 PNG 或 JPEG，以便导出 PDF");
+      return;
+    }
+    const source = new Image();
+    source.src = URL.createObjectURL(file);
+    try {
+      await source.decode();
+    } catch {
+      setStatus("无法读取图片，请使用 PNG 或 JPEG 图片");
+      return;
+    } finally {
+      URL.revokeObjectURL(source.src);
+    }
+    const scale = Math.min(48 / source.naturalWidth, 60 / source.naturalHeight);
     const form = new FormData();
     form.append("file", file);
     const uploaded = await fetchJson<{ assetId: string; originalName: string }>(`/api/cards/${card.id}/assets`, {
       method: "POST",
       body: form
     });
+    if (latestCardRef.current?.id !== card.id) return;
     updateBlock(blockId, (block) => {
       if (block.type !== "subjective") return;
       const question = block.questions.find((item) => item.id === questionId);
@@ -1336,8 +1356,9 @@ function App() {
         {
           assetId: uploaded.assetId,
           originalName: uploaded.originalName,
-          widthMm: 48,
-          heightMm: 28,
+          widthMm: source.naturalWidth * scale,
+          heightMm: source.naturalHeight * scale,
+          placement: { lockAspectRatio: true },
           align: "left"
         }
       ];

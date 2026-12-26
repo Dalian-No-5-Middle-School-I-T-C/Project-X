@@ -6,6 +6,9 @@ import type { ReadStream } from "node:fs";
 import { createWriteStream } from "node:fs";
 import { dataDir } from "./storage";
 import { MAX_PAPER_FILE_BYTES } from "../../../shared/paperStorageLimits";
+import { answerKeyPreviewFilename } from "../../../shared/answerKeyFiles";
+import { PaperInputError } from "./paper-docx";
+import { isValidImageFile } from "./validate-upload";
 
 export const ALLOWED_EXTENSIONS = new Set([
   ".docx", ".pdf", ".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".webp"
@@ -50,24 +53,42 @@ export function isDocx(filename: string): boolean {
   return path.extname(filename).toLowerCase() === ".docx";
 }
 
+// Sharp has no error code for these header and pixel decoding failures.
+const invalidImageData = [
+  /^Input file (?:has corrupt header|contains unsupported image format)/,
+  /^VipsJpeg: (?:premature end of JPEG image|Corrupt JPEG data)/im,
+  /^vipspng: libpng read error/im,
+  /^webp: unable to parse image/im,
+];
+
+function rethrowImageDecodeError(error: unknown): never {
+  if (error instanceof Error && !("code" in error) && invalidImageData.some(pattern => pattern.test(error.message))) {
+    throw new PaperInputError("INVALID_PAPER_IMAGE", "图片文件损坏或不完整，请重新导出或上传。");
+  }
+  throw error;
+}
+
 /**
  * 图片压缩：限制长边 2048px，JPEG 80% 质量
  * 返回压缩后的 Buffer，控制在 ~500KB-1MB
  */
-export async function compressImage(inputPath: string): Promise<Buffer> {
-  let image = sharp(inputPath);
-  const metadata = await image.metadata();
-
-  if (metadata.width && metadata.width > 2048) {
-    image = image.resize(2048, 2048, { fit: "inside", withoutEnlargement: true });
+export async function compressImage(inputPath: string, { requireSinglePage = false } = {}): Promise<Buffer> {
+  if (!await isValidImageFile(inputPath, { allowBigTiff: true, propagateReadErrors: true })) {
+    throw new PaperInputError("INVALID_PAPER_IMAGE", "文件内容与支持的原卷图片格式不符");
+  }
+  const image = sharp(inputPath).rotate();
+  const metadata = await image.metadata().catch(rethrowImageDecodeError);
+  if (requireSinglePage && (metadata.pages ?? 1) > 1) {
+    throw new PaperInputError("MULTIPAGE_PAPER_IMAGE", "原卷图片包含多页。请逐页上传图片，或将整份原卷导出为 PDF 后上传。");
   }
 
-  const buf = await image.jpeg({ quality: 80 }).toBuffer();
+  const buf = await image.resize(2048, 2048, { fit: "inside", withoutEnlargement: true })
+    .jpeg({ quality: 80 }).toBuffer().catch(rethrowImageDecodeError);
 
   // 如果压缩后仍然 > 10MB（极罕见），再压到 1600px
   if (buf.length > 10 * 1024 * 1024) {
-    const img2 = sharp(inputPath).resize(1600, 1600, { fit: "inside", withoutEnlargement: true });
-    return img2.jpeg({ quality: 70 }).toBuffer();
+    const img2 = sharp(inputPath).rotate().resize(1600, 1600, { fit: "inside", withoutEnlargement: true });
+    return img2.jpeg({ quality: 70 }).toBuffer().catch(rethrowImageDecodeError);
   }
 
   return buf;
@@ -76,10 +97,14 @@ export async function compressImage(inputPath: string): Promise<Buffer> {
 /**
  * 图片 → 单页 PDF
  */
-export async function imageToPdf(inputPath: string, outputPath: string): Promise<void> {
+export async function imageToPdf(inputPath: string, outputPath: string, jpegPreview?: Buffer): Promise<void> {
   const metadata = await sharp(inputPath).metadata();
-  const width = metadata.width || 2480;
-  const height = metadata.height || 3508;
+  const width = metadata.autoOrient.width || 2480;
+  const height = metadata.autoOrient.height || 3508;
+  // PDFKit embeds JPEG and PNG directly without applying EXIF orientation.
+  // Any rotated JPEG/PNG or other image format must be rotated/encoded first.
+  const source = (metadata.format === "jpeg" || metadata.format === "png") && (metadata.orientation ?? 1) === 1
+    ? inputPath : jpegPreview ?? await sharp(inputPath).rotate().jpeg().toBuffer();
 
   // pdfkit 使用 pt (1/72 inch)，假设 72 DPI
   const pageWidth = (width / 72) * 72; // scaled to fit
@@ -102,7 +127,7 @@ export async function imageToPdf(inputPath: string, outputPath: string): Promise
     stream.on("error", fail);
     try {
       doc.pipe(stream);
-      doc.image(inputPath, 0, 0, { width: pageWidth, height: pageHeight });
+      doc.image(source, 0, 0, { width: pageWidth, height: pageHeight });
       doc.end();
     } catch (err) {
       fail(err);
@@ -140,13 +165,13 @@ export async function storePaperFile(
   }
 
   // 图片：压缩 JPEG + 生成 PDF
-  const compressed = await compressImage(sourcePath);
+  const compressed = await compressImage(sourcePath, { requireSinglePage: true });
   const jpgPath = path.join(paperDirPath, "original.jpg");
   await writeFile(jpgPath, compressed);
 
   const pdfPath = path.join(paperDirPath, "original.pdf");
   try {
-    await imageToPdf(sourcePath, pdfPath);
+    await imageToPdf(sourcePath, pdfPath, compressed);
   } catch (err) {
     await discardStoredPaths([jpgPath, pdfPath]); // 安全 R14：不留孤儿产物
     throw err;
@@ -196,10 +221,10 @@ export async function storePaperPageFile(
   sourcePath: string,
   filename: string,
   paperDirPath: string,
-  pageIndex: number
+  pageIndex: number,
+  baseName = pageIndex === 1 ? "original" : `original-${pageIndex}`
 ): Promise<StoredPaperPage> {
   const ext = path.extname(filename).toLowerCase();
-  const baseName = pageIndex === 1 ? "original" : `original-${pageIndex}`;
   const originalPath = path.join(paperDirPath, `${baseName}${ext}`);
   const relRoot = dataDir;
 
@@ -226,7 +251,7 @@ export async function storePaperPageFile(
   }
 
   // 图片：压缩 JPEG + 生成 PDF
-  const compressed = await compressImage(sourcePath);
+  const compressed = await compressImage(sourcePath, { requireSinglePage: true });
   const jpgName = `${baseName}.jpg`;
   const jpgPath = path.join(paperDirPath, jpgName);
   await writeFile(jpgPath, compressed);
@@ -234,7 +259,7 @@ export async function storePaperPageFile(
   const pdfName = `${baseName}.pdf`;
   const pdfPath = path.join(paperDirPath, pdfName);
   try {
-    await imageToPdf(sourcePath, pdfPath);
+    await imageToPdf(sourcePath, pdfPath, compressed);
   } catch (err) {
     // 安全 R14：配对 PDF 转换失败时，这一页的 jpg 与半截 pdf 都会变成没人记账的孤儿
     // （DB 里不会有这一行，预览与删除接口都找不到它们），必须在抛出前清掉。
@@ -255,34 +280,44 @@ export type AnswerKeyPageKind = "image" | "pdf" | "docx";
 
 /**
  * v54: 按页码存储考试级「本次正确答案」上传件。
- * 与 storePaperPageFile 的区别：答案页只用于教师核对与 OCR，学生端只展示文字答案，
- * 因此图片不生成配对 PDF，也使用独立文件名前缀避免与原卷混淆。
+ * 图片、PDF、DOCX 都按上传字节原样落盘，直发模式把这一份交给学生。
+ * 图片另外写一份压缩 JPEG（`<base>.preview.jpg`）给 OCR 和教师预览，避免再把原件压小。
+ * 这次改动之前入库的图片已经是压缩 JPEG，磁盘上没有原件，预览与直发都只能继续用那一份。
  */
 export async function storeAnswerKeyPageFile(
   sourcePath: string,
   filename: string,
   targetDir: string,
   pageIndex: number
-): Promise<{ diskFilename: string; relPath: string; kind: AnswerKeyPageKind }> {
+): Promise<{ diskFilename: string; relPath: string; kind: AnswerKeyPageKind; previewFilename: string | null }> {
   const ext = path.extname(filename).toLowerCase();
   const baseName = pageIndex === 1 ? "answerkey" : `answerkey-${pageIndex}`;
-  const targetPath = path.join(targetDir, `${baseName}${ext}`);
+  const diskFilename = `${baseName}${ext}`;
+  const targetPath = path.join(targetDir, diskFilename);
 
   if (isDocx(filename)) {
     await copyFile(sourcePath, targetPath);
-    return { diskFilename: `${baseName}${ext}`, relPath: path.relative(dataDir, targetPath), kind: "docx" };
+    return { diskFilename, relPath: path.relative(dataDir, targetPath), kind: "docx", previewFilename: null };
   }
   if (isPdf(filename)) {
     await copyFile(sourcePath, targetPath);
-    return { diskFilename: `${baseName}${ext}`, relPath: path.relative(dataDir, targetPath), kind: "pdf" };
+    return { diskFilename, relPath: path.relative(dataDir, targetPath), kind: "pdf", previewFilename: null };
   }
   if (!isImageFormat(filename)) throw new Error(`不支持 ${ext} 格式的答案文件`);
 
-  const diskFilename = `${baseName}.jpg`;
-  await writeFile(path.join(targetDir, diskFilename), await compressImage(sourcePath));
+  const previewFilename = answerKeyPreviewFilename(baseName);
+  const previewPath = path.join(targetDir, previewFilename);
+  try {
+    await copyFile(sourcePath, targetPath);
+    await writeFile(previewPath, await compressImage(sourcePath));
+  } catch (err) {
+    await discardStoredPaths([targetPath, previewPath]);
+    throw err;
+  }
   return {
     diskFilename,
-    relPath: path.relative(dataDir, path.join(targetDir, diskFilename)),
+    relPath: path.relative(dataDir, targetPath),
     kind: "image",
+    previewFilename,
   };
 }

@@ -4,7 +4,7 @@ import type { Pool, PoolConnection, RowDataPacket, ResultSetHeader } from "mysql
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { getDatabase } from "./index";
+import { getDatabase, sqliteTransactionOpen } from "./index";
 import { readDbConfig } from "./config";
 import { scannerSubmissionSchema } from "./scannerSubmissionSchema";
 
@@ -19,7 +19,7 @@ function readConfigDbMode(): { mode: string; remote?: any } | null {
       mode: "remote",
       remote: {
         host: cfg.remote.host,
-        port: cfg.remote.port ?? 443,
+        port: cfg.remote.port ?? 3306,
         database: cfg.remote.database ?? "projectx",
         user: cfg.remote.user ?? "projectx_app",
         password: cfg.remote.password ?? "",
@@ -71,8 +71,17 @@ export interface DbAdapter {
   run(sql: string, ...params: any[]): Promise<{ lastInsertRowid: number; changes: number }>;
   /** 执行原始 SQL */
   exec(sql: string): Promise<void>;
+  /**
+   * 当前这条连接上是否有未提交的事务（true 时同连接的其它读会看到未提交数据）。
+   *
+   * 只给「读到的内容会喂给判分、入库或终态判断」的只读入口自查用：SQLite 是单连接，
+   * `transaction()` 在 BEGIN/COMMIT 之间让出事件循环，链外的读能撞见随后回滚的行；
+   * MariaDB 用连接池，其它连接只看得到已提交快照，恒为 false。可选实现——缺省时按
+   * 「不需要这道闸」处理，避免为了这一项去改所有仓储里的适配器替身。
+   */
+  hasOpenTransaction?(): boolean;
   /** 事务 */
-  transaction<T>(fn: (db: DbAdapter) => Promise<T>): Promise<T>;
+  transaction<T>(fn: (db: DbAdapter) => Promise<T>, mode?: "readSnapshot"): Promise<T>;
   /**
    * 持锁事务（PR #312 评审 B2）：在数据库命名锁的持有期内跑完整个事务，
    * 并且**一定在 COMMIT/ROLLBACK 之后**才释放锁。
@@ -155,6 +164,18 @@ export function buildInsertIgnore(
   return `INSERT IGNORE INTO ${table} (${quoted}) VALUES (${placeholders})`;
 }
 
+/**
+ * `answer_key_mode` 是否精确等于 `'file'`。
+ * MariaDB 的 VARCHAR 默认大小写不敏感，`'FILE'` 会等于 `'file'`；
+ * `normalizeAnswerKeyMode` 只认精确的 `file`，列表入口必须同一口径。
+ */
+export function answerKeyModeIsFileSql(dialect: "sqlite" | "mariadb", column: string): string {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$/.test(column)) {
+    throw new Error(`invalid column: ${column}`);
+  }
+  return dialect === "mariadb" ? `BINARY ${column} = 'file'` : `${column} = 'file'`;
+}
+
 // ── SQLite Adapter ─────────────────────────────────────
 // 内部用 better-sqlite3（同步），对外暴露 async 接口
 
@@ -197,6 +218,10 @@ class SqliteAdapter implements DbAdapter {
     const start = Date.now();
     this.db.exec(sql);
     this.logTiming(sql, Date.now() - start);
+  }
+  /** SQLite 单连接：直接问 better-sqlite3 现在是否在事务里。见 `sqliteTransactionOpen`。 */
+  hasOpenTransaction(): boolean {
+    return sqliteTransactionOpen();
   }
   /**
    * 事务约束（建议 12）：
@@ -332,11 +357,23 @@ class MariadbAdapter implements DbAdapter {
   async exec(sql: string): Promise<void> {
     await this.executor.execute(sql);
   }
-  async transaction<T>(fn: (db: DbAdapter) => Promise<T>): Promise<T> {
+  /**
+   * MariaDB 的读走连接池：池里的另一条连接只看得到已提交快照（默认 REPEATABLE READ），
+   * 撞不见别人 BEGIN..COMMIT 之间的中间态，所以这道闸恒关。
+   */
+  hasOpenTransaction(): boolean {
+    return false;
+  }
+  async transaction<T>(fn: (db: DbAdapter) => Promise<T>, mode?: "readSnapshot"): Promise<T> {
     const conn = await (this.executor as Pool).getConnection();
     const txAdapter = new MariadbAdapter(conn);
     try {
-      await conn.beginTransaction();
+      if (mode === "readSnapshot") {
+        await conn.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+        await conn.query("START TRANSACTION READ ONLY");
+      } else {
+        await conn.beginTransaction();
+      }
       const result = await fn(txAdapter);
       await conn.commit();
       return result;
@@ -420,6 +457,15 @@ export function resetAdapter(): void {
   }
   adapter = null;
   resetDialect();
+}
+
+/** Restore waits for the previous pool to close before importing a replacement database. */
+export async function closeAdapter(): Promise<void> {
+  const pool = mariadbPool;
+  mariadbPool = null;
+  adapter = null;
+  resetDialect();
+  if (pool) await pool.end();
 }
 
 /** 健康检查：测试数据库连通性 */
@@ -1169,6 +1215,86 @@ export async function runMariadbMigrations(conn: mariadb.Connection | mariadb.Po
     "ALTER TABLE knowledge_points MODIFY question_number DOUBLE NOT NULL",
     "ALTER TABLE question_scores MODIFY question_number DOUBLE",
     "ALTER TABLE answer_overrides MODIFY question_number DOUBLE",
+  ] });
+
+  // v66: 问题反馈（#357），与 SQLite v66 对齐。放在 v65 之后，保持版本号递增。
+  mariadbMigrations.push({ version: 66, name: "feedback-reports", sqls: [
+    `CREATE TABLE IF NOT EXISTS feedback_reports (
+      id           INT AUTO_INCREMENT PRIMARY KEY,
+      user_id      INT NULL,
+      username     VARCHAR(100) NOT NULL DEFAULT '',
+      display_name VARCHAR(100) NOT NULL DEFAULT '',
+      role_name    VARCHAR(32) NOT NULL DEFAULT '',
+      category     VARCHAR(20) NOT NULL DEFAULT 'problem',
+      title        VARCHAR(200) NOT NULL,
+      content      TEXT NOT NULL,
+      contact      VARCHAR(200),
+      context_json LONGTEXT,
+      status       VARCHAR(16) NOT NULL DEFAULT 'open',
+      resolved_at  DATETIME,
+      resolved_by  INT NULL,
+      created_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at   DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      INDEX idx_feedback_status (status, created_at),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL,
+      FOREIGN KEY (resolved_by) REFERENCES users(id) ON DELETE SET NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  ] });
+
+  // v67: 反馈附件元数据（#357），与 SQLite v67 对齐。
+  mariadbMigrations.push({ version: 67, name: "feedback-attachments", sqls: [
+    `CREATE TABLE IF NOT EXISTS feedback_attachments (
+      id           INT AUTO_INCREMENT PRIMARY KEY,
+      feedback_id  INT NOT NULL,
+      filename     VARCHAR(255) NOT NULL,
+      stored_path  VARCHAR(500) NOT NULL,
+      mime         VARCHAR(150),
+      size_bytes   BIGINT NOT NULL,
+      created_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_feedback_attachments_feedback (feedback_id),
+      FOREIGN KEY (feedback_id) REFERENCES feedback_reports(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  ] });
+
+  // v68: 「本次正确答案」展示模式（与 SQLite v68 对齐）。
+  // v66/v67 留给反馈表（#358），避免两支合并后按版本号互相跳过。
+  // text=学生看逐题文字答案（v54 行为），file=学生看教师上传的答案原文件。
+  // 默认 'text'：已有库升级后行为不变，由教师在答案配置面板显式切换。
+  mariadbMigrations.push({ version: 68, name: "exam-answer-key-mode", sqls: [
+    "ALTER TABLE exams ADD COLUMN answer_key_mode VARCHAR(16) NOT NULL DEFAULT 'text'",
+  ] });
+
+  mariadbMigrations.push({ version: 69, name: "answer-block-crops-correction-revision", sqls: [
+    "ALTER TABLE answer_block_crops ADD COLUMN correction_revision BIGINT",
+    // Mid-run retry: an earlier v69 pass may have left INT before backfill failed and v69 was not recorded.
+    "ALTER TABLE answer_block_crops MODIFY COLUMN correction_revision BIGINT",
+    `UPDATE answer_block_crops abc
+     INNER JOIN scan_correction_pages scp
+       ON BINARY scp.source_type = BINARY abc.source_type
+       AND BINARY scp.source_id = BINARY abc.source_record_id
+     SET abc.correction_revision = scp.revision
+     WHERE abc.correction_revision IS NULL
+       AND BINARY abc.source_type IN ('twain_scan_record', 'scan_record')`,
+  ] });
+
+  // v70: early v69 builds used INT; scan_correction_pages.revision is BIGINT (Date.now() seeds).
+  mariadbMigrations.push({ version: 70, name: "answer-block-crops-correction-revision-bigint", sqls: [
+    "ALTER TABLE answer_block_crops MODIFY COLUMN correction_revision BIGINT",
+  ] });
+
+  // Pre-release v69 also stamped legacy crops whose producing image was unknown.
+  mariadbMigrations.push({ version: 71, name: "invalidate-unverified-crop-revisions", sqls: [
+    "UPDATE answer_block_crops SET correction_revision = NULL WHERE correction_revision IS NOT NULL",
+  ] });
+
+  mariadbMigrations.push({ version: 72, name: "question-image-placement", sqls: [
+    "ALTER TABLE subjective_question_images ADD COLUMN IF NOT EXISTS placement_json TEXT",
+  ] });
+
+  mariadbMigrations.push({ version: 73, name: "scanner-session-exam-id", sqls: [
+    "ALTER TABLE twain_scan_sessions ADD COLUMN IF NOT EXISTS exam_id INT NULL",
+    "ALTER TABLE twain_scan_sessions ADD COLUMN IF NOT EXISTS exam_origin VARCHAR(16) NULL",
+    "CREATE INDEX IF NOT EXISTS idx_twain_sessions_exam ON twain_scan_sessions(exam_id)",
   ] });
 
   for (const m of mariadbMigrations) {

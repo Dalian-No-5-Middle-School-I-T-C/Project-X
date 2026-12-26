@@ -1,3 +1,9 @@
+import { cardFingerprint } from "../../../shared/cardVersion";
+import { readImportUploadPayload, storeImportUploadPayload } from "./import-upload-payload";
+import { runServiceTask } from "../../../server/lib/serviceTasks";
+import { loadRestoreRecoveryState } from "../../../server/lib/restoreRecovery";
+import { isServiceMaintenanceActive } from "../../../server/lib/serviceTasks";
+import { multipartTask, taskDiskStorage } from "../../../server/lib/multipartTask";
 import { storeCorrectionPage } from "../../../server/services/scanCorrection";
 import { databaseTimestamp } from "../../../server/db/timestamp";
 import express from "express";
@@ -10,9 +16,13 @@ import {
   describeScanUploadLimits,
 } from "../../../shared/scanUploadLimits";
 import { requestUploadBudget } from "../../../server/lib/uploadBudget";
+import {
+  answerCardDataOperation,
+} from "../../../server/lib/answerCardDataLock";
 import { describeReviewPoolLimits } from "../../../shared/reviewPoolLimits";
 import { describeRestoreZipLimits } from "../../../shared/restoreZipLimits";
 import { describePaperStorageLimits } from "../../../shared/paperStorageLimits";
+import { isAnswerKeyMode } from "../../../shared/answerKeyMode";
 import { describeAiQuotaLimits } from "../../../shared/aiQuotaLimits";
 import { safeErrorForLog } from "../../../server/lib/logRedaction";
 import {
@@ -67,6 +77,7 @@ function decodeMultipartFilename(name: string): string {
 }
 import { ensureDefaultAdmin, getDatabase, getMysqlDb, buildUpsertSQL, initializeDatabase, initMariadbSchema, healthCheck, resolveProjectDbPath, detectDialect, encryptLegacyInitialPasswords, migrateLegacyPlaintextApiKeys, type DbAdapter } from "../../../server/db";
 import { scheduleCleanup } from "../../../server/db/cleanup";
+import { scheduleUpdateCheck } from "../../../server/services/updateCheck";
 import { CardRepository } from "../../../server/repositories/CardRepository";
 import { ExamRepository } from "../../../server/repositories/ExamRepository";
 import { AnalysisRepository } from "../../../server/repositories/AnalysisRepository";
@@ -79,7 +90,7 @@ import { isAuthEnforced } from "../../../server/lib/authEnforce";
 import { isScannerClientApiEnabled, isScannerClientOrigin } from "../../../server/lib/scannerClientAccess";
 import { recordLifecycleEvent } from "../../../server/services/lifecycleEvents";
 import { markScoreMutated } from "../../../server/services/examPublishEvents";
-import { ensureExamParticipants, isExamParticipant, listParticipants, searchStudentsForExam, setExplicitParticipants, clearExplicitParticipants, hasExplicitParticipants, findStudentsOutsideParticipantScope } from "../../../server/services/examParticipants";
+import { ensureExamParticipants, isExamParticipant, listParticipants, searchExamParticipantRoster, searchStudentsForExam, setExplicitParticipants, clearExplicitParticipants, hasExplicitParticipants, findStudentsOutsideParticipantScope } from "../../../server/services/examParticipants";
 import authRoutes from "../../../server/routes/auth";
 import userRoutes from "../../../server/routes/users";
 import classRoutes from "../../../server/routes/classes";
@@ -101,6 +112,8 @@ import reviewAnnotationsRoutes from "../../../server/routes/review-annotations";
 import blockGradingConfigRoutes from "../../../server/routes/block-grading-config";
 import reviewPoolRoutes from "../../../server/routes/review-pool";
 import systemSettingsRoutes from "../../../server/routes/system-settings";
+import updateCheckRoutes from "../../../server/routes/update-check";
+import feedbackRoutes from "../../../server/routes/feedback";
 import { startLlmClientSidecar, shutdownLlmClient } from "./llm-launcher";
 import dashboardRoutes from "../../../server/routes/dashboard";
 import weeklyAuditRoutes from "../../../server/routes/weekly-audit";
@@ -123,11 +136,11 @@ import {
   restoreCropFileMoves,
   type CropFileMove,
 } from "../../../server/services/AnswerBlockCropService";
-import { optionalAuth, authMiddleware, requirePermission } from "../../../server/middleware/auth";
+import { optionalAuth, authMiddleware, refreshAuthenticatedUser, recheckWritePermission, requirePermission } from "../../../server/middleware/auth";
 import { requirePasswordChangeCompleted } from "../../../server/middleware/auth";
 import { authService } from "../../../server/services/AuthService";
 import { initPermissionCache, roleHasPermission, PERMISSIONS, ROLE_IDS } from "../../../server/auth/permissions";
-import { createDefaultCard, DEFAULT_STUDENT_INFO, generateCardId } from "../../../shared/defaultCard";
+import { createDefaultCard, DEFAULT_STUDENT_INFO, generateCardId, normalizeLayoutVersion } from "../../../shared/defaultCard";
 import { applySubjectTemplate } from "../../../shared/cardTemplates";
 import { gradeCombinedRecognition, gradeObjectiveRecognition, normalizeObjectiveAnswerKey, normalizeObjectiveQuestions } from "../../../shared/grading";
 import { buildLayout } from "../../../shared/layout";
@@ -150,7 +163,7 @@ import { parseIdentityMode } from "../../../shared/cardIdentity";
 import { recognizeAnswerCard, recognizeObjectiveAnswers } from "./recognition";
 import { createScannerRouter } from "./scanner/index";
 import { makeScannerAuth } from "../../../server/middleware/scanner-auth";
-import { enforceScannerCardScope } from "../../../server/middleware/scanner-scope";
+import { enforceScannerCardScope, scanPageScopeOf } from "../../../server/middleware/scanner-scope";
 
 import { assertImageFile, imageContentTypeFor, isImageExtension, rejectReasonForImportedAsset, safeImageExtension } from "./validate-upload";
 import {
@@ -165,6 +178,8 @@ import {
   canGradeBlock, isExamSoftDeleted,
   canWriteGradingSelfSettings, GRADING_SELF_SETTING_FIELDS, requireBackgroundUploadAccess, isStudentAccount
 } from "./middleware";
+import { loadEssayReviews } from "../../../server/services/essayReview";
+import { getBlockConfig } from "../../../server/services/BlockGradingConfigService";
 import { getAssignedStudentIdSet, isClaimableForAssignedSet } from "../../../server/services/ReviewPoolService";
 import { llmClientUrl, llmClientHeaders, fetchLlmClient } from "./llm-client";
 import analysisRoutes from "./routes/analysis";
@@ -295,7 +310,7 @@ function normalizeCard(card: AnswerCard, cardId: string): AnswerCard {
     }),
     paper: { size: paperSize, orientation: paperSize === "A3" ? "landscape" : "portrait" },
     studentInfo: normalizeStudentInfo(card.studentInfo, paperSize),
-    layoutVersion: card.layoutVersion === 2 ? 2 : 1,
+    layoutVersion: normalizeLayoutVersion(card.layoutVersion),
     updatedAt: new Date().toISOString()
   };
 }
@@ -595,7 +610,16 @@ async function persistGradingResultsLocked(
           student_id: stu.id
         });
         const correctionCard = await new CardRepository(tx).findById(String(exam.card_id));
-        if (correctionCard) await storeCorrectionPage(correctionCard, "scan_record", recordId, row.recognition, tx);
+        let correctionRevision: number | null = null;
+        if (correctionCard) {
+          await storeCorrectionPage(correctionCard, "scan_record", recordId, row.recognition, tx);
+          const revisionRow = await tx.get<{ revision: number }>(
+            "SELECT revision FROM scan_correction_pages WHERE source_type=? AND source_id=?",
+            "scan_record",
+            String(recordId),
+          );
+          correctionRevision = revisionRow ? Number(revisionRow.revision) : null;
+        }
         await persistAnswerBlockCrops({
           cardId: row.recognition.cardId ?? String(exam.card_id ?? ""),
           examId,
@@ -603,6 +627,7 @@ async function persistGradingResultsLocked(
           studentNumber: studentId,
           sourceType: "scan_record",
           sourceRecordId: recordId,
+          correctionRevision,
           crops: row.recognition.blockCrops ?? [],
           fileMoves,
         }, tx);
@@ -685,7 +710,7 @@ async function persistGradingResultsLocked(
   }
   // Readers may repopulate the old committed view while the transaction is open.
   analysisCache.invalidateExam(Number(examIdParam));
-  if (backupAfterCommit) void autoBackupOnExamClose(Number(examIdParam)).catch(e => console.error("[AutoBackup] Failed:",e));
+  if (backupAfterCommit) void runServiceTask(() => autoBackupOnExamClose(Number(examIdParam))).catch(e => console.error("[AutoBackup] Failed:",e));
   return outcome;
 }
 
@@ -742,6 +767,8 @@ export async function createApp(): Promise<express.Express> {
   // 信任最近一跳让登录限速等拿到真实客户端 IP（可用 PROJECTX_TRUST_PROXY=0 关闭）。
   app.set("trust proxy", process.env.PROJECTX_TRUST_PROXY === "0" ? false : 1);
 
+  const recoveryRequired = loadRestoreRecoveryState();
+  if (recoveryRequired) throw new Error("检测到未完成的数据恢复，请按 projectx-restore-state.json 完成回退后再启动服务");
   console.log("[Server] 正在初始化数据库...");
   initializeDatabase();
   // 确保连接池在使用前已创建（MariaDB 模式下 initMariadbSchema / ensureDefaultAdmin 依赖）
@@ -763,6 +790,8 @@ export async function createApp(): Promise<express.Express> {
   })();
   const cleanupTimer = scheduleCleanup(24, cleanupRetainDays);
   cleanupTimer.unref();
+  // 新版本检查：开关默认关闭，关掉时定时器每次只读一行库；打开后由 12 小时的新鲜度闸门控制联网节奏。
+  scheduleUpdateCheck().unref();
   // 每周考试审计：每日刷新当前周与上周的晨测组（懒加载 ensure 为主，定时兜底成员漂移）
   scheduleWeeklyAuditRefresh();
   // 仅启动时清理一次上次进程残留的 AI 任务（不可放在每次创建任务的路径里，否则会把正在执行的任务误标为失败）
@@ -777,11 +806,8 @@ export async function createApp(): Promise<express.Express> {
   // P0-5 (C-S3): 同步鉴权状态到 middleware 模块，供 requireExamAccess 使用
   setAuthEnforced(enforceAuth);
 
-  // ── Express 5 异步错误处理（防请求挂死）──
-  // Express 5 不再自动捕获 async handler 抛出的异常；这里在注册层
-  // 统一包裹所有 app.get/post/put/delete/patch/use 调用（含已挂载的
-  // Router），使任意未捕获的 rejection 都被转发到全局错误中间件，
-  // 返回 500 JSON 而非让请求永久挂起。
+  // 统一记录处理器实际完成时间；恢复维护等待异步任务收尾后再替换数据库。
+  // 已挂载 Router 同样递归包装，异步错误统一交给错误中间件。
   {
     const methods = ["get", "post", "put", "delete", "patch", "use"] as const;
     for (const m of methods) {
@@ -877,6 +903,7 @@ export async function createApp(): Promise<express.Express> {
 
 
   app.get("/api/app/health", async (_req, res) => {
+    if (isServiceMaintenanceActive()) { res.status(503).json({ ok: false, maintenance: true }); return; }
     const db = await healthCheck();
     // 安全审计（F-12-8）：脱敏 —— 只暴露存活布尔，不回传 dialect/latencyMs 等内网细节
     res.status(db.ok ? 200 : 503).json({
@@ -977,7 +1004,7 @@ export async function createApp(): Promise<express.Express> {
         const askedGradingFields = GRADING_SELF_SETTING_FIELDS.filter((field) => body[field] !== undefined);
         if (askedGradingFields.length > 0) {
           res.status(403).json({
-            message: `权限不足：修改阅卷设置需要 ${PERMISSIONS.GRADE_WRITE}`
+            message: "权限不足：修改阅卷设置需要阅卷管理权限。"
           });
           return;
         }
@@ -1098,10 +1125,10 @@ export async function createApp(): Promise<express.Express> {
 
   // 上传自定义背景图
   const bgUpload = multer({
-    storage: multer.diskStorage({
+    storage: taskDiskStorage({
       destination: async (_req, _file, cb) => {
-        await mkdir(backgroundsDir, { recursive: true });
-        cb(null, backgroundsDir);
+        try { await mkdir(backgroundsDir, { recursive: true }); cb(null, backgroundsDir); }
+        catch (error) { cb(error as Error, backgroundsDir); }
       },
       filename: (_req, file, cb) => {
         const ext = path.extname(decodeMultipartFilename(file.originalname)).toLowerCase() || ".jpg";
@@ -1126,69 +1153,85 @@ export async function createApp(): Promise<express.Express> {
 
   // 超限在这条路由上直接回 413。全局 MulterError 分支不知道这是哪一个上传闸门，
   // 若把背景图上限写进那句共用文案，答题卡资源等其它上传也会显示成同一个数字。
-  const receiveBackgroundUpload: express.RequestHandler = (req, res, next) => {
-    bgUpload.single("file")(req, res, (err: unknown) => {
-      if (err && typeof err === "object" && (err as { code?: string }).code === "LIMIT_FILE_SIZE") {
-        res.status(413).json({
-          code: "UPLOAD_ERROR",
-          message: backgroundUploadTooLargeMessage(MAX_BACKGROUND_UPLOAD_BYTES),
-        });
-        return;
-      }
-      next(err);
-    });
-  };
+  const receiveBackgroundUpload = multipartTask(bgUpload.single("file"), (error, _req, res) => {
+    if ((error as { code?: string }).code === "LIMIT_FILE_SIZE") {
+      res.status(413).json({ code: "UPLOAD_ERROR", message: backgroundUploadTooLargeMessage(MAX_BACKGROUND_UPLOAD_BYTES) });
+      return;
+    }
+    throw error;
+  });
 
   // #322: 学生账号不能上传自定义背景图。门放在 multer 之前——
   // 否则被拒的请求仍会先把上传体落盘到 dataDir/backgrounds 再返回 403。
-  app.post("/api/users/me/background", authMiddleware, requireBackgroundUploadAccess, receiveBackgroundUpload, async (req, res, next) => {
-    try {
-      const userId = req.user?.id;
-      if (userId == null) {
-        // 免登录模式的上传门会放行无身份请求，multer 已经落了临时文件。
-        // 没有用户 id 时文件名会变成 undefined.jpg，GET 也不会下发它。
-        if (req.file?.path) await rm(req.file.path, { force: true });
-        res.status(401).json({ error: "保存背景图需要已登录用户" });
-        return;
+  app.post(
+    "/api/users/me/background",
+    authMiddleware,
+    requireBackgroundUploadAccess,
+    answerCardDataOperation(refreshAuthenticatedUser,
+    requireBackgroundUploadAccess,
+
+    receiveBackgroundUpload,
+    async (req, res, next) => {
+      try {
+        const userId = req.user?.id;
+        if (userId == null) {
+          // 免登录模式的上传门会放行无身份请求，multer 已经落了临时文件。
+          // 没有用户 id 时文件名会变成 undefined.jpg，GET 也不会下发它。
+          if (req.file?.path) await rm(req.file.path, { force: true });
+          res.status(401).json({ error: "保存背景图需要已登录用户" });
+          return;
+        }
+        if (!req.file) {
+          res.status(400).json({ error: "请选择图片文件" });
+          return;
+        }
+        if (!await assertImageFile(req.file.path, res)) return;
+        // 重命名为 <userId>.jpg，覆盖旧背景。id 非法时不落一个跑出目录的名字。
+        const target = resolveUserBackgroundPath(backgroundsDir, userId);
+        if (!target) {
+          await rm(req.file.path, { force: true });
+          res.status(400).json({ error: "无法保存背景图" });
+          return;
+        }
+        await rename(req.file.path, target);
+        res.json({ ok: true });
+      } catch (error) {
+        next(error);
       }
-      if (!req.file) {
-        res.status(400).json({ error: "请选择图片文件" });
-        return;
-      }
-      if (!await assertImageFile(req.file.path, res)) return;
-      // 重命名为 <userId>.jpg，覆盖旧背景。id 非法时不落一个跑出目录的名字。
-      const target = resolveUserBackgroundPath(backgroundsDir, userId);
-      if (!target) {
-        await rm(req.file.path, { force: true });
-        res.status(400).json({ error: "无法保存背景图" });
-        return;
-      }
-      await rename(req.file.path, target);
-      res.json({ ok: true });
-    } catch (error) {
-      next(error);
-    }
-  });
+    }),
+  );
 
   // #336：本人删除自己的背景文件，并把透明度归零。学生也可以调——
   // 禁的是「使用/上传」自定义背景，不是「清掉自己留下的文件」。设置页不给学生摆按钮。
-  app.delete("/api/users/me/background", authMiddleware, async (req, res, next) => {
-    try {
-      const userId = req.user?.id;
-      if (userId == null || resolveUserBackgroundPath(backgroundsDir, userId) == null) {
-        res.status(401).json({ message: "删除背景图需要已登录用户" });
-        return;
+  app.delete(
+    "/api/users/me/background",
+    authMiddleware,
+    answerCardDataOperation(refreshAuthenticatedUser,
+    async (req, res, next) => {
+      try {
+        const userId = req.user?.id;
+        if (userId == null || resolveUserBackgroundPath(backgroundsDir, userId) == null) {
+          res.status(401).json({ message: "删除背景图需要已登录用户" });
+          return;
+        }
+        // 文件删除与透明度归零同备份 / 恢复串行：否则快照可能保留非零透明度却缺少文件。
+        // 先归零再删文件：删文件失败只会留下一个不再被引用的孤立文件，不会出现「图没了但仍启用」。
+        const updated = await getMysqlDb().run(
+          "UPDATE users SET background_opacity = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND COALESCE(background_opacity, 0) != 0",
+          userId
+        );
+        let removed = false;
+        try {
+          removed = await removeUserBackgroundFile(backgroundsDir, userId);
+        } catch (err) {
+          console.warn("[background] 删除背景文件失败，透明度已归零:", err);
+        }
+        res.json({ ok: true, removed, opacityReset: updated.changes > 0 });
+      } catch (error) {
+        next(error);
       }
-      const removed = await removeUserBackgroundFile(backgroundsDir, userId);
-      const updated = await getMysqlDb().run(
-        "UPDATE users SET background_opacity = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND COALESCE(background_opacity, 0) != 0",
-        userId
-      );
-      res.json({ ok: true, removed, opacityReset: updated.changes > 0 });
-    } catch (error) {
-      next(error);
-    }
-  });
+    })
+  );
 
   // #336：管理员一次性清退学生历史背景。不在启动时做，避免老师发现图突然没了。
   // 只删 role=student 的 <id>.jpg，并只把这些账号的透明度归零。教师/管理员文件不动。
@@ -1196,6 +1239,8 @@ export async function createApp(): Promise<express.Express> {
   app.post(
     "/api/admin/backgrounds/purge-students",
     authMiddleware,
+    requirePermissionCompat(PERMISSIONS.SYSTEM_MANAGE),
+    answerCardDataOperation(refreshAuthenticatedUser,
     requirePermissionCompat(PERMISSIONS.SYSTEM_MANAGE),
     async (req, res, next) => {
       try {
@@ -1208,19 +1253,20 @@ export async function createApp(): Promise<express.Express> {
           "SELECT id FROM users WHERE role_id = ?",
           ROLE_IDS.STUDENT
         );
-        const removedFiles = await removeStudentBackgroundFiles(
-          backgroundsDir,
-          students.map((row) => row.id)
-        );
+        // 先统一归零，再逐个删文件：单个文件被占用时仍能完成清退，不会留下「图没了但仍启用」。
         const updated = await db.run(
           "UPDATE users SET background_opacity = 0, updated_at = CURRENT_TIMESTAMP WHERE role_id = ? AND COALESCE(background_opacity, 0) != 0",
           ROLE_IDS.STUDENT
+        );
+        const removedFiles = await removeStudentBackgroundFiles(
+          backgroundsDir,
+          students.map((row) => row.id)
         );
         res.json({ ok: true, removedFiles, opacityReset: updated.changes });
       } catch (error) {
         next(error);
       }
-    }
+    })
   );
 
   app.use("/api/users", userRoutes);
@@ -1325,6 +1371,9 @@ export async function createApp(): Promise<express.Express> {
   app.use("/api/block-grading-config", analysisGate, blockGradingConfigRoutes);
   app.use("/api/review-pool", analysisGate, reviewPoolRoutes);
   app.use("/api/system-settings", systemSettingsRoutes);
+  // 新版本检查：扫描端免登录也要读得到自己的结论，所以不放 /api/admin/console（见路由文件说明）。
+  app.use("/api/app/update", updateCheckRoutes);
+  app.use("/api/feedback", feedbackRoutes);
   app.use("/api/dashboard", dashboardRoutes);
   app.use("/api/weekly-audit", weeklyAuditRoutes);
   app.use(paperRoutes());
@@ -1332,12 +1381,12 @@ export async function createApp(): Promise<express.Express> {
   const cardRepo = new CardRepository();
 
   const upload = multer({
-    storage: multer.diskStorage({
+    storage: taskDiskStorage({
       destination: async (req, _file, cb) => {
         const cardId = safeId(paramValue(req.params.cardId));
         const dir = cardAssetsDir(cardId);
-        await mkdir(dir, { recursive: true });
-        cb(null, dir);
+        try { await mkdir(dir, { recursive: true }); cb(null, dir); }
+        catch (error) { cb(error as Error, dir); }
       },
       filename: (_req, file, cb) => {
         // 安全（R05）：扩展名走闭合白名单，非图片一律回落 .png（与扫描上传入口同口径）。
@@ -1361,16 +1410,18 @@ export async function createApp(): Promise<express.Express> {
     }
   });
 
+  const receiveCardAssetUpload = multipartTask(upload.single("file"));
+
   const recognitionUpload = multer({
     // 安全（R28）：批量判分/识别上传此前只有单文件 50 MiB 上限，文件数量与单次请求累计
     // 字节都不受约束（一次提交可以压进任意多张原卷）。数量用 multer 原生 limits.files，
     // 累计字节用 requestUploadBudget 在请求层拦截；单文件上限保持不变以免影响真实扫描尺寸。
-    storage: multer.diskStorage({
+    storage: taskDiskStorage({
       destination: async (req, _file, cb) => {
         const cardId = safeId(paramValue(req.params.cardId));
         const dir = path.join(dataDir, "recognition", "uploads", cardId);
-        await mkdir(dir, { recursive: true });
-        cb(null, dir);
+        try { await mkdir(dir, { recursive: true }); cb(null, dir); }
+        catch (error) { cb(error as Error, dir); }
       },
       filename: (_req, file, cb) => {
         // 安全：扩展名白名单，非图片一律回落 .png，避免同源预览按 text/html 提供上传内容。
@@ -1398,56 +1449,62 @@ export async function createApp(): Promise<express.Express> {
     }
   });
 
-  app.post("/api/cards", validateBody(CreateCardSchema), async (req, res, next) => {
-    try {
-      const subject = (req.body?.subject ?? "").trim();
-      const title = (req.body?.title ?? "").trim();
-      const subjectLabel = (req.body?.subjectLabel ?? "").trim();
-      const examDate = (req.body?.examDate ?? "").trim();
-      const englishListening = req.body?.englishListening !== false;
-      const chineseChoicePlacement = req.body?.chineseChoicePlacement === "inline" ? "inline" : "front";
-      const paperSize = req.body?.paperSize === "A3" ? "A3" : "A4";
-      if (!subject) {
-        res.status(400).json({ error: "科目（subject）为必填项" });
-        return;
-      }
-      if (!title) {
-        res.status(400).json({ error: "考试名称为必填项" });
-        return;
-      }
-      if (!isValidExamDate(examDate)) {
-        res.status(400).json({ error: `考试时间为必填项，需为 ${MIN_EXAM_YEAR}-${MAX_EXAM_YEAR} 范围内的有效日期（YYYY-MM-DD）` });
-        return;
-      }
-      // 257-08: 后端兜底自动后缀“空格+数字”，避免并发/旧前端 409（与 DesignPage 前端去重一致）
-      let finalTitle = title;
-      if (await cardRepo.findByTitle(finalTitle)) {
-        let seq = 2;
-        while (await cardRepo.findByTitle(`${title} ${seq}`) && seq < 1000) seq++;
-        if (seq < 1000 && !(await cardRepo.findByTitle(`${title} ${seq}`))) {
-          finalTitle = `${title} ${seq}`;
-        } else {
-          res.status(409).json({ error: `已存在同名答题卡「${title}」，请修改名称后重试` });
+  app.post(
+    "/api/cards",
+    validateBody(CreateCardSchema),
+    answerCardDataOperation(refreshAuthenticatedUser,
+    recheckWritePermission(PERMISSIONS.GRADE_WRITE),
+    async (req, res, next) => {
+      try {
+        const subject = (req.body?.subject ?? "").trim();
+        const title = (req.body?.title ?? "").trim();
+        const subjectLabel = (req.body?.subjectLabel ?? "").trim();
+        const examDate = (req.body?.examDate ?? "").trim();
+        const englishListening = req.body?.englishListening !== false;
+        const chineseChoicePlacement = req.body?.chineseChoicePlacement === "inline" ? "inline" : "front";
+        const paperSize = req.body?.paperSize === "A3" ? "A3" : "A4";
+        if (!subject) {
+          res.status(400).json({ error: "科目（subject）为必填项" });
           return;
         }
+        if (!title) {
+          res.status(400).json({ error: "考试名称为必填项" });
+          return;
+        }
+        if (!isValidExamDate(examDate)) {
+          res.status(400).json({ error: `考试时间为必填项，需为 ${MIN_EXAM_YEAR}-${MAX_EXAM_YEAR} 范围内的有效日期（YYYY-MM-DD）` });
+          return;
+        }
+        // 257-08: 后端兜底自动后缀“空格+数字”，避免并发/旧前端 409（与 DesignPage 前端去重一致）
+        let finalTitle = title;
+        if (await cardRepo.findByTitle(finalTitle)) {
+          let seq = 2;
+          while (await cardRepo.findByTitle(`${title} ${seq}`) && seq < 1000) seq++;
+          if (seq < 1000 && !(await cardRepo.findByTitle(`${title} ${seq}`))) {
+            finalTitle = `${title} ${seq}`;
+          } else {
+            res.status(409).json({ error: `已存在同名答题卡「${title}」，请修改名称后重试` });
+            return;
+          }
+        }
+        let id = generateCardId(subject);
+        let retry = 0;
+        while (await cardRepo.findById(id) && retry < 100) {
+          id = generateCardId(subject + "_" + String(retry++));
+        }
+        let card = createDefaultCard(id, subject, paperSize);
+        card.title = finalTitle;
+        card.subjectLabel = subjectLabel || undefined;
+        card.examDate = examDate;
+        card = applySubjectTemplate(card, { englishListening, chineseChoicePlacement });
+        const saved = await saveCardWithLayout(cardRepo, card, req.user?.id);
+        await recordLifecycleEvent({ entityType: "answer_card", entityId: saved.id, action: "create", actorId: req.user?.id });
+        res.status(201).json(saved);
+      } catch (error) {
+        next(error);
       }
-      let id = generateCardId(subject);
-      let retry = 0;
-      while (await cardRepo.findById(id) && retry < 100) {
-        id = generateCardId(subject + "_" + String(retry++));
-      }
-      let card = createDefaultCard(id, subject, paperSize);
-      card.title = finalTitle;
-      card.subjectLabel = subjectLabel || undefined;
-      card.examDate = examDate;
-      card = applySubjectTemplate(card, { englishListening, chineseChoicePlacement });
-      const saved = await saveCardWithLayout(cardRepo, card, req.user?.id);
-      await recordLifecycleEvent({ entityType: "answer_card", entityId: saved.id, action: "create", actorId: req.user?.id });
-      res.status(201).json(saved);
-    } catch (error) {
-      next(error);
-    }
-  });
+    })
+  );
 
   app.get("/api/cards/:cardId", async (req, res, next) => {
     try {
@@ -1462,37 +1519,47 @@ export async function createApp(): Promise<express.Express> {
     }
   });
 
-  app.put("/api/cards/:cardId", async (req, res, next) => {
-    try {
-      const examDate = fieldValue((req.body as AnswerCard)?.examDate).trim();
-      if (examDate && !isValidExamDate(examDate)) {
-        res.status(400).json({ message: `考试时间需为 ${MIN_EXAM_YEAR}-${MAX_EXAM_YEAR} 范围内的有效日期（YYYY-MM-DD）` });
-        return;
+  app.put(
+    "/api/cards/:cardId",
+    answerCardDataOperation(refreshAuthenticatedUser,
+    recheckWritePermission(PERMISSIONS.GRADE_WRITE),
+    async (req, res, next) => {
+      try {
+        const examDate = fieldValue((req.body as AnswerCard)?.examDate).trim();
+        if (examDate && !isValidExamDate(examDate)) {
+          res.status(400).json({ message: `考试时间需为 ${MIN_EXAM_YEAR}-${MAX_EXAM_YEAR} 范围内的有效日期（YYYY-MM-DD）` });
+          return;
+        }
+        const card = normalizeCard(req.body as AnswerCard, paramValue(req.params.cardId));
+        const saved = await saveCardWithLayout(cardRepo, card, req.user?.id);
+        res.json(saved);
+      } catch (error) {
+        next(error);
       }
-      const card = normalizeCard(req.body as AnswerCard, paramValue(req.params.cardId));
-      const saved = await saveCardWithLayout(cardRepo, card, req.user?.id);
-      res.json(saved);
-    } catch (error) {
-      next(error);
-    }
-  });
+    })
+  );
 
-  app.get("/api/cards/:cardId/layout", async (req, res, next) => {
-    try {
-      const card = await cardRepo.findById(safeId(paramValue(req.params.cardId)));
-      if (!card) {
-        res.status(404).json({ message: "答题卡不存在" });
-        return;
+  app.get(
+    "/api/cards/:cardId/layout",
+    answerCardDataOperation(refreshAuthenticatedUser,
+    cardGate,
+    async (req, res, next) => {
+      try {
+        const card = await cardRepo.findById(safeId(paramValue(req.params.cardId)));
+        if (!card) {
+          res.status(404).json({ message: "答题卡不存在" });
+          return;
+        }
+        const layout = buildLayout(card);
+        await writeLayoutDocument(card.id, layout);
+        res.json(layout);
+      } catch (error) {
+        next(error);
       }
-      const layout = buildLayout(card);
-      await writeLayoutDocument(card.id, layout);
-      res.json(layout);
-    } catch (error) {
-      next(error);
-    }
-  });
+    })
+  );
 
-  app.post("/api/cards/:cardId/recognition/objective", recognitionPageBudget, recognitionUpload.single("file"), async (req, res, next) => {
+  app.post("/api/cards/:cardId/recognition/objective", recognitionPageBudget, multipartTask(recognitionUpload.single("file")), async (req, res, next) => {
     try {
       const cardId = safeId(paramValue(req.params.cardId));
       const card = await cardRepo.findById(cardId);
@@ -1529,12 +1596,16 @@ export async function createApp(): Promise<express.Express> {
     }
   });
 
-  app.post("/api/cards/:cardId/recognition", recognitionPageBudget, recognitionUpload.single("file"), async (req, res, next) => {
+  app.post("/api/cards/:cardId/recognition", recognitionPageBudget, multipartTask(recognitionUpload.single("file")), async (req, res, next) => {
     try {
       const cardId = safeId(paramValue(req.params.cardId));
       const card = await cardRepo.findById(cardId);
       if (!card) {
         res.status(404).json({ message: "答题卡不存在" });
+        return;
+      }
+      if (req.body.cardVersion && req.body.cardVersion !== cardFingerprint(card)) {
+        res.status(409).json({ message: "答题卡版本已变化，请重新识别后上传" });
         return;
       }
       if (!req.file) {
@@ -1572,6 +1643,8 @@ export async function createApp(): Promise<express.Express> {
       }
     } catch (error) {
       next(error);
+    } finally {
+      if (req.file?.path) await rm(req.file.path, { force: true }).catch(err => console.warn("[Recognition] upload temp cleanup failed", err));
     }
   });
 
@@ -1601,6 +1674,7 @@ export async function createApp(): Promise<express.Express> {
     res.flushHeaders?.();
 
     const handler = (event: GradingProgressEvent) => {
+      if (res.writableEnded || res.destroyed) return;
       res.write(`data: ${JSON.stringify(event)}\n\n`);
       if (event.type === "done" || event.type === "error") {
         res.end();
@@ -1613,12 +1687,12 @@ export async function createApp(): Promise<express.Express> {
     gradingProgressListeners.get(batchId)!.add(handler);
     gradingProgressStreamsByOwner.set(streamOwner, (gradingProgressStreamsByOwner.get(streamOwner) ?? 0) + 1);
 
-    const snapshot = gradingProgressSnapshots.get(batchId);
-    if (snapshot) {
-      handler(snapshot);
-    }
-
-    req.on("close", () => {
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      res.off("finish", cleanup);
+      res.off("close", cleanup);
       if ((gradingProgressStreamsByOwner.get(streamOwner) ?? 0) > 0) {
         const remaining = gradingProgressStreamsByOwner.get(streamOwner)! - 1;
         if (remaining > 0) gradingProgressStreamsByOwner.set(streamOwner, remaining);
@@ -1629,10 +1703,15 @@ export async function createApp(): Promise<express.Express> {
         listeners.delete(handler);
         if (listeners.size === 0) gradingProgressListeners.delete(batchId);
       }
-    });
+    };
+    res.once("finish", cleanup);
+    res.once("close", cleanup);
+
+    const snapshot = gradingProgressSnapshots.get(batchId);
+    if (snapshot) handler(snapshot);
   });
 
-  app.post("/api/cards/:cardId/grading/objective", recognitionBatchBudget, recognitionUpload.array("files"), async (req, res, next) => {
+  app.post("/api/cards/:cardId/grading/objective", recognitionBatchBudget, multipartTask(recognitionUpload.array("files")), async (req, res, next) => {
     let progressId = "";
     try {
       const cardId = safeId(paramValue(req.params.cardId));
@@ -1728,7 +1807,7 @@ export async function createApp(): Promise<express.Express> {
     }
   });
 
-  app.post("/api/cards/:cardId/grading", recognitionBatchBudget, recognitionUpload.array("files"), async (req, res, next) => {
+  app.post("/api/cards/:cardId/grading", recognitionBatchBudget, multipartTask(recognitionUpload.array("files")), async (req, res, next) => {
     let progressId = "";
     try {
       const cardId = safeId(paramValue(req.params.cardId));
@@ -1815,8 +1894,19 @@ export async function createApp(): Promise<express.Express> {
             cropsDir
           })) as CombinedRecognitionResult;
           recognition.subjectiveQuestions = recognition.subjectiveQuestions ?? [];
+          // 缓存只为上传省一次识别。写盘失败不能把已经判出来的成绩改成失败卷。
+          let uploadPayloadUrl: string | undefined;
+          if (boolField(req.body.prepareUpload)) {
+            try {
+              uploadPayloadUrl = await storeImportUploadPayload(cardId, cardFingerprint(card), file.path, recognition);
+            } catch (cacheError) {
+              console.warn("[grading] 导入识别缓存未写入，上传时将重新识别:", cacheError);
+            }
+          }
           return {
             ...gradeCombinedRecognition(card, file.originalname || path.basename(file.path), recognition, confidenceThreshold),
+            inputIndex: files.indexOf(file),
+            uploadPayloadUrl,
             previewUrl: gradingPreviewUrl(cardId, file.path),
             actualPath: file.path
           };
@@ -1831,6 +1921,7 @@ export async function createApp(): Promise<express.Express> {
           };
           return {
             ...gradeCombinedRecognition(card, file.originalname || path.basename(file.path), recognition, confidenceThreshold),
+            inputIndex: files.indexOf(file),
             previewUrl: gradingPreviewUrl(cardId, file.path),
             actualPath: file.path
           };
@@ -1854,6 +1945,7 @@ export async function createApp(): Promise<express.Express> {
       const result: CombinedGradingBatchResult = {
         batchId: `batch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         cardId,
+        cardVersion: cardFingerprint(card),
         rows,
         ...(persistence ? { persistence } : {})
       };
@@ -1871,6 +1963,24 @@ export async function createApp(): Promise<express.Express> {
       }
       next(error);
     }
+  });
+
+  app.get("/api/cards/:cardId/grading/upload-payload/:fileName", async (req, res, next) => {
+    try {
+      const cardId = safeId(paramValue(req.params.cardId));
+      // 身份、考试范围仍按原口径拒绝。只有「能看这张卡、但题块不够读整页缓存」按未命中，
+      // 让上传退回本机整页识别；整卷原图预览继续走下面的 403。
+      if (!await enforceScannerCardScope(req, res, cardId)) return;
+      if (scanPageScopeOf(res)?.restricted) {
+        res.status(404).json({ message: "导入识别缓存已失效" });
+        return;
+      }
+      const card = await cardRepo.findById(cardId);
+      const payload = card && await readImportUploadPayload(cardId, paramValue(req.params.fileName), cardFingerprint(card));
+      res.setHeader("Cache-Control", "no-store");
+      if (!payload) { res.status(404).json({ message: "导入识别缓存已失效" }); return; }
+      res.json(payload);
+    } catch (error) { next(error); }
   });
 
   app.get("/api/cards/:cardId/grading/preview/:fileName", async (req, res, next) => {
@@ -1951,21 +2061,26 @@ export async function createApp(): Promise<express.Express> {
           return;
         }
         const blockId = String(cropRow.block_id ?? "");
-        if (blockId && !(await canGradeBlock(req.user, examId, blockId))) {
+        const essay = cropRow.student_id == null ? undefined :
+          (await loadEssayReviews(getMysqlDb(), examId, blockId, cropRow.student_id)).get(cropId);
+        const reviewState = essay && !essay.issue && essay.images.some(p => p.id === cropId) ? essay.unit : cropRow;
+        const arbitrating = reviewState.status === "disputed" &&
+          (await getBlockConfig(examId, blockId, "answer", 0)).arbitratorId === req.user.id;
+        if (!arbitrating && blockId && !(await canGradeBlock(req.user, examId, blockId))) {
           res.status(403).json({ message: "权限不足：你未被分配批改该题块" });
           return;
         }
         // 逐生分配下仍按可阅范围收敛图片：未开评的切片外卷子读不到原图；
         // 一旦离开首评队列（待二评/争议/已评完）本块教师都可回看，与领取/清单同一谓词
         const assignedIds = await getAssignedStudentIdSet(examId, blockId, Number(req.user.id));
-        if (!isClaimableForAssignedSet(
+        if (!arbitrating && !isClaimableForAssignedSet(
           {
             studentId: cropRow.student_id,
-            status: cropRow.status,
-            reviewRound: cropRow.review_round,
+            status: reviewState.status,
+            reviewRound: reviewState.review_round,
           },
           assignedIds
-        ) && cropRow.claimed_by !== req.user.id) {
+        ) && reviewState.claimed_by !== req.user.id) {
           res.status(403).json({ message: "权限不足：该切块不在你的阅卷范围内" });
           return;
         }
@@ -1978,28 +2093,53 @@ export async function createApp(): Promise<express.Express> {
   });
 
 
-  app.post("/api/cards/:cardId/assets", upload.single("file"), async (req, res, next) => {
-    try {
-      const cardId = safeId(paramValue(req.params.cardId));
-      const card = await cardRepo.findById(cardId);
-      if (!card) {
-        res.status(404).json({ message: "答题卡不存在" });
-        return;
+  app.post(
+    "/api/cards/:cardId/assets",
+    answerCardDataOperation(refreshAuthenticatedUser,
+    cardGate,
+
+    receiveCardAssetUpload,
+    async (req, res, next) => {
+      try {
+        const cardId = safeId(paramValue(req.params.cardId));
+        const card = await cardRepo.findById(cardId);
+        if (!card) {
+          // Multer 在查库前就按 cardId 建目录并落盘；答题卡不存在（或等待数据锁期间被恢复移除）
+          // 时必须回收这份无主文件，否则会残留并被打进后续备份。
+          if (req.file?.path) {
+            const assetDir = path.dirname(req.file.path);
+            try {
+              await rm(req.file.path, { force: true });
+            } catch (err) {
+              console.warn("[card-assets] 清理无效答题卡的上传文件失败:", err);
+            }
+            // 答题卡不存在时该目录下不会有可引用的资源；只清理 cardId 子目录，不能动 assetsDir 本身。
+            if (path.resolve(assetDir) !== path.resolve(assetsDir)) {
+              try {
+                await rm(assetDir, { recursive: true, force: true });
+              } catch (err) {
+                console.warn("[card-assets] 清理无效答题卡的资源目录失败:", err);
+              }
+            }
+          }
+          res.status(404).json({ message: "答题卡不存在" });
+          return;
+        }
+        if (!req.file) {
+          res.status(400).json({ message: "没有收到图片文件" });
+          return;
+        }
+        if (!await assertImageFile(req.file.path, res)) return;
+        res.status(201).json({
+          assetId: req.file.filename,
+          originalName: decodeMultipartFilename(req.file.originalname),
+          url: `/api/assets/${cardId}/${req.file.filename}`
+        });
+      } catch (error) {
+        next(error);
       }
-      if (!req.file) {
-        res.status(400).json({ message: "没有收到图片文件" });
-        return;
-      }
-      if (!await assertImageFile(req.file.path, res)) return;
-      res.status(201).json({
-        assetId: req.file.filename,
-        originalName: decodeMultipartFilename(req.file.originalname),
-        url: `/api/assets/${cardId}/${req.file.filename}`
-      });
-    } catch (error) {
-      next(error);
-    }
-  });
+    }),
+  );
 
   app.get("/api/cards/:cardId/pdf", async (req, res, next) => {
     try {
@@ -2045,7 +2185,7 @@ export async function createApp(): Promise<express.Express> {
   // ── 答题卡导出/导入/删除 ──────────────────────────────
 
   // DELETE: 删除答题卡
-  app.delete("/api/cards/:cardId", async (req, res, next) => {
+  app.delete("/api/cards/:cardId", answerCardDataOperation(refreshAuthenticatedUser, recheckWritePermission(PERMISSIONS.GRADE_WRITE), async (req, res, next) => {
     try {
       const cardId = safeId(paramValue(req.params.cardId));
       const card = await cardRepo.findById(cardId);
@@ -2068,8 +2208,21 @@ export async function createApp(): Promise<express.Express> {
       const visibleNames = (referenced as Array<{ id: number; name: string }>)
         .filter((e) => manageable.includes(Number(e.id)))
         .map((e) => e.name);
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      // 批量删除入口先做只读预检：把「哪些考试会被解绑」一次摆给老师确认，
+      // 不再把 unlinkExams 当预检参数直接删卡。
+      if (requestFlag(body.preflight)) {
+        res.json({
+          ok: true,
+          preflight: true,
+          referencedExamCount: referenced.length,
+          referencedExamNames: visibleNames,
+          manageableExamCount: manageable.length,
+          outOfScopeExamCount: referenced.length - manageable.length
+        });
+        return;
+      }
       if (referenced.length > 0) {
-        const body = (req.body ?? {}) as Record<string, unknown>;
         const unlinkExams = requestFlag(body.unlinkExams);
         const deleteReferencedExams = requestFlag(body.deleteReferencedExams);
         if (!unlinkExams && !deleteReferencedExams) {
@@ -2130,7 +2283,7 @@ export async function createApp(): Promise<express.Express> {
     } catch (error) {
       next(error);
     }
-  });
+  }));
 
   // GET: 导出答题卡（含答案 + assets base64）
   app.get("/api/cards/:cardId/export", async (req, res, next) => {
@@ -2179,7 +2332,7 @@ export async function createApp(): Promise<express.Express> {
   });
 
   // POST: 导入答题卡
-  app.post("/api/cards/import", async (req, res, next) => {
+  app.post("/api/cards/import", answerCardDataOperation(refreshAuthenticatedUser, recheckWritePermission(PERMISSIONS.GRADE_WRITE), async (req, res, next) => {
     try {
       const imported = req.body as {
         format?: string; version?: number;
@@ -2372,7 +2525,7 @@ export async function createApp(): Promise<express.Express> {
     } catch (error) {
       next(error);
     }
-  });
+  }));
 
   // ── Score editing: mounted before exam routes to match
   //     /api/exams/:examId/student/:studentId/scores before /api/exams/:examId
@@ -2640,7 +2793,7 @@ export async function createApp(): Promise<express.Express> {
     }
   });
 
-  app.delete("/api/exams/:examId", requireExamAccess, async (req, res, next) => {
+  app.delete("/api/exams/:examId", answerCardDataOperation(refreshAuthenticatedUser, recheckWritePermission(PERMISSIONS.EXAM_WRITE), requireExamAccess, async (req, res, next) => {
     try {
       const examRepo = new ExamRepository();
       const exam = await examRepo.findExamById(Number(req.params.examId));
@@ -2676,7 +2829,7 @@ export async function createApp(): Promise<express.Express> {
     } catch (error) {
       next(error);
     }
-  });
+  }));
 
   app.patch("/api/exams/:examId", requireExamAccess, async (req, res, next) => {
     try {
@@ -2686,7 +2839,7 @@ export async function createApp(): Promise<express.Express> {
         res.status(404).json({ message: "考试不存在" });
         return;
       }
-      const { cardId, name, subject, mode, gradeId, classId, retentionPolicyId, showOriginalPaper } = req.body as Record<string, unknown>;
+      const { cardId, name, subject, mode, gradeId, classId, retentionPolicyId, showOriginalPaper, answerKeyMode } = req.body as Record<string, unknown>;
       const updates: Record<string, unknown> = { updated_at: databaseTimestamp() };
       if (cardId !== undefined) updates.card_id = String(cardId);
       if (name !== undefined) updates.name = String(name);
@@ -2700,6 +2853,16 @@ export async function createApp(): Promise<express.Express> {
           return;
         }
         updates.show_original_paper = showOriginalPaper ? 1 : 0;
+      }
+      // v66: 「本次正确答案」展示模式（text=逐题文字 / file=答案原文件直发）。
+      // 与 showOriginalPaper 一样属于答案泄露面，只接受显式合法值；切换不销毁另一侧数据，
+      // 文字答案与已上传答案文件都原样保留，切回去即可复用。
+      if (answerKeyMode !== undefined) {
+        if (!isAnswerKeyMode(answerKeyMode)) {
+          res.status(400).json({ message: "answerKeyMode 只能为 'text' 或 'file'" });
+          return;
+        }
+        updates.answer_key_mode = answerKeyMode;
       }
       // 评审 P1-2：补设/修改应考范围（年级/班级）。不允许清空（创建后的考试需保留所属范围）；
       // 与显式应考名单互斥：已有显式名单时须先清除（DELETE /participants）再设置班级范围。
@@ -2773,7 +2936,7 @@ export async function createApp(): Promise<express.Express> {
       }
 
       // Whitelist: only these columns may appear in a dynamic UPDATE
-      const ALLOWED_COLUMNS = new Set(["updated_at", "card_id", "name", "subject", "exam_mode", "grade_id", "class_id", "retention_policy_id", "show_original_paper"]);
+      const ALLOWED_COLUMNS = new Set(["updated_at", "card_id", "name", "subject", "exam_mode", "grade_id", "class_id", "retention_policy_id", "show_original_paper", "answer_key_mode"]);
       for (const col of Object.keys(updates)) {
         if (!ALLOWED_COLUMNS.has(col)) {
           res.status(400).json({ message: `不支持的更新字段：${col}` });
@@ -3063,8 +3226,11 @@ export async function createApp(): Promise<express.Express> {
         res.json({ ok: true, students: [] });
         return;
       }
-      // 安全：搜索结果限定在调用者可见班级范围内，避免学科教师/班主任枚举全校学生名册。
-      const students = await searchStudentsForExam(getMysqlDb(), examId, q, await getAccessibleClassIds(req.user));
+      // scope=roster：订正重复考号时只搜本场已冻结的应考快照。
+      // 默认仍按当前班级搜，供考试管理里「添加应考学生」（人可能还没进快照）。
+      const students = req.query.scope === "roster"
+        ? await searchExamParticipantRoster(getMysqlDb(), examId, q)
+        : await searchStudentsForExam(getMysqlDb(), examId, q, await getAccessibleClassIds(req.user));
       res.json({ ok: true, students });
     } catch (error) {
       next(error);
@@ -3188,7 +3354,7 @@ export async function createApp(): Promise<express.Express> {
         return;
       }
       await clearExplicitParticipants(db, examId);
-      res.json({ ok: true, message: "显式应考名单已清除（考试已回落年级/班级名册快照）" });
+      res.json({ ok: true, message: "应考名单已清除，已恢复为年级/班级名册。" });
     } catch (error) {
       next(error);
     }
@@ -3235,13 +3401,15 @@ export async function createApp(): Promise<express.Express> {
     });
   }
 
-  app.use((error: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  app.use((error: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
     // 安全（R30）：错误对象里可能带着完整 URL（侧车/第三方接口失败时 message 常含请求地址），
     // 落日志前先打码凭据类查询参数。
     console.error(safeErrorForLog(error));
     // 请求级上传预算（R28）已经给出 413 并销毁请求，随后 multer 抛出的断流错误不再改写响应。
     // 已经结束/已销毁的响应连 `end()` 都不能调：那是对写完的 writable 再写一次，只会得到 write-after-end。
-    if (res.writableEnded || res.destroyed) return;
+    if (res.writableEnded || res.destroyed) {
+      return;
+    }
     if (res.headersSent) { res.end(); return; }
     // 上传类错误映射：multer 超限应 413、其它上传错误 400，而不是 500
     if (error && typeof error === "object" && (error as any)?.name === "MulterError") {
@@ -3267,7 +3435,10 @@ export async function createApp(): Promise<express.Express> {
     const typed = error as { status?: unknown; code?: unknown; message?: unknown; retryAfterSeconds?: unknown };
     const status = typeof typed?.status === "number" && typed.status >= 400 && typed.status < 600 ? typed.status : 500;
     const code = typeof typed?.code === "string" ? typed.code : ApiError.INTERNAL;
-    const message = typeof typed?.message === "string" ? typed.message : "服务器内部错误";
+    // 5xx 不把底层 message 交给客户端：Node/SQL 异常常带临时目录或数据库细节。
+    const message = status >= 500
+      ? "服务器内部错误"
+      : (typeof typed?.message === "string" ? typed.message : "服务器内部错误");
     // 安全（R11）：配额类错误自带建议重试间隔，转成标准 Retry-After 头，
     // 客户端（含扫描端、学生端）据此退避，而不是把它当 500 反复重试打爆模型。
     const retryAfter = Number(typed?.retryAfterSeconds);

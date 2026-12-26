@@ -125,9 +125,9 @@ const OPTION_LABELS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("");
 type ObjectiveDef = { mode: string; optionCount: number; maxScore: number; answerKey: string[] };
 
 export class AnalysisRepository {
-  private db: DbAdapter;
-  private cardRepo: CardRepository;
-  constructor() { this.db = getMysqlDb(); this.cardRepo = new CardRepository(); }
+  /** 每次取当前连接。恢复备份会关掉旧库并重置适配器，启动时缓存的实例不能继续用。 */
+  private get db(): DbAdapter { return getMysqlDb(); }
+  private cardRepo = new CardRepository();
 
   async getExamClasses(examId: number): Promise<Array<{ classId: number; className: string; gradeName?: string }>> {
     const classes = await this.db.all(`SELECT DISTINCT ${examClassId()} as classId, c.name as className, g.name as gradeName FROM student_scores ss ${examClassJoin("ss.student_id", "ss.exam_id")} JOIN classes c ON c.id = ${examClassId()} LEFT JOIN grades g ON g.id = c.grade_id WHERE ss.exam_id = ? ORDER BY g.sort_order, c.sort_order, c.name`, examId);
@@ -241,11 +241,7 @@ export class AnalysisRepository {
   /** 概览走内存 LRU 缓存（建议 6），写入口（改分/扫描/阈值/标注）负责失效。 */
   async getExamOverview(examId: number, classId?: number): Promise<ExamOverview> {
     const cacheKey = `overview:${examId}:${classId ?? "all"}`;
-    const cached = analysisCache.get<ExamOverview>(cacheKey);
-    if (cached) return cached;
-    const ov = await this.computeExamOverview(examId, classId);
-    analysisCache.set(cacheKey, ov);
-    return ov;
+    return analysisCache.getOrCompute(cacheKey, () => this.computeExamOverview(examId, classId));
   }
 
   private async computeExamOverview(examId: number, classId?: number): Promise<ExamOverview> {
@@ -1472,11 +1468,165 @@ export class AnalysisRepository {
   }
 
   async getScoreTableData(examId: number, classId?: number, displayMode: "deviation" | "zscore" | "percentile" = "deviation"): Promise<any> {
+    const computed = await this.computeExamScoreRows(examId, displayMode);
+    if (!computed) {
+      throw new Error("考试不存在");
+    }
+    if (computed.allMembershipRows.length === 0) {
+      return {
+        examName: computed.examName,
+        subject: computed.subject,
+        examDate: computed.examDate,
+        hasAssignedScore: computed.hasAssignedScore,
+        rows: [],
+        totalCount: 0,
+      };
+    }
+
+    let rows: any[];
+    if (classId === 0) {
+      rows = computed.allMembershipRows
+        .filter((s) => s.classId == null)
+        .sort((a, b) => a.gradeRank - b.gradeRank);
+    } else if (classId !== undefined) {
+      rows = computed.allMembershipRows
+        .filter((s) => s.classId === classId)
+        .sort((a, b) => a.classRank - b.classRank);
+    } else {
+      rows = computed.summaryRows;
+    }
+
+    return {
+      examName: computed.examName,
+      subject: computed.subject,
+      examDate: computed.examDate,
+      hasAssignedScore: computed.hasAssignedScore,
+      rows,
+      totalCount: rows.length,
+    };
+  }
+
+  /**
+   * 成绩导出专用数据（单次查询同时产出「总表」与各班分表，沿用考试历史班级快照及多班去重口径）。
+   * - 指定 classId 时仅返回该班数据（含解析出的班级名称，供单 Sheet 命名）；
+   * - 未指定 classId 时返回去重总表（按年排排序）及各班完整成员分表（按班排排序，自然序排列）。
+   */
+  async getScoreExportSheetsData(
+    examId: number,
+    classId?: number,
+    displayMode: "deviation" | "zscore" | "percentile" = "deviation"
+  ): Promise<{
+    examName: string;
+    subject: string | null;
+    examDate: string | null;
+    hasAssignedScore: boolean;
+    selectedClassName: string | null;
+    summaryRows: any[];
+    classSheets: Array<{ classId: number | null; className: string; gradeName: string | null; rows: any[] }>;
+  }> {
+    const computed = await this.computeExamScoreRows(examId, displayMode);
+    if (!computed) {
+      throw new Error("考试不存在");
+    }
+
+    if (classId !== undefined) {
+      let rows: any[];
+      let selectedClassName: string | null = null;
+      if (classId === 0) {
+        rows = computed.allMembershipRows
+          .filter((s) => s.classId == null)
+          .sort((a, b) => a.gradeRank - b.gradeRank);
+        selectedClassName = "未分班";
+      } else {
+        rows = computed.allMembershipRows
+          .filter((s) => s.classId === classId)
+          .sort((a, b) => a.classRank - b.classRank);
+        if (rows.length > 0) {
+          selectedClassName = rows[0].className;
+        } else {
+          const cls = await this.db.get<{ name: string }>("SELECT name FROM classes WHERE id = ?", classId);
+          selectedClassName = cls?.name ?? null;
+        }
+      }
+      return {
+        examName: computed.examName,
+        subject: computed.subject,
+        examDate: computed.examDate,
+        hasAssignedScore: computed.hasAssignedScore,
+        selectedClassName,
+        summaryRows: rows,
+        classSheets: [],
+      };
+    }
+
+    // 按 classId（null 归入未分班）聚合各班完整成员，保留多班学生在各自班级的成绩与班排
+    const groupMap = new Map<string, { classId: number | null; className: string; gradeName: string | null; rows: any[] }>();
+    for (const row of computed.allMembershipRows) {
+      const key = row.classId == null ? "__unassigned__" : String(row.classId);
+      let group = groupMap.get(key);
+      if (!group) {
+        group = {
+          classId: row.classId ?? null,
+          className: row.classId == null ? "未分班" : (row.className || "未知班级"),
+          gradeName: row.gradeName ?? null,
+          rows: [],
+        };
+        groupMap.set(key, group);
+      }
+      group.rows.push(row);
+    }
+
+    const classSheets = Array.from(groupMap.values());
+    for (const g of classSheets) {
+      if (g.classId == null) g.rows.sort((a, b) => a.gradeRank - b.gradeRank);
+      else g.rows.sort((a, b) => a.classRank - b.classRank);
+    }
+    classSheets.sort((a, b) => {
+      if (a.classId == null && b.classId != null) return 1;
+      if (a.classId != null && b.classId == null) return -1;
+      const gradeCmp = (a.gradeName ?? "").localeCompare(b.gradeName ?? "", "zh-CN", { numeric: true });
+      if (gradeCmp !== 0) return gradeCmp;
+      const nameCmp = a.className.localeCompare(b.className, "zh-CN", { numeric: true });
+      if (nameCmp !== 0) return nameCmp;
+      return (a.classId ?? 0) - (b.classId ?? 0);
+    });
+
+    return {
+      examName: computed.examName,
+      subject: computed.subject,
+      examDate: computed.examDate,
+      hasAssignedScore: computed.hasAssignedScore,
+      selectedClassName: null,
+      summaryRows: computed.summaryRows,
+      classSheets,
+    };
+  }
+
+  private async computeExamScoreRows(
+    examId: number,
+    displayMode: "deviation" | "zscore" | "percentile"
+  ): Promise<{
+    examName: string;
+    subject: string | null;
+    examDate: string | null;
+    hasAssignedScore: boolean;
+    summaryRows: any[];
+    allMembershipRows: any[];
+  } | null> {
     const exam = await this.db.get(`SELECT e.name, e.subject, ac.exam_date, e.assigned_formula FROM exams e LEFT JOIN answer_cards ac ON ac.id = e.card_id WHERE e.id = ?`, examId) as any;
-    if (!exam) throw new Error("考试不存在");
+    if (!exam) return null;
     const hasAssigned = !!(exam.assigned_formula && exam.assigned_formula !== "");
     const memberships = await this.db.all(`SELECT ss.student_id, u.student_number, u.name, ss.total_score, ss.objective_score, ss.subjective_score, ss.assigned_score, c.name as class_name, c.id as class_id, g.name as grade_name FROM student_scores ss JOIN users u ON u.id = ss.student_id ${examClassJoin("ss.student_id", "ss.exam_id")} LEFT JOIN classes c ON c.id = ${examClassId()} LEFT JOIN grades g ON g.id = c.grade_id WHERE ss.exam_id = ? ORDER BY ss.total_score DESC, ss.student_id ASC,${DISPLAY_CLASS_ORDER}`, examId) as any[];
-    if (memberships.length === 0) return { examName: exam.name, subject: exam.subject, examDate: exam.exam_date, hasAssignedScore: hasAssigned, rows: [], totalCount: 0 };
+    if (memberships.length === 0) {
+      return {
+        examName: exam.name,
+        subject: exam.subject,
+        examDate: exam.exam_date,
+        hasAssignedScore: hasAssigned,
+        summaryRows: [],
+        allMembershipRows: [],
+      };
+    }
     // 一名学生可属于多个班级：年排/人数/分布按学生计算，班排仍使用各班完整成员。
     // 无筛选时每生取首行作为展示班级；优先使用考试快照，调班不改写历史班级。
     const uniqueStudents = new Map<number, any>();
@@ -1488,17 +1638,7 @@ export class AnalysisRepository {
     const cg = new Map<number | null, typeof gradeRanked>();
     for (const s of gradeRanked) { const k = s.class_id ?? null; if (!cg.has(k)) cg.set(k, []); cg.get(k)!.push(s); }
     for (const g of cg.values()) competitionRank(g, (r: any) => r.total_score, (r: any, rank: number) => { r.classRank = rank; });
-    let filtered = gradeRanked;
-    if (classId === 0) filtered = gradeRanked.filter((s: any) => s.class_id == null);
-    else if (classId !== undefined) filtered = gradeRanked.filter((s: any) => s.class_id === classId);
-    else {
-      const seen = new Set<number>();
-      filtered = gradeRanked.filter(s => {
-        if (seen.has(s.student_id)) return false;
-        seen.add(s.student_id);
-        return true;
-      });
-    }
+
     // P1-6: 偏差值/Z值的均值与标准差应基于全体考生，而非筛选后的班级
     const allScores = allStudents.map((s: any) => s.total_score);
     const populationMean = allScores.reduce((a: number, b: number) => a + b, 0) / allScores.length;
@@ -1510,18 +1650,52 @@ export class AnalysisRepository {
       const prevStudents = await this.db.all(`SELECT student_id, total_score FROM student_scores WHERE exam_id = ? ORDER BY total_score DESC`, prevExam.id) as any[];
       competitionRank(prevStudents, (r: any) => r.total_score, (r: any, rank: number) => prevRankMap.set(r.student_id, rank));
     }
-    const rows = filtered.map((s: any) => {
+
+    const toRow = (s: any) => {
       const prevRank = prevRankMap.get(s.student_id) ?? null;
       const rankChange = prevRank != null ? prevRank - s.gradeRank : null;
       let dv: number | null = null;
       if (displayMode === "deviation") dv = populationStd > 0 ? Math.round((50 + 10 * (s.total_score - populationMean) / populationStd) * 10) / 10 : 50;
       else if (displayMode === "zscore") dv = populationStd > 0 ? Math.round(((s.total_score - populationMean) / populationStd) * 100) / 100 : 0;
       else if (displayMode === "percentile") dv = rankPercentile(s.gradeRank, allStudents.length);
-      return { studentId: s.student_id, studentNumber: s.student_number, studentName: s.name, className: s.class_name ?? "未知班级", classId: s.class_id, gradeName: s.grade_name ?? null, totalScore: s.total_score, assignedScore: s.assigned_score, gradeRank: s.gradeRank, classRank: s.classRank ?? 0, rankChange, prevRank, prevExamName: prevExam?.name ?? null, displayValue: dv, objectiveScore: s.objective_score, subjectiveScore: s.subjective_score };
-    });
-    if (classId !== undefined && classId !== 0) rows.sort((a, b) => a.classRank - b.classRank);
-    else rows.sort((a, b) => a.gradeRank - b.gradeRank);
-    return { examName: exam.name, subject: exam.subject, examDate: exam.exam_date, hasAssignedScore: hasAssigned, rows, totalCount: rows.length };
+      return {
+        studentId: s.student_id,
+        studentNumber: s.student_number,
+        studentName: s.name,
+        className: s.class_name ?? "未知班级",
+        classId: s.class_id ?? null,
+        gradeName: s.grade_name ?? null,
+        totalScore: s.total_score,
+        assignedScore: s.assigned_score,
+        gradeRank: s.gradeRank,
+        classRank: s.classRank ?? 0,
+        rankChange,
+        prevRank,
+        prevExamName: prevExam?.name ?? null,
+        displayValue: dv,
+        objectiveScore: s.objective_score,
+        subjectiveScore: s.subjective_score,
+      };
+    };
+
+    const allMembershipRows = gradeRanked.map(toRow);
+    const seen = new Set<number>();
+    const summaryRows = allMembershipRows
+      .filter((r) => {
+        if (seen.has(r.studentId)) return false;
+        seen.add(r.studentId);
+        return true;
+      })
+      .sort((a, b) => a.gradeRank - b.gradeRank);
+
+    return {
+      examName: exam.name,
+      subject: exam.subject,
+      examDate: exam.exam_date,
+      hasAssignedScore: hasAssigned,
+      summaryRows,
+      allMembershipRows,
+    };
   }
 
   // ── 建议 3：学生个人跨考试成长曲线 ──────────────────

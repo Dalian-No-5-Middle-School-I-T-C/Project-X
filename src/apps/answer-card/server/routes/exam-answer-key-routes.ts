@@ -1,3 +1,4 @@
+import { multipartTask, taskDiskStorage } from "../../../../server/lib/multipartTask";
 /**
  * v54: 教师/管理员端「本次正确答案」配置接口
  * 挂载点：/api/exams/:examId/answer-key（路径前缀 /api/exams 已被 examGate 覆盖：
@@ -6,31 +7,40 @@
  * 设计约束：
  * - 答案以「考试」为单位（不是答题卡）：同一张答题卡复用于多次考试时，
  *   每次的正确答案不同，因此不能塞进卡片级 objective_answer_keys。
- * - 只存文字、只出文字：接口不判对错，也不与 question_scores 交互。
- * - OCR 结果是草稿，必须由教师显式 PUT 保存后才对学生可见。
+ * - 本路由只服务教师侧：文字答案存 exam_answer_keys，上传的答案原文件存
+ *   exam_answer_key_pages + 磁盘，两者的学生可见性由 exams.answer_key_mode 二选一决定，
+ *   实际下发在学生端 `/api/scores/me/exams/:examId/paper*` 完成（v66）。
+ * - 接口不判对错，也不与 question_scores 交互。
+ * - OCR 结果是草稿，必须由教师显式 PUT 保存后才可能对学生可见。
  */
 import { Router } from "express";
 import multer from "multer";
 import path from "node:path";
-import { existsSync, unlinkSync } from "node:fs";
+import { unlinkSync } from "node:fs";
 import type { Request, Response } from "express";
 import { getMysqlDb, buildUpsertSQL } from "../../../../server/db/mysql";
+import { answerCardDataOperation, requestDisconnected, withAnswerCardDataMutationLock } from "../../../../server/lib/answerCardDataLock";
 import {
-  ANSWER_KEY_EXTENSIONS,
-  answerKeyBaseName,
   listAnswerKeyPages,
   listExamAnswerKeys,
   listExamPaperPages,
+  loadAnswerKeyPageFilename,
+  discardAnswerKeyPageFiles,
   purgeAnswerKeyPageSiblings,
-  resolveAnswerKeyPageFile,
+  resolveAnswerKeyPreviewFile,
 } from "../../../../server/services/ExamPaperViewService";
 import { answerKeyDir, answerKeysDir, ensureAnswerKeyDir } from "../storage";
 import { MAX_FILE_SIZE, storeAnswerKeyPageFile, validatePaperFile } from "../paper-converter";
+import { PaperInputError } from "../paper-docx";
 // 安全（R14）：滞留临时件的兜底清理
 import { purgeStaleTmpUploads } from "../paperQuota";
-import { extractDocxText, extractPdfText, extractImageText } from "../paper-ocr";
-import { MAX_ANSWER_TEXT_LENGTH, MAX_QUESTION_NUMBER, parseAnswerKeyText } from "../answer-key-ocr";
+import { readOcrInput } from "../paper-ocr";
+import { recognizeAnswerKeyInput, type AnswerRecognition } from "../answer-key-recognition";
+import { MAX_ANSWER_TEXT_LENGTH, MAX_QUESTION_NUMBER } from "../answer-key-ocr";
+import { normalizeAnswerKeyMode } from "../../../../shared/answerKeyMode";
 import { requireExamAccess } from "../middleware";
+import { refreshAuthenticatedUser, recheckWritePermission } from "../../../../server/middleware/auth";
+import { PERMISSIONS } from "../../../../server/auth/permissions";
 
 /** 答案页上限：既是单批上传上限，也是单场考试的累计上限（页码查看/重识别/删除接口只认 1..该值） */
 const MAX_ANSWER_KEY_PAGES = 10;
@@ -46,7 +56,7 @@ function decodeMultipartFilename(name: string): string {
 }
 
 const answerKeyUpload = multer({
-  dest: path.join(answerKeysDir, "_tmp"),
+  storage: taskDiskStorage({ destination: path.join(answerKeysDir, "_tmp") }),
   limits: { fileSize: MAX_FILE_SIZE, files: MAX_ANSWER_KEY_PAGES },
   fileFilter: (_req, file, cb) => {
     const err = validatePaperFile(decodeMultipartFilename(file.originalname), MAX_FILE_SIZE);
@@ -64,11 +74,13 @@ type ExamRow = {
   name?: string;
   show_original_paper: number | null;
   score_published: number | null;
+  /** v66: text=逐题文字答案 file=答案原文件直发（旧库缺列时按 text） */
+  answer_key_mode?: string | null;
 };
 
 async function loadExam(examId: number): Promise<ExamRow | null> {
   return await getMysqlDb().get<ExamRow>(
-    "SELECT id, card_id, name, show_original_paper, score_published FROM exams WHERE id = ?",
+    "SELECT id, card_id, name, show_original_paper, score_published, answer_key_mode FROM exams WHERE id = ?",
     examId
   ) ?? null;
 }
@@ -92,34 +104,42 @@ function normalizePageIndex(value: unknown, max = 9999): number | null {
   return n;
 }
 
-/** OCR：按扩展名选择提取器（图片→tesseract，PDF→文字层，DOCX→mammoth） */
-async function ocrAnswerKeyFile(filePath: string): Promise<string | null> {
-  const ext = path.extname(filePath).toLowerCase();
-  if (ext === ".docx") return extractDocxText(filePath);
-  if (ext === ".pdf") return extractPdfText(filePath);
-  return extractImageText(filePath);
-}
+type OcrPage = { id: number; pageIndex: number; filename: string };
+type AnswerUpload = {
+  examId: number;
+  uploaded: OcrPage[];
+  failed: Array<{ filename: string; error: string }>;
+  runOcr: boolean;
+};
 
-function draftPayload(text: string | null) {
-  const drafts = text ? parseAnswerKeyText(text) : [];
-  return {
-    recognized: Boolean(text),
-    drafts: drafts.map((d) => ({ questionNumber: d.questionNumber, answerText: d.answerText })),
-  };
-}
-
-/**
- * 取某页在 DB 登记的磁盘文件名。
- * 只有走过上传流程的页才会有行记录，因此「无行 = 该页不存在」：
- * 以此为准可以同时挡掉两类问题——按页码猜测文件（早期失败上传遗留的孤儿文件）
- * 被当作已上传页读取或预览（PR 审查 P2）。
- */
-async function loadAnswerKeyPageFilename(examId: number, pageIndex: number): Promise<string | null> {
-  const row = await getMysqlDb().get<{ filename: string | null }>(
-    "SELECT filename FROM exam_answer_key_pages WHERE exam_id = ? AND page_index = ?",
+function loadOcrPage(examId: number, pageIndex: number): Promise<OcrPage | null> {
+  return getMysqlDb().get<OcrPage>(
+    "SELECT id, page_index AS pageIndex, filename FROM exam_answer_key_pages WHERE exam_id = ? AND page_index = ?",
     examId, pageIndex
   );
-  return row?.filename ?? null;
+}
+
+function changedOcrPage(): PaperInputError {
+  return new PaperInputError("ANSWER_PAGE_CHANGED", "答案页已删除或替换，请重新选择页面。", 409);
+}
+
+async function recognizeAnswerPage(examId: number, page: OcrPage, userId?: number): Promise<AnswerRecognition> {
+  const input = await withAnswerCardDataMutationLock(async () => {
+    const current = await loadOcrPage(examId, page.pageIndex);
+    if (current?.id !== page.id) throw changedOcrPage();
+    const file = resolveAnswerKeyPreviewFile(examId, page.pageIndex, current.filename);
+    if (!file) throw new PaperInputError("ANSWER_PAGE_MISSING", "答案页文件不存在。", 404);
+    return readOcrInput(file.filePath);
+  });
+  return recognizeAnswerKeyInput(input, userId);
+}
+
+function failedRecognition(error: unknown): AnswerRecognition & { error: string } {
+  return {
+    recognized: false,
+    drafts: [],
+    error: error instanceof PaperInputError ? error.message : "OCR 识别失败",
+  };
 }
 
 /**
@@ -158,6 +178,7 @@ export function examAnswerKeyRoutes(): Router {
         cardId: exam.card_id,
         showOriginalPaper: exam.show_original_paper === 1 ? 1 : 0,
         scorePublished: exam.score_published === 1 ? 1 : 0,
+        answerKeyMode: normalizeAnswerKeyMode(exam.answer_key_mode),
         hasOriginalPaper: paperPages.length > 0,
         paperPages,
         answerPages,
@@ -240,24 +261,12 @@ export function examAnswerKeyRoutes(): Router {
 
   // POST /api/exams/:examId/answer-key/pages — 上传「本次正确答案」并可顺带 OCR
   // ?ocr=0 只入库不识别；识别结果作为草稿返回，不落库（教师确认后 PUT 保存）
-  router.post("/api/exams/:examId/answer-key/pages", requireExamAccess, (req, res, next) => {
-    answerKeyUpload.array("files", MAX_ANSWER_KEY_PAGES)(req, res, (err) => {
-      if (err) {
-        // 安全（R14）：数量/体积越界时 multer 直接报错，已落盘的兄弟文件不会经过
-        // 下面带 `finally` 的处理函数——必须在这里清掉，否则越界重试会留下无人引用的副本。
-        const partial = (req.files as Express.Multer.File[] | undefined) ?? (req.file ? [req.file] : []);
-        for (const file of partial) {
-          try { unlinkSync(file.path); } catch { /* multer 已回收或文件不存在 */ }
-        }
-        res.status(400).json({ message: err.message || "答案文件上传失败" });
-        return;
-      }
-      next();
-    });
-  }, async (req: Request, res: Response) => {
-    const db = getMysqlDb();
+  const storeUpload = answerCardDataOperation(refreshAuthenticatedUser, recheckWritePermission(PERMISSIONS.EXAM_WRITE), requireExamAccess, multipartTask(answerKeyUpload.array("files", MAX_ANSWER_KEY_PAGES), (error, _req, res) => {
+    res.status(400).json({ message: error.message || "答案文件上传失败" });
+  }), async (req: Request, res: Response) => {
     const staged = ((req.files as Express.Multer.File[]) || []).filter(Boolean);
     try {
+      const db = getMysqlDb();
       if (invalidExamId(res, req.params.examId)) return;
       const exam = await loadExam(Number(req.params.examId));
       if (!exam) { res.status(404).json({ message: "考试不存在" }); return; }
@@ -269,8 +278,8 @@ export function examAnswerKeyRoutes(): Router {
 
       // 安全（R14）：与 /api/cards/:cardId/paper 同一道兜底清理。multer 的落盘发生在路由之前，
       // 请求被中断、被 multer 越界拒绝时都没有人能引用那些临时件；这里顺手扫一遍，
-      // 只删超过存活期的普通文件，且不阻塞本次上传。
-      purgeStaleTmpUploads(path.join(answerKeysDir, "_tmp"))
+      // 只删超过存活期的普通文件，并等待清理完成。
+      await purgeStaleTmpUploads(path.join(answerKeysDir, "_tmp"))
         .then((removed) => { if (removed > 0) console.log(`[answer-key] 清理滞留临时上传件 ${removed} 个`); })
         .catch(() => {});
 
@@ -289,7 +298,7 @@ export function examAnswerKeyRoutes(): Router {
       }
 
       const runOcr = req.query.ocr !== "0" && req.query.ocr !== "false";
-      const uploaded: Array<{ pageIndex: number; filename: string }> = [];
+      const uploaded: OcrPage[] = [];
 
       const rejected = await enqueueExamUpload(exam.id, async (): Promise<boolean> => {
         // 累计容量校验：只限单批文件数挡不住分多次上传堆出第 11 页，
@@ -319,10 +328,13 @@ export function examAnswerKeyRoutes(): Router {
         // 落盘循环必须与入库同处一个 try：转换（compressImage）抛错时本轮已写下的文件
         // 还没有任何 DB 记录引用，若只兜入库失败就会留下「无记录占文件名」的孤儿，
         // 后续同名页会被扩展名探测顺序遮蔽（PR 审查 P2）。
-        const planned: Array<{ pageIndex: number; diskFilename: string; relPath: string }> = [];
+        const planned: Array<{ pageIndex: number; diskFilename: string; relPath: string; previewFilename: string | null }> = [];
         const discardPlannedFiles = (): void => {
           for (const page of planned) {
-            try { unlinkSync(path.join(dir, page.diskFilename)); } catch {}
+            for (const name of [page.diskFilename, page.previewFilename]) {
+              if (!name) continue;
+              try { unlinkSync(path.join(dir, name)); } catch {}
+            }
           }
           planned.length = 0;
         };
@@ -331,15 +343,21 @@ export function examAnswerKeyRoutes(): Router {
           for (const { file, originalname } of valid) {
             const pageIndex = takeIndex();
             const stored = await storeAnswerKeyPageFile(file.path, originalname, dir, pageIndex);
-            planned.push({ pageIndex, diskFilename: stored.diskFilename, relPath: stored.relPath });
+            planned.push({
+              pageIndex,
+              diskFilename: stored.diskFilename,
+              relPath: stored.relPath,
+              previewFilename: stored.previewFilename,
+            });
           }
 
           await db.transaction(async (tx) => {
             for (const page of planned) {
-              await tx.run(
+              const result = await tx.run(
                 "INSERT INTO exam_answer_key_pages (exam_id, page_index, filename, stored_path) VALUES (?, ?, ?, ?)",
                 exam.id, page.pageIndex, page.diskFilename, page.relPath
               );
+              uploaded.push({ id: result.lastInsertRowid, pageIndex: page.pageIndex, filename: page.diskFilename });
             }
           });
         } catch (err) {
@@ -352,35 +370,15 @@ export function examAnswerKeyRoutes(): Router {
         for (const page of planned) {
           purgeAnswerKeyPageSiblings(exam.id, page.pageIndex, page.diskFilename);
         }
-        uploaded.push(...planned.map((page) => ({ pageIndex: page.pageIndex, filename: page.diskFilename })));
         return false;
       });
       if (rejected) return;
-
-      // OCR 串行：tesseract 每页起一个 WASM worker，并发会瞬间吃满内存
-      const ocrResults: Array<{ pageIndex: number; text?: string; drafts?: Array<{ questionNumber: number; answerText: string }>; recognized?: boolean; error?: string }> = [];
-      if (runOcr) {
-        for (const page of uploaded) {
-          const resolved = resolveAnswerKeyPageFile(exam.id, page.pageIndex, page.filename);
-          if (!resolved) { ocrResults.push({ pageIndex: page.pageIndex, error: "文件不存在" }); continue; }
-          try {
-            const text = await ocrAnswerKeyFile(resolved.filePath);
-            ocrResults.push({ pageIndex: page.pageIndex, ...draftPayload(text) });
-          } catch (err: any) {
-            ocrResults.push({ pageIndex: page.pageIndex, recognized: false, drafts: [], error: err.message || "OCR 失败" });
-          }
-        }
-      }
-
-      res.json({
-        success: true,
-        pages: uploaded,
-        count: uploaded.length,
-        ocr: runOcr ? ocrResults : null,
-        answerPages: await listAnswerKeyPages(exam.id, db),
-        ...(failed.length > 0 ? { failed } : {}),
-      });
+      res.locals.answerUpload = { examId: exam.id, uploaded, failed, runOcr } satisfies AnswerUpload;
     } catch (err: any) {
+      if (err instanceof PaperInputError) {
+        res.status(err.status).json({ code: err.code, message: err.message });
+        return;
+      }
       console.error("[answer-key] upload failed:", err);
       res.status(500).json({ message: err.message || "答案上传失败" });
     } finally {
@@ -388,7 +386,43 @@ export function examAnswerKeyRoutes(): Router {
       for (const file of staged) {
         try { unlinkSync(file.path); } catch {}
       }
+
     }
+  });
+
+  router.post("/api/exams/:examId/answer-key/pages", async (req, res, next) => {
+    await storeUpload(req, res, next);
+    const batch: AnswerUpload | undefined = res.locals.answerUpload;
+    if (!batch || requestDisconnected(req, res)) return;
+    const { examId, uploaded, failed, runOcr } = batch;
+    const results = new Map<number, AnswerRecognition & { error?: string }>();
+    if (runOcr) {
+      for (const page of uploaded) {
+        if (requestDisconnected(req, res)) return;
+        try {
+          results.set(page.id, await recognizeAnswerPage(examId, page, req.user?.id));
+        } catch (error) {
+          results.set(page.id, failedRecognition(error));
+        }
+      }
+    }
+    await withAnswerCardDataMutationLock(async () => {
+      if (requestDisconnected(req, res)) return;
+      const db = getMysqlDb();
+      const answerPages = await listAnswerKeyPages(examId, db);
+      const currentIds = runOcr ? new Set((await db.all<{ id: number }>(
+        "SELECT id FROM exam_answer_key_pages WHERE exam_id = ?", examId
+      )).map(row => row.id)) : null;
+      res.json({
+        success: true,
+        pages: uploaded.map(({ pageIndex, filename }) => ({ pageIndex, filename })),
+        count: uploaded.length,
+        ocr: runOcr ? uploaded.map(({ id, pageIndex }) => ({
+          pageIndex, ...(currentIds?.has(id) ? results.get(id) : failedRecognition(changedOcrPage())),
+        })) : null,
+        answerPages, ...(failed.length ? { failed } : {}),
+      });
+    });
   });
 
   // POST /api/exams/:examId/answer-key/pages/:pageIndex/ocr — 对已上传页重新识别（草稿，不落库）
@@ -399,19 +433,25 @@ export function examAnswerKeyRoutes(): Router {
       const pageIndex = normalizePageIndex(req.params.pageIndex, MAX_ANSWER_KEY_PAGES);
       if (pageIndex === null) { res.status(400).json({ message: "无效的页码" }); return; }
 
-      const filename = await loadAnswerKeyPageFilename(examId, pageIndex);
-      if (!filename) { res.status(404).json({ message: "答案页不存在" }); return; }
-      const resolved = resolveAnswerKeyPageFile(examId, pageIndex, filename);
-      if (!resolved) { res.status(404).json({ message: "答案页不存在" }); return; }
-      const text = await ocrAnswerKeyFile(resolved.filePath);
-      res.json({ pageIndex, ...draftPayload(text) });
+      const page = await loadOcrPage(examId, pageIndex);
+      if (!page) { res.status(404).json({ message: "答案页不存在" }); return; }
+      const result = await recognizeAnswerPage(examId, page, req.user?.id);
+      await withAnswerCardDataMutationLock(async () => {
+        if ((await loadOcrPage(examId, pageIndex))?.id !== page.id) throw changedOcrPage();
+        res.json({ pageIndex, ...result });
+      });
     } catch (err: any) {
+      if (err instanceof PaperInputError) {
+        res.status(err.status).json({ pageIndex: Number(req.params.pageIndex), ...failedRecognition(err), code: err.code, message: err.message });
+        return;
+      }
       console.error("[answer-key] ocr failed:", err);
       res.status(500).json({ message: err.message || "OCR 识别失败" });
     }
   });
 
-  // GET /api/exams/:examId/answer-key/pages/:pageIndex/image — 答案页图片（教师核对用，学生不可访问）
+  // GET /api/exams/:examId/answer-key/pages/:pageIndex/image — 答案页图片（仅教师核对；
+  // 学生侧读取另有 /api/scores/me/exams/:examId/paper/answer-file/:pageIndex，受 answer_key_mode 门）
   router.get("/api/exams/:examId/answer-key/pages/:pageIndex/image", requireExamAccess, async (req: Request, res: Response) => {
     try {
       if (invalidExamId(res, req.params.examId)) return;
@@ -420,7 +460,7 @@ export function examAnswerKeyRoutes(): Router {
       const examId = Number(req.params.examId);
       const filename = await loadAnswerKeyPageFilename(examId, pageIndex);
       if (!filename) { res.status(404).json({ message: "答案页不存在" }); return; }
-      const resolved = resolveAnswerKeyPageFile(examId, pageIndex, filename);
+      const resolved = resolveAnswerKeyPreviewFile(examId, pageIndex, filename);
       if (!resolved) { res.status(404).json({ message: "答案页不存在" }); return; }
       res.contentType(resolved.mimeType);
       res.sendFile(resolved.filePath);
@@ -431,7 +471,7 @@ export function examAnswerKeyRoutes(): Router {
   });
 
   // DELETE /api/exams/:examId/answer-key/pages/:pageIndex — 删除答案页（同页所有扩展名残留一并清理）
-  router.delete("/api/exams/:examId/answer-key/pages/:pageIndex", requireExamAccess, async (req: Request, res: Response) => {
+  router.delete("/api/exams/:examId/answer-key/pages/:pageIndex", answerCardDataOperation(refreshAuthenticatedUser, recheckWritePermission(PERMISSIONS.EXAM_WRITE), requireExamAccess, async (req: Request, res: Response) => {
     try {
       if (invalidExamId(res, req.params.examId)) return;
       const examId = Number(req.params.examId);
@@ -445,12 +485,7 @@ export function examAnswerKeyRoutes(): Router {
       ) as { filename: string } | undefined;
       if (!row) { res.status(404).json({ message: "答案页不存在" }); return; }
 
-      const dir = answerKeyDir(examId);
-      const baseName = answerKeyBaseName(pageIndex);
-      for (const ext of ANSWER_KEY_EXTENSIONS) {
-        const filePath = path.join(dir, `${baseName}${ext}`);
-        if (existsSync(filePath)) { try { unlinkSync(filePath); } catch {} }
-      }
+      discardAnswerKeyPageFiles(examId, pageIndex);
       await db.run("DELETE FROM exam_answer_key_pages WHERE exam_id = ? AND page_index = ?", examId, pageIndex);
       // 注意：exam_answer_keys.page_index 存的是「原卷页码」（card 级资产，见答案配置面板），
       // 与这里删除的「答案扫描页码」是两套坐标系，不能按同一数字联动清空。
@@ -459,7 +494,7 @@ export function examAnswerKeyRoutes(): Router {
       console.error("[answer-key] delete page failed:", err);
       res.status(500).json({ message: err.message || "答案页删除失败" });
     }
-  });
+  }));
 
   return router;
 }
