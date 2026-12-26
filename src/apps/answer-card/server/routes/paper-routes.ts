@@ -44,6 +44,7 @@ import {
   KnowledgePointRepository,
   KnowledgePointValidationError,
   KnowledgePointVersionConflictError,
+  MAX_QUESTION_NUMBER,
   normalizeKnowledgePointInputs,
 } from "../../../../server/repositories/KnowledgePointRepository";
 import type { Request, Response } from "express";
@@ -52,7 +53,8 @@ import { fetchLlmClient } from "../llm-client";
 import { getKnowledgePointProvider } from "../paper-ai-provider";
 import { finalizeAiRun } from "../../../../server/services/aiTelemetry";
 // 安全（R11）：AI 计费与并发配额（占位与判定原子完成）；安全（R25）：对外错误摘要脱敏
-import { AiQuotaError, reserveAiCall } from "../../../../server/services/aiQuota";
+import { AiQuotaError, checkAiBatchBudget, reserveAiCall } from "../../../../server/services/aiQuota";
+import { AI_ACTIVE_RUN_STALE_MS } from "../../../../shared/aiQuotaLimits";
 import { sanitizeOpsMessage } from "../../../../server/lib/opsErrorMessage";
 import { buildKnowledgePointContext } from "../objective-context";
 import {
@@ -97,7 +99,7 @@ export function normalizeAnalyzedKnowledgePoints(
     const qn = typeof rawQn === "number"
       ? rawQn
       : (typeof rawQn === "string" && rawQn.trim() !== "" ? Number(rawQn.trim()) : NaN);
-    if (!Number.isFinite(qn) || qn <= 0 || qn > 100_000) continue;
+    if (!Number.isFinite(qn) || qn <= 0 || qn > MAX_QUESTION_NUMBER) continue;
 
     const rawPts = Array.isArray(item.points) ? item.points : [];
     const cleaned = rawPts
@@ -641,6 +643,8 @@ export function paperRoutes(): Router {
 
       const subjectRow = await db.get<{ subject_label?: string | null }>("SELECT subject_label FROM answer_cards WHERE id = ?", cardId);
       const subject = subjectRow?.subject_label || "";
+      // Reserve five seconds for settlement before the shared in-flight slot can expire.
+      const batch = { deadline: Date.now() + Math.min(300_000, AI_ACTIVE_RUN_STALE_MS) - 5_000 };
       if (fullRange) {
         runId = await reserveAiCall(db, req.user?.id ?? null, {
           feature: "knowledge_points",
@@ -659,9 +663,7 @@ export function paperRoutes(): Router {
         providerInput = { mode: "text", paperText: providerInput.paperText };
       }
 
-      const contextNumbers = fullRange
-        ? Array.from(new Set([...context.objectiveQuestions, ...context.subjectiveQuestions].map((item) => item.questionNumber)))
-        : Array.from(scopedQuestionText.keys());
+      const contextNumbers = fullRange ? requestedQuestions : Array.from(scopedQuestionText.keys());
       const contextGroups: number[][] = [];
       if (contextNumbers.length === 0) contextGroups.push([]);
       else if (fullRange) {
@@ -683,6 +685,9 @@ export function paperRoutes(): Router {
         }
         if (group.length > 0) contextGroups.push(group);
       }
+      if (contextGroups.length > 25) {
+        throw new PaperInputError("QUESTION_RANGE_TOO_LARGE", "一次最多分析 25 批题目，请缩小题目范围。", 422);
+      }
       const modelResults: Array<{ questionNumber: number; question_number: number; points: string[] }> = [];
       const allowedByContext = contextNumbers.length > 0;
       if (runId === null) {
@@ -694,6 +699,7 @@ export function paperRoutes(): Router {
       }
 
       for (let index = 0; index < contextGroups.length; index++) {
+        if (index > 0) await checkAiBatchBudget(db, req.user?.id);
         const questionNumbers = contextGroups[index];
         const questionContext = contextForQuestions(context, questionNumbers);
         const answerCardJson = questionContext.objectiveQuestions.length || questionContext.subjectiveQuestions.length
@@ -728,7 +734,7 @@ export function paperRoutes(): Router {
             extraNotes: notes,
             answerCardJson,
           }),
-        }, 180_000, { runId, provider: "llmclient", model: provider.model ?? null, stage: "knowledge_points" });
+        }, 180_000, { runId, batch, provider: "llmclient", model: provider.model ?? null, stage: "knowledge_points" });
         const allowedQuestions = allowedByContext ? new Set(questionNumbers) : null;
         const analyzed = await readKnowledgePointResponse(resp, allowedQuestions);
         modelResults.push(...analyzed);
@@ -759,8 +765,14 @@ export function paperRoutes(): Router {
         return;
       }
       if (err instanceof AiQuotaError) {
+        await finalizeAiRun(runId, { success: false, errorCode: err.code });
         res.setHeader("Retry-After", String(err.retryAfterSeconds));
         res.status(429).json({ error: err.code, message: err.message, retryAfterSeconds: err.retryAfterSeconds });
+        return;
+      }
+      if (err instanceof Error && err.name === "AbortError") {
+        await finalizeAiRun(runId, { success: false, errorCode: "TIMEOUT" });
+        res.status(504).json({ error: "TIMEOUT", message: "分析超时，请缩小题目范围后重试。" });
         return;
       }
       console.error("[knowledge-points] analyze failed:", err);

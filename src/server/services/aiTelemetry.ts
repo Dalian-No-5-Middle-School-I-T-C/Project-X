@@ -12,7 +12,7 @@
  * 安全约束：
  *   - 绝不保存 API Key / 完整提示词 / 学生姓名 / 完整回答，仅记录 feature、model、
  *     stage、success、latency、tokens(若可得)、error_code 等聚合字段。
- *   - 所有写入均包 try/catch，埋点失败绝不影响业务 AI 调用。
+ *   - 普通观测失败不影响业务；配额占位和分批计费失败时必须停止后续调用。
  */
 
 import { getMysqlDb } from "../db";
@@ -91,6 +91,19 @@ export async function recordAiRun(input: AiRunInput, db: DbAdapter = getMysqlDb(
     console.warn("[aiTelemetry] recordAiRun failed:", (err as Error)?.message);
     return null;
   }
+}
+
+/** 每批用量先入账，仍保留在途占位。写入失败时不可继续发起付费请求。 */
+export async function addAiRunUsage(runId: number, tokensIn: number, tokensOut: number): Promise<void> {
+  if (!Number.isSafeInteger(tokensIn) || !Number.isSafeInteger(tokensOut) || tokensIn < 0 || tokensOut < 0) {
+    throw new Error("Invalid AI batch usage");
+  }
+  const result = await getMysqlDb().run(
+    `UPDATE ai_analysis_runs SET tokens_in = COALESCE(tokens_in, 0) + ?,
+      tokens_out = COALESCE(tokens_out, 0) + ? WHERE id = ? AND success IS NULL`,
+    tokensIn, tokensOut, runId
+  );
+  if (result.changes !== 1) throw new Error("AI batch reservation unavailable");
 }
 
 /** 逻辑任务层：运行结束后回填成功/延迟/错误码（失败不影响业务）。 */

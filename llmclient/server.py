@@ -265,6 +265,9 @@ def knowledge_points(
     files = request.get("files", [])
     paper_text = request.get("paperText", "")
     answer_card_json = clip_answer_card_json(request.get("answerCardJson") or "")
+    timeout_seconds = request.get("providerTimeoutSeconds")
+    if not isinstance(timeout_seconds, int) or isinstance(timeout_seconds, bool):
+        timeout_seconds = None
     provider_override = request.get("providerOverride")
     if request.get("providerId") is None:
         raise HTTPException(status_code=400, detail="providerId required")
@@ -280,6 +283,7 @@ def knowledge_points(
                 extra_notes=extra_notes,
                 answer_card_json=answer_card_json,
                 provider_override=provider_override,
+                timeout_seconds=timeout_seconds,
             )
             return result
         except PdfRenderTimeoutError as exc:
@@ -310,6 +314,7 @@ def knowledge_points(
             extra_notes=extra_notes,
             answer_card_json=answer_card_json,
             provider_override=provider_override,
+            timeout_seconds=timeout_seconds,
         )
         return result
     except Exception as exc:

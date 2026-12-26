@@ -1,11 +1,20 @@
 import { PaperInputError } from "./paper-docx";
 import type { KnowledgePointContext } from "./objective-context";
+import { MAX_QUESTION_NUMBER } from "../../../server/repositories/KnowledgePointRepository";
 
 export type QuestionNumber = number;
+const MAX_SELECTED_QUESTIONS = 1000;
+
+function checkCount(count: number): void {
+  if (count > MAX_SELECTED_QUESTIONS) {
+    throw new PaperInputError("QUESTION_RANGE_TOO_LARGE", "一次最多选择 1000 道题。", 422);
+  }
+}
 
 function numeric(value: string): number | null {
+  if (!/^\d+(?:\.\d+)?$/.test(value)) return null;
   const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  return parsed > 0 && parsed <= MAX_QUESTION_NUMBER ? parsed : null;
 }
 
 /**
@@ -21,6 +30,10 @@ export function parseQuestionRange(
     .map((item) => item.questionNumber);
   const candidates = Array.from(new Set(all)).sort((a, b) => a - b);
   if (!raw || raw === "全部" || raw.toLowerCase() === "all") {
+    checkCount(candidates.length);
+    if (candidates.some(number => !(number > 0 && number <= MAX_QUESTION_NUMBER))) {
+      throw new PaperInputError("QUESTION_RANGE_UNCLEAR", "答题卡包含无效题号，请检查后重试。", 422);
+    }
     const ambiguous = candidates.filter((number) =>
       context.objectiveQuestions.some((item) => item.questionNumber === number)
       && context.subjectiveQuestions.some((item) => item.questionNumber === number));
@@ -30,17 +43,23 @@ export function parseQuestionRange(
     return candidates;
   }
 
+  if (raw.length > 32_000) throw new PaperInputError("QUESTION_RANGE_TOO_LARGE", "题目范围过长，请缩小范围。", 422);
   const normalized = raw
     .replace(/[第题]/g, "")
     .replace(/[，、；;]/g, ",")
     .replace(/[—–－~～到至]/g, "-")
     .replace(/\s+/g, "");
   const tokens = normalized.split(",").filter(Boolean);
+  checkCount(tokens.length);
   if (tokens.length === 0) {
     throw new PaperInputError("QUESTION_RANGE_UNCLEAR", "请输入明确的题号，例如“1-5、7、13.1”。", 422);
   }
 
-  const selected: number[] = [];
+  const selected = new Set<number>();
+  const select = (number: number) => {
+    selected.add(number);
+    checkCount(selected.size);
+  };
   for (const token of tokens) {
     const range = token.match(/^(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)$/);
     if (range) {
@@ -50,15 +69,17 @@ export function parseQuestionRange(
         throw new PaperInputError("QUESTION_RANGE_UNCLEAR", `题目范围“${token}”不是有效的闭区间。`, 422);
       }
       if (candidates.length > 0) {
-        selected.push(...candidates.filter((number) => number >= start && number <= end));
+        for (const number of candidates) {
+          if (number > end) break;
+          if (number >= start) select(number);
+        }
       } else {
         if (start % 1 !== 0 || end % 1 !== 0) {
           throw new PaperInputError("QUESTION_RANGE_UNCLEAR", `小数题号范围“${token}”必须对应答题卡中已有的明确题号。`, 422);
         }
-        if (end - start > 999) {
-          throw new PaperInputError("QUESTION_RANGE_TOO_LARGE", "一次最多选择 1000 道题。", 422);
-        }
-        for (let n = start; n <= end; n++) selected.push(n);
+        const count = end - start + 1;
+        checkCount(count);
+        for (let offset = 0; offset < count; offset++) select(start + offset);
       }
       continue;
     }
@@ -67,10 +88,10 @@ export function parseQuestionRange(
       const shown = candidates.length ? `可选题号：${candidates.join("、")}` : "请使用数字题号";
       throw new PaperInputError("QUESTION_RANGE_UNCLEAR", `无法识别题目范围“${raw}”。${shown}`, 422);
     }
-    selected.push(one);
+    select(one);
   }
 
-  const unique = Array.from(new Set(selected)).sort((a, b) => a - b);
+  const unique = Array.from(selected).sort((a, b) => a - b);
   if (candidates.length > 0) {
     const unknown = unique.filter((number) => !candidates.includes(number));
     if (unknown.length > 0) {

@@ -59,14 +59,21 @@ function errorMessage(code: string | null) {
   return "讲解暂时不可用，可继续复习并稍后重试";
 }
 
-/** Called by read/admission paths so persisted jobs recover after a process interruption. */
-export async function cleanMistakeJobs(db: DbAdapter = getMysqlDb()): Promise<void> {
+/** Cleanup writes must share the admission lock with inserts, including on MariaDB polling paths. */
+async function cleanMistakeJobsInAdmission(db: DbAdapter): Promise<void> {
   const now = Date.now();
   await db.run(`UPDATE ai_analysis_runs SET success = 0, error_code = 'INTERRUPTED'
     WHERE success IS NULL AND id IN (SELECT run_id FROM student_mistake_explanations WHERE status = 'running' AND deadline_at_ms < ?)`, now);
   await db.run(`UPDATE student_mistake_explanations SET status = 'failed', cache_key = NULL,
     error_code = 'INTERRUPTED', result_json = NULL, completed_at_ms = ? WHERE status = 'running' AND deadline_at_ms < ?`, now, now);
   await db.run("DELETE FROM student_mistake_explanations WHERE expires_at_ms < ? AND status <> 'running'", now);
+}
+
+export async function cleanMistakeJobs(db: DbAdapter = getMysqlDb()): Promise<void> {
+  const now = Date.now();
+  const expired = await db.get(`SELECT 1 FROM student_mistake_explanations
+    WHERE (status = 'running' AND deadline_at_ms < ?) OR (status <> 'running' AND expires_at_ms < ?) LIMIT 1`, now, now);
+  if (expired) await runInAiAdmission(db, cleanMistakeJobsInAdmission);
 }
 
 async function failJob(jobId: string, runId: number | null, code: string, db = getMysqlDb()) {
@@ -151,7 +158,7 @@ export async function requestMistakeJob(studentId: number, itemKey: string, expe
   const provider = await resolveMistakeProvider(current, db);
   const cacheKey = cacheIdentity(studentId, itemKey, current.version, provider);
   const admitted = await runInAiAdmission(db, async tx => {
-    await cleanMistakeJobs(tx);
+    await cleanMistakeJobsInAdmission(tx);
     const cached = await tx.get<MistakeJobRow>("SELECT * FROM student_mistake_explanations WHERE cache_key = ?", cacheKey);
     if (cached && Number(cached.expires_at_ms) > Date.now()) return { row: cached, created: false };
     if (cached) await tx.run("UPDATE student_mistake_explanations SET cache_key = NULL WHERE job_id = ?", cached.job_id);

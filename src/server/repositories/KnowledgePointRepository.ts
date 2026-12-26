@@ -38,7 +38,7 @@ export class KnowledgePointValidationError extends Error {
 }
 
 const MAX_KNOWLEDGE_POINTS_PER_CARD = 2000;
-const MAX_QUESTION_NUMBER = 100_000;
+export const MAX_QUESTION_NUMBER = 100_000;
 const MAX_POINT_TEXT_LENGTH = 50;
 const MAX_CATEGORY_LENGTH = 50;
 const MAX_INT32 = 2_147_483_647;

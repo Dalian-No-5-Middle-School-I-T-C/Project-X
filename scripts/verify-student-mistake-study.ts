@@ -121,6 +121,12 @@ try {
   check(jobs.every(job => job.status === 202) && new Set(jobs.map(job => job.body.jobId)).size === 1, "Concurrent clicks share one asynchronous job");
   for (let i = 0; i < 80 && !releaseModel; i++) await pause(25);
   check(calls.length === 1, "Concurrent requests consume exactly one model call");
+  const sharedId = jobs[0].body.jobId;
+  const concurrentReads = await Promise.all(Array.from({ length: 6 }, (_, i) => i % 2
+    ? request(`${studyUrl()}/explanation/${sharedId}`)
+    : request(`${studyUrl()}/explanation`, 1, "POST", { version: item.version })));
+  check(concurrentReads.every(r => r.status === 202 && r.body.jobId === sharedId) && calls.length === 1,
+    "Polling during concurrent admission keeps the same running job and one model call");
   holdModel = false;
   releaseModel?.(); releaseModel = null;
   const poll = async (jobId: string, key = item.itemKey) => {
@@ -194,9 +200,9 @@ try {
   const retryRow = await db.get<{ run_id: number }>("SELECT run_id FROM student_mistake_explanations WHERE job_id = ?", retry.body.jobId);
   await db.run("UPDATE ai_analysis_runs SET success = NULL WHERE id = ?", retryRow!.run_id);
   await db.run("UPDATE student_mistake_explanations SET status = 'running', deadline_at_ms = ? WHERE job_id = ?", Date.now() - 1000, retry.body.jobId);
-  const interrupted = await request(`${studyUrl()}/explanation/${retry.body.jobId}`);
+  const interrupted = await Promise.all(Array.from({ length: 4 }, () => request(`${studyUrl()}/explanation/${retry.body.jobId}`)));
   const interruptedRun = await db.get<{ success: number }>("SELECT success FROM ai_analysis_runs WHERE id = ?", retryRow!.run_id);
-  check(interrupted.body.status === "failed" && interrupted.body.error.code === "INTERRUPTED" && Number(interruptedRun?.success) === 0,
+  check(interrupted.every(r => r.status === 200 && r.body.status === "failed" && r.body.error.code === "INTERRUPTED") && Number(interruptedRun?.success) === 0,
     "Persisted expired tasks recover after interruption and release their quota");
   const recovered = await request(`${studyUrl()}/explanation`, 1, "POST", { version: item.version });
   check((await poll(recovered.body.jobId)).body.status === "completed", "An interrupted task can be explicitly restarted");

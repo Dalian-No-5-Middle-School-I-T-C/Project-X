@@ -32,6 +32,7 @@ def paper_provider_credentials(
 def request_gemini_json(
     model: ModelConfig, api_key: str, prompt: str, text: str,
     files: list[dict[str, str]], base_url: str | None = None,
+    timeout_seconds: int | None = None,
 ) -> tuple[str, Usage | None]:
     from google import genai
     from google.genai import types
@@ -39,7 +40,8 @@ def request_gemini_json(
     parts = [types.Part.from_text(text=text)]
     parts.extend(types.Part.from_bytes(data=base64.b64decode(file["base64"]), mime_type=file["mimeType"])
                  for file in files)
-    http_options = types.HttpOptions(base_url=base_url, timeout=PROVIDER_TIMEOUT_SECONDS * 1000)
+    timeout = max(5, min(PROVIDER_TIMEOUT_SECONDS, timeout_seconds or PROVIDER_TIMEOUT_SECONDS))
+    http_options = types.HttpOptions(base_url=base_url, timeout=timeout * 1000)
     with genai.Client(api_key=api_key, http_options=http_options) as client:
         response = client.models.generate_content(
             model=model.id,
@@ -55,7 +57,7 @@ def uses_max_completion_tokens(model_id: str) -> bool:
 
 def request_openai_json(
     model: ModelConfig, api_key: str, base_url: str | None, prompt: str, text: str,
-    files: list[dict[str, str]], max_tokens: int,
+    files: list[dict[str, str]], max_tokens: int, timeout_seconds: int | None = None,
 ) -> tuple[str, Usage | None]:
     content: str | list[dict[str, Any]] = text
     if files:
@@ -66,7 +68,8 @@ def request_openai_json(
 
     # GPT-5 and o1/o3/o4 Chat Completions use max_completion_tokens. Other compatible APIs use max_tokens.
     limit = "max_completion_tokens" if uses_max_completion_tokens(model.id) else "max_tokens"
-    with OpenAI(api_key=api_key, base_url=base_url, timeout=PROVIDER_TIMEOUT_SECONDS, max_retries=0) as client:
+    timeout = max(5, min(PROVIDER_TIMEOUT_SECONDS, timeout_seconds or PROVIDER_TIMEOUT_SECONDS))
+    with OpenAI(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=0) as client:
         response = client.chat.completions.create(
             model=model.id,
             messages=[{"role": "system", "content": prompt}, {"role": "user", "content": content}],

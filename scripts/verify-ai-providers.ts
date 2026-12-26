@@ -8,6 +8,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createServer, type Server } from "node:http";
+import { mock } from "node:test";
 
 const originalCwd = process.cwd();
 const directory = mkdtempSync(path.join(tmpdir(), "projectx-ai-providers-"));
@@ -40,10 +41,17 @@ process.env.ANSWER_CARD_DATA_DIR = path.join(directory, "data");
 process.env.PROJECTX_ENFORCE_AUTH = "1";
 process.env.LLMCLIENT_AUTOSTART = "false";
 process.env.LLMCLIENT_INTERNAL_API_KEY = "isolated-sidecar-key";
+process.env.PROJECTX_AI_MAX_TOKENS_PER_DAY = "710";
+process.env.PROJECTX_AI_ACTIVE_RUN_STALE_MS = "300000";
+process.env.PROJECTX_AI_MAX_ACTIVE_JOBS_PER_USER = "1";
 
 type Call = { model?: string; examId?: number; groupId?: number; callerRole?: string; studentId?: number;
   providerOverride?: { provider_type: string; api_key: string } };
 const calls: Call[] = [];
+const batches: number[][] = [];
+let failSecondBatch = false;
+let inspectReservation: (() => Promise<void>) | undefined;
+let firstBatchReceived: (() => void) | undefined;
 const report = { overallJudgement: "fixture", distributionInsight: "", weakPoints: [], reviewRisks: [],
   teachingSuggestions: [], nextActions: [], questionActions: [], caveats: [] };
 const sidecar = createServer(async (req, res) => {
@@ -54,10 +62,26 @@ const sidecar = createServer(async (req, res) => {
       models: [{ id: "builtin-gemini", provider: "gemini", label: "Built-in", available: true }] }));
     return;
   }
-  assert.equal(req.url, "/analysis/run");
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
-  const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Call;
+  const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Call & { questionRange: string };
+  if (req.url === "/analysis/knowledge-points") {
+    const numbers = body.questionRange.split(",").map(Number);
+    batches.push(numbers);
+    const second = numbers[0] === 41;
+    if (second) await inspectReservation?.();
+    else firstBatchReceived?.();
+    if (second && failSecondBatch) {
+      res.writeHead(503).end("{}");
+      return;
+    }
+    res.end(JSON.stringify({
+      knowledgePoints: numbers.map(questionNumber => ({ questionNumber, points: ["fixture"] })),
+      usage: second ? { tokensIn: 200, tokensOut: 30 } : { tokensIn: 100, tokensOut: 20 },
+    }));
+    return;
+  }
+  assert.equal(req.url, "/analysis/run");
   calls.push(body);
   res.end(JSON.stringify({ model: body.model ?? "builtin-gemini", generatedAt: new Date().toISOString(),
     report, toolCalls: [] }));
@@ -220,6 +244,74 @@ try {
     (await request(groupUrl, teacherToken)).status === 403 &&
     (await request(examUrl, teacherToken)).status === 403, "Revoked exam scope blocks the creator from polling and restoring old reports");
   check(calls.length === callsBefore, "All access denials stay local and disclose no data to the model");
+
+  const { parseQuestionRange } = await import("../src/apps/answer-card/server/knowledge-point-scope");
+  const empty = { objectiveQuestions: [], subjectiveQuestions: [] };
+  assert.deepEqual(parseQuestionRange("1-3、2、13.1、100000", empty), [1, 2, 3, 13.1, 100000]);
+  const numbered = (numbers: number[]) => ({
+    objectiveQuestions: numbers.map(questionNumber => ({ questionNumber, mode: "single", optionCount: 4 })),
+    subjectiveQuestions: [],
+  });
+  assert.deepEqual(parseQuestionRange("1-13.1", numbered([1, 5, 13.1, 13.2])), [1, 5, 13.1]);
+  assert.throws(() => parseQuestionRange("全部", numbered([100001])), { status: 422 });
+  assert.throws(() => parseQuestionRange("all", numbered(Array.from({ length: 1001 }, (_, i) => i + 1))), { status: 422 });
+  await db.run("INSERT INTO answer_cards (id,title,subject,created_by) VALUES ('BATCH_CARD','Batch fixture','math',?)", admin.id);
+  const pointsUrl = "/api/cards/BATCH_CARD/knowledge-points";
+  const analyze = (body: unknown) => request(`${pointsUrl}/analyze`, adminToken, "POST", body);
+  for (const questionRange of ["9007199254740992-9007199254740992", "100001", "99999-100001", "1-600,601-1001"]) {
+    check((await analyze({ questionRange })).status === 422, `Empty card rejects invalid or excessive range ${questionRange}`);
+  }
+  const { version } = (await request(pointsUrl, adminToken)).body;
+  const tooManyBatches = await analyze({ version, questionRange: "1-51",
+    confirmedQuestionText: Object.fromEntries(Array.from({ length: 51 }, (_, i) => [i + 1, "x".repeat(10_000)])) });
+  check(tooManyBatches.status === 422 && tooManyBatches.body.error === "QUESTION_RANGE_TOO_LARGE" && batches.length === 0,
+    "Long question text exceeding the batch cap is rejected before any model request");
+  const analyzeBatches = () => analyze({ version, questionRange: "1-41",
+    confirmedQuestionText: Object.fromEntries(Array.from({ length: 41 }, (_, i) => [i + 1, `Question ${i + 1}`])) });
+  const { readAiQuotaSnapshot } = await import("../src/server/services/aiQuota");
+  const ledger = () => db.all<{ tokens_in: number; tokens_out: number; success: number | null }>(
+    "SELECT tokens_in, tokens_out, success FROM ai_analysis_runs WHERE user_id = ? AND feature = 'knowledge_points' ORDER BY id", admin.id);
+  inspectReservation = async () => {
+    const active = (await ledger()).filter(row => row.success === null);
+    assert.equal(active.length, 1);
+    assert.equal(active[0].tokens_in, 100);
+    assert.equal(active[0].tokens_out, 20);
+  };
+  const success = await analyzeBatches();
+  assert.equal(success.status, 200, JSON.stringify(success.body));
+  const first = await ledger();
+  check(first.length === 1 && first[0].success === 1 && first[0].tokens_in === 300 && first[0].tokens_out === 50 &&
+    batches.length === 2 && batches[0].length === 40 && batches[1][0] === 41 && success.body.knowledgePoints.length === 41 &&
+    (await readAiQuotaSnapshot(db, admin.id)).tokensLastDay === 350, "Two batches bill 350 tokens against one reservation");
+  failSecondBatch = true;
+  const failed = await analyzeBatches();
+  const second = await ledger();
+  check(failed.status === 502 && batches.length === 4 && second.length === 2 && second[1].success === 0 &&
+    second[1].tokens_in === 100 && second[1].tokens_out === 20, "A failed second batch keeps first-batch usage");
+  failSecondBatch = false;
+  // Advance only the application clock after the model accepts the first batch.
+  const now = Date.now;
+  let elapsed = 0;
+  const clock = mock.method(Date, "now", () => now() + elapsed);
+  try {
+    firstBatchReceived = () => { elapsed = 292_000; };
+    const timedOut = await analyzeBatches();
+    const afterTimeout = await ledger();
+    check(timedOut.status === 504 && batches.length === 5 && afterTimeout.length === 3 &&
+      afterTimeout[2].success === 0 && afterTimeout[2].tokens_in === 100 && afterTimeout[2].tokens_out === 20,
+    "Insufficient time for a complete second call stops before dispatch and preserves settled usage");
+  } finally {
+    firstBatchReceived = undefined;
+    clock.mock.restore();
+  }
+  const limited = await analyzeBatches();
+  const final = await ledger();
+  const quota = await readAiQuotaSnapshot(db, admin.id);
+  check(limited.status === 429 && limited.body.error === "AI_QUOTA_EXCEEDED" && batches.length === 6 &&
+    final.length === 4 && final[3].success === 0 && quota.tokensLastDay === 710 && quota.activeJobsForUser === 0,
+  "Reaching the daily limit stops before the next batch and releases the reservation");
+  check((await analyzeBatches()).status === 429 && batches.length === 6 && (await ledger()).length === 4,
+    "The next request sees all settled usage without creating another run");
   console.log(`PASS ${checks} AI provider checks (${db.dialect})`);
 } finally {
   for (const server of [appServer, sidecar]) {
