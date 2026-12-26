@@ -122,6 +122,42 @@ try {
   assert.equal(JSON.parse(admittedReceipt!.result_json!).needsReviewCount, 1, "入库的回执仍带复核计数");
   assert.equal((await db.get<{ state: string }>("SELECT state FROM scanner_submissions WHERE session_id=?", low.id))!.state, "saved", "存疑卷点名保存即入库");
   assert.equal(Number((await score("91002"))!.total_score), 5, "存疑卷照常写正式成绩");
+  const lowStudent = (await db.get<{ id: number }>("SELECT id FROM users WHERE student_number='91002'"))!;
+  await db.run(
+    `INSERT INTO scanner_submissions
+     (exam_id, session_id, group_id, student_number, student_id, state, pages_json, result_json)
+     VALUES (?, ?, ?, ?, ?, 'saved', ?, ?)`,
+    exam.id, "historical-review-receipt", "0", "90002-old", lowStudent.id,
+    JSON.stringify([{ recordId: "historical-page" }]), JSON.stringify({ needsReviewCount: 1 }),
+  );
+  const reviewDoc = await correction.studentCorrection(card, exam.id, lowStudent.id);
+  const lowCell = reviewDoc.pages[0];
+  const lowOption = lowCell.layout.elements.find((cell) =>
+    cell.type === "objective_option" && cell.questionNumber === 1 && cell.option === "A"
+  );
+  assert(lowOption, "低置信度验证卷必须包含选项 A");
+  await correction.saveStudentCorrection(card, exam.id, lowStudent.id, [{
+    sourceId: lowCell.sourceId,
+    revision: lowCell.revision,
+    selected: lowCell.selected,
+    touched: [lowOption.id],
+  }], null);
+  const confirmedReceipt = await db.get<{ result_json: string }>(
+    "SELECT result_json FROM scanner_submissions WHERE session_id = ?",
+    low.id,
+  );
+  assert.equal(JSON.parse(confirmedReceipt!.result_json).needsReviewCount, 0,
+    "Web 确认低置信度答案后同步清零保存回执的复核计数");
+  const historicalReceipt = await db.get<{ result_json: string }>(
+    "SELECT result_json FROM scanner_submissions WHERE session_id = 'historical-review-receipt'",
+  );
+  assert.equal(JSON.parse(historicalReceipt!.result_json).needsReviewCount, 1,
+    "确认当前卷时不能改写同一学生的历史原卷回执");
+  await db.run("DELETE FROM scanner_submissions WHERE session_id = 'historical-review-receipt'");
+  const { AnalysisRepository } = await import("../src/server/repositories/AnalysisRepository");
+  const scoreTable = await new AnalysisRepository().getScoreTableData(exam.id);
+  assert.equal(scoreTable.rows.find((row: any) => row.studentNumber === "91002")?.needsReview, false,
+    "确认后的成绩表需要复核标记随当前订正状态刷新");
   // 入库之后本机订正让位给成绩修改侧，不能再改出两份不一致的成绩。
   const lowDoc = await correction.sessionCorrection(card, low.id, "0", true);
   const late = await request(low.id, "groups/0/correction", { pages: edits(lowDoc).map(page => ({ ...page, touched: page.selected })) }, "PUT");

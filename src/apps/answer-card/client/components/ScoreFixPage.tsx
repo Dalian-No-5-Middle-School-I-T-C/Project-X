@@ -51,7 +51,7 @@ interface Props {
 }
 
 type FixMode = "score" | "answer" | "batch";
-type SaveState = { status: "idle" | "success" | "error"; message: string };
+type SaveState = { status: "idle" | "success" | "warning" | "error"; message: string };
 
 interface StudentScore {
   student: { id: number; name: string; studentNumber: string };
@@ -665,11 +665,16 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
     setSaving(true);
     setSaveState(EMPTY_SAVE_STATE);
     try {
-      const result = await fetchJson<{ updatedCount: number; updatedStudents: number }>(`/api/exams/${examId}/scores/batch`, {
+      const result = await fetchJson<{
+        updatedCount: number;
+        updatedStudents: number;
+        warnings?: { assignedScoreError?: string };
+      }>(`/api/exams/${examId}/scores/batch`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ studentIds: preview.studentIds, scores: preview.operations })
       });
+      const assignedScoreError = result.warnings?.assignedScoreError?.trim();
       setBatchSelectedIds([]);
       setBatchStudents({});
       setBatchDetails({});
@@ -678,8 +683,10 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
       setHits([]);
       setSearch("");
       setSaveState({
-        status: "success",
-        message: `批量保存成功：${result.updatedStudents} 名学生，${result.updatedCount} 道题已更新`
+        status: assignedScoreError ? "warning" : "success",
+        message: assignedScoreError
+          ? `原始成绩已保存：${result.updatedStudents} 名学生，${result.updatedCount} 道题已更新；但赋分成绩重算失败：${assignedScoreError}。相关赋分和分组总分可能仍是旧值，请修正后重新计算赋分。`
+          : `批量保存成功：${result.updatedStudents} 名学生，${result.updatedCount} 道题已更新`
       });
     } catch (err) {
       setSaveState({ status: "error", message: err instanceof Error ? err.message : "批量保存失败" });
@@ -734,7 +741,9 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
 
   const saveMsgClass = saveState.status === "success"
     ? "text-success-foreground"
-    : saveState.status === "error" ? "text-destructive-fg" : "text-muted-foreground";
+    : saveState.status === "warning"
+      ? "text-warning-foreground"
+      : saveState.status === "error" ? "text-destructive-fg" : "text-muted-foreground";
 
   // Mode selection screen
   if (!fixMode) {

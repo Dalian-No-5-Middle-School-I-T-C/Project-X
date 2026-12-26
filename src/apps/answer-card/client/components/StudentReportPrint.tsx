@@ -112,10 +112,19 @@ function useStudentReports(targets: StudentReportTarget[]) {
 
 function ReportDialog({ targets, onClose }: { targets: StudentReportTarget[]; onClose: () => void }) {
   const { reports, completed, loading } = useStudentReports(targets);
+  useEffect(() => {
+    if (loading || reports.length === 0) return;
+    const previous = document.body.dataset.reportPrintActive;
+    document.body.dataset.reportPrintActive = "true";
+    return () => {
+      if (previous === undefined) delete document.body.dataset.reportPrintActive;
+      else document.body.dataset.reportPrintActive = previous;
+    };
+  }, [loading, reports.length]);
   return (
     <>
       <Dialog open onOpenChange={(open) => { if (!open && !loading) onClose(); }}>
-        <DialogContent size="lg" className="report-no-print max-h-[90vh]">
+        <DialogContent size="lg" className="max-h-[90vh] print:hidden">
           <DialogHeader>
             <DialogTitle>成绩报告单预览</DialogTitle>
             <DialogDescription>
@@ -146,10 +155,17 @@ function ReportDialog({ targets, onClose }: { targets: StudentReportTarget[]; on
         </DialogContent>
       </Dialog>
 
-      {!loading && (
-        <div className="report-print hidden print:block" aria-hidden>
+      {!loading && reports.length > 0 && (
+        <div
+          className="hidden bg-white print:absolute print:left-0 print:top-0 print:block print:w-full"
+          data-report-print-visible
+          aria-hidden
+        >
           {reports.map((report) => (
-            <div className="report-print-page" key={`${report.target.examId}:${report.target.studentId}`}>
+            <div
+              className="break-after-page last:break-after-auto [print-color-adjust:exact] [-webkit-print-color-adjust:exact]"
+              key={`${report.target.examId}:${report.target.studentId}`}
+            >
               <ReportBody {...reportBodyProps(report)} />
             </div>
           ))}

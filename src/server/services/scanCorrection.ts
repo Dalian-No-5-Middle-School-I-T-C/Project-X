@@ -8,7 +8,7 @@ import { databaseTimestamp } from "../db/timestamp";
 import { buildLayout } from "../../shared/layout";
 import { canonicalRecognitionLayout, cardFingerprint, gradingVersion, layoutFingerprint, stableVersionStringify } from "../../shared/cardVersion";
 import { correctionCells, correctionState, recognizedCells, type CorrectionDocument, type CorrectionEdit, type CorrectionPage } from "../../shared/scanCorrection";
-import { computePageScopedGrade, gradeObjectiveQuestion, gradeSubjectiveRecognition } from "../../shared/grading";
+import { computePageScopedGrade, gradeObjectiveQuestion, gradeSessionStudentResults, gradeSubjectiveRecognition } from "../../shared/grading";
 import type { AnswerCard, CombinedRecognitionResult } from "../../shared/types";
 import { listScanRecordsGroupedByStudent } from "../../apps/answer-card/server/database/scan-store";
 import { groupSessionPages, validateSessionGroupStructure } from "../../apps/answer-card/server/scanner/session-results";
@@ -436,6 +436,46 @@ export async function saveStudentCorrection(card: AnswerCard, examId: number, st
       const results = await writePages(tx,document,edits,userId);
       const number = results.find(r => r.page.layout.studentArea)?.recognition.studentId?.value;
       if (number && number !== student?.student_number) throw new Error("已入库答卷的学号归属不能直接覆盖，请在异常卷处理中订正归属后保存");
+      const reviewCount = gradeSessionStudentResults(current, results.map(({ page, recognition }) => ({
+        recordId: page.sourceId,
+        pageNum: page.layout.pageNumber,
+        side: "front",
+        imagePath: page.imageUrl,
+        recognition,
+        ocrStatus: "ok",
+      }))).needsReviewCount;
+      const correctedPageIds = new Set(document.pages.map(page => page.sourceId));
+      const savedReceipts = await tx.all<{
+        exam_id: number;
+        session_id: string;
+        group_id: string;
+        pages_json: string;
+        result_json: string | null;
+      }>(
+        `SELECT exam_id, session_id, group_id, pages_json, result_json FROM scanner_submissions
+         WHERE exam_id = ? AND state = 'saved' AND result_json IS NOT NULL
+           AND (student_id = ? OR (student_id IS NULL AND student_number = ?))`,
+        examId, studentId, student?.student_number ?? "",
+      );
+      for (const receipt of savedReceipts) {
+        let ownedPages: unknown;
+        try { ownedPages = JSON.parse(receipt.pages_json); } catch { continue; }
+        if (!Array.isArray(ownedPages)) continue;
+        const ownedPageIds = ownedPages.map(page =>
+          page && typeof page === "object" && "recordId" in page ? String(page.recordId) : ""
+        );
+        if (ownedPageIds.length !== correctedPageIds.size
+          || new Set(ownedPageIds).size !== correctedPageIds.size
+          || ownedPageIds.some(pageId => !correctedPageIds.has(pageId))) continue;
+        let parsed: unknown;
+        try { parsed = JSON.parse(receipt.result_json!); } catch { continue; }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+        await tx.run(
+          "UPDATE scanner_submissions SET result_json = ? WHERE exam_id = ? AND session_id = ? AND group_id = ?",
+          JSON.stringify({ ...(parsed as Record<string, unknown>), needsReviewCount: reviewCount }),
+          receipt.exam_id, receipt.session_id, receipt.group_id,
+        );
+      }
       let changed = false;
       for (const {page,edit,recognition} of results) {
         const updates = changedScores(card,page,edit,recognition);

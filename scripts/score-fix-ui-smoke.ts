@@ -52,6 +52,7 @@ const hits = [
 ];
 const delayed = new Map<number, Promise<void>>();
 const batchRequests: Array<{ studentIds: number[]; scores: unknown[] }> = [];
+let batchWarning: string | undefined;
 
 function studentPayload(id: number) {
   const hit = hits.find((item) => item.id === id)!;
@@ -118,7 +119,10 @@ install("fetch", async (input: unknown, init?: RequestInit) => {
   }
   if (url.endsWith("/scores/batch") && method === "POST") {
     batchRequests.push(JSON.parse(String(init?.body)));
-    return jsonResponse({ ok: true, updatedCount: 1, updatedStudents: 2 });
+    return jsonResponse({
+      ok: true, updatedCount: 1, updatedStudents: 2,
+      ...(batchWarning ? { warnings: { assignedScoreError: batchWarning } } : {})
+    });
   }
   throw new Error(`Uncovered request: ${method} ${url}`);
 });
@@ -276,9 +280,27 @@ try {
   ok(JSON.stringify(batchRequests[0]?.scores) === JSON.stringify([
     { questionNumber: 1, scoreType: "objective", operation: "add", amount: 2 },
   ]), "提交操作与预览快照一致");
+  batchWarning = "赋分公式缺少必要变量";
+  await mount();
+  await searchStudents();
+  await toggleStudent(1);
+  await loadQuestions();
+  await chooseOption(document.querySelector('[aria-label="第 1 题批量操作"]')!, "送分（满分）");
+  await act(async () => { buttonByText("生成目标分预览").click(); });
+  await settle(40);
+  await act(async () => { buttonByText("提交批量修改").click(); });
+  await settle();
+  await act(async () => { buttonByText("确认提交").click(); });
+  await settle(40);
+  const degradationText = document.body.textContent ?? "";
+  ok(degradationText.includes("原始成绩已保存") && degradationText.includes("赋分公式缺少必要变量"),
+    "批量分数写入成功但赋分重算失败时，保留成功结果并显示降级警告");
+  ok(degradationText.includes("相关赋分和分组总分可能仍是旧值"),
+    "赋分降级警告明确说明仍需重新计算的影响范围");
 
   // ── 3. 合法负分存量：界面不再判为「目标分非法」 ──
   console.log("\n── 负分存量预览与后端同口径");
+  batchWarning = undefined;
   await mount();
   questionState.set(1, { score: -1, maxScore: 5, minimumScore: -5 });
   questionState.set(2, { score: -1, maxScore: 5, minimumScore: -5 });
