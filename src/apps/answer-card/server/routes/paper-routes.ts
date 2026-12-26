@@ -107,6 +107,35 @@ export function normalizeAnalyzedKnowledgePoints(
         entry.points.push(pt);
       }
     }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+async function getKnowledgePointProvider(db: ReturnType<typeof getMysqlDb>): Promise<{
+  providerId: number;
+  providerType: string;
+  model?: string;
+  providerOverride?: Record<string, string>;
+} | null> {
+  const systemProvider = await db.get<AiProviderRow>(
+    "SELECT * FROM ai_providers WHERE is_system = 1 AND is_active = 1 ORDER BY sort_order, id LIMIT 1"
+  );
+  const provider = systemProvider;
+
+  if (provider) {
+    return {
+      providerId: provider.id,
+      providerType: provider.provider_type,
+      model: firstConfiguredModel(provider.models),
+      providerOverride: {
+        provider_type: provider.provider_type,
+        base_url: provider.base_url || "",
+        // api_key 已加密存储（F-7），透传前解密
+        api_key: decryptField(provider.api_key) ?? "",
+      },
+    };
   }
   return Array.from(merged.entries())
     .sort(([a], [b]) => a - b)
@@ -539,10 +568,10 @@ export function paperRoutes(): Router {
 
       // 1. 获取系统 AI 配置
       const db = getMysqlDb();
-      const provider = await getKnowledgePointProvider(db, req.user?.id);
+      const provider = await getKnowledgePointProvider(db);
 
       if (!provider) {
-        res.status(400).json({ error: "AI_NOT_CONFIGURED", message: "未配置可用 AI 服务。请配置系统/个人 AI 服务商，或在 llmclient.env 中填写可用模型 Key" });
+        res.status(400).json({ error: "AI_NOT_CONFIGURED", message: "管理员尚未配置可用 AI 服务，请联系管理员完成全局设置" });
         return;
       }
 

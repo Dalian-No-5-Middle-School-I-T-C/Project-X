@@ -353,7 +353,7 @@ export function GlobalSettingsPage({ onBack }: Props) {
           <Button variant="primary" size="sm" onClick={() => openAiEditor()}>＋ 新增系统服务商</Button>
         </div>
         <p className="text-xs text-muted-foreground">
-          由管理员统一维护的系统级 AI 服务商，所有教师均可在分析/原卷中选用。
+          由管理员统一维护的系统级 AI 服务商，所有账号共用并可在 AI 分析/原卷分析中使用。
         </p>
 
         <div className="flex flex-col gap-2">
