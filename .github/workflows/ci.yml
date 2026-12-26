@@ -541,6 +541,9 @@ jobs:
           python llmclient/scripts/verify_direct_context.py
           python llmclient/scripts/verify_answer_key_ocr.py
 
+      - name: Single-question mistake explanation contract
+        run: python llmclient/scripts/verify_mistake_explanation.py
+
   build:
     name: Build
     runs-on: ubuntu-latest

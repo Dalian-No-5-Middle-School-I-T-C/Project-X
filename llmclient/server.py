@@ -56,9 +56,19 @@ from llmclient.config import (
     mariadb_configured,
 )
 from llmclient.providers import run_analysis
-from llmclient.schemas import AnalysisRunRequest, AnalysisRunResponse, AnswerKeyOcrRequest
+from llmclient.schemas import (
+    AnalysisRunRequest,
+    AnalysisRunResponse,
+    AnswerKeyOcrRequest,
+    MistakeExplanationRequest,
+    MistakeExplanationRunResponse,
+)
 from llmclient.pdf_to_images import PaperImageByteLimitError, PdfPageLimitError, PdfRenderError, PdfRenderTimeoutError
 from llmclient.providers_answer_key import run_answer_key_ocr
+from llmclient.providers_mistake_explanation import (
+    MistakeExplanationOutputError,
+    run_mistake_explanation,
+)
 from llmclient.providers_knowledge_points import (
     run_direct_multimodal,
     run_text_only,
@@ -199,6 +209,32 @@ def paper_analysis_model(model_id: str | None, provider_override: dict[str, str]
     if model is None:
         raise HTTPException(status_code=400, detail="Unknown paper analysis model")
     return model
+
+
+@app.post("/student/mistakes/explain", response_model=MistakeExplanationRunResponse)
+def student_mistake_explanation(
+    request: MistakeExplanationRequest,
+    _: None = Depends(require_internal_key),
+) -> dict:
+    """Explain one question; authorization and evidence filtering happen in Node."""
+    provider_override = request.providerOverride.model_dump() if request.providerOverride else None
+    model = paper_analysis_model(request.model, provider_override)
+    if not provider_override or not provider_override.get("api_key"):
+        if not env_value(model.key_env):
+            raise HTTPException(status_code=400, detail="Selected explanation model is not configured")
+
+    try:
+        return run_mistake_explanation(model, request, provider_override)
+    except MistakeExplanationOutputError as exc:
+        logger.warning("student mistake explanation rejected for model %s", model.id)
+        raise HTTPException(status_code=502, detail="Model returned an invalid explanation; try again later") from exc
+    except ValueError as exc:
+        # Evidence shape and image validation errors are actionable but contain no student material.
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        # Do not log the request body: it can contain student work and answer evidence.
+        logger.error("student mistake explanation failed for model %s (%s)", model.id, type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Explanation failed; try again later") from exc
 
 
 @app.post("/analysis/answer-key-ocr")
