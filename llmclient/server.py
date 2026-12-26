@@ -11,37 +11,19 @@ logger = logging.getLogger("llmclient")
 
 
 def clip_answer_card_json(raw: str, char_limit: int = 8000) -> str:
-    """按完整题目保持 JSON 合法地压缩答题卡客观题结构。
-
-    旧实现硬截断 [:8000]，较长答题卡会切出畸形 JSON 且后半段题号丢失；
-    这里按 objectiveQuestions 数组逐题保留，超出预算即裁掉剩余题目，
-    输出始终是合法 JSON（长卡被裁剪属于预期降级）。
-    """
+    """Validate scoped card context; callers must batch before exceeding the budget."""
     raw = (raw or "").strip()
-    if len(raw) <= char_limit:
+    if not raw:
         return raw
     try:
         data = json.loads(raw)
-    except Exception:
-        return raw[:char_limit]
-    items = data.get("objectiveQuestions")
-    if not isinstance(items, list):
-        return raw[:char_limit]
-    # 统一紧凑分隔符（默认 ", " 带空格，预算会漏算）
-    separators = (",", ":")
-    header_len = len('{"objectiveQuestions":[]}')
-    kept = []
-    used = header_len
-    for item in items:
-        item_json = json.dumps(item, ensure_ascii=False, separators=separators)
-        # 数组元素间有一个分隔逗号;首元素无
-        sep = 1 if kept else 0
-        if used + len(item_json) + sep > char_limit:
-            break
-        kept.append(item)
-        used += len(item_json) + sep
-    data["objectiveQuestions"] = kept
-    return json.dumps(data, ensure_ascii=False, separators=separators)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="answerCardJson must be valid JSON") from exc
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="answerCardJson must be an object")
+    if len(raw) > char_limit:
+        raise HTTPException(status_code=413, detail="答题卡题目结构超出单次分析长度，请按题目分批后重试。")
+    return raw
 
 from llmclient.config import (
     MODEL_CATALOG,
@@ -56,9 +38,19 @@ from llmclient.config import (
     mariadb_configured,
 )
 from llmclient.providers import run_analysis
-from llmclient.schemas import AnalysisRunRequest, AnalysisRunResponse, AnswerKeyOcrRequest
+from llmclient.schemas import (
+    AnalysisRunRequest,
+    AnalysisRunResponse,
+    AnswerKeyOcrRequest,
+    MistakeExplanationRequest,
+    MistakeExplanationRunResponse,
+)
 from llmclient.pdf_to_images import PaperImageByteLimitError, PdfPageLimitError, PdfRenderError, PdfRenderTimeoutError
 from llmclient.providers_answer_key import run_answer_key_ocr
+from llmclient.providers_mistake_explanation import (
+    MistakeExplanationOutputError,
+    run_mistake_explanation,
+)
 from llmclient.providers_knowledge_points import (
     run_direct_multimodal,
     run_text_only,
@@ -199,6 +191,32 @@ def paper_analysis_model(model_id: str | None, provider_override: dict[str, str]
     if model is None:
         raise HTTPException(status_code=400, detail="Unknown paper analysis model")
     return model
+
+
+@app.post("/student/mistakes/explain", response_model=MistakeExplanationRunResponse)
+def student_mistake_explanation(
+    request: MistakeExplanationRequest,
+    _: None = Depends(require_internal_key),
+) -> dict:
+    """Explain one question; authorization and evidence filtering happen in Node."""
+    provider_override = request.providerOverride.model_dump() if request.providerOverride else None
+    model = paper_analysis_model(request.model, provider_override)
+    if not provider_override or not provider_override.get("api_key"):
+        if not env_value(model.key_env):
+            raise HTTPException(status_code=400, detail="Selected explanation model is not configured")
+
+    try:
+        return run_mistake_explanation(model, request, provider_override)
+    except MistakeExplanationOutputError as exc:
+        logger.warning("student mistake explanation rejected for model %s", model.id)
+        raise HTTPException(status_code=502, detail="Model returned an invalid explanation; try again later") from exc
+    except ValueError as exc:
+        # Evidence shape and image validation errors are actionable but contain no student material.
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        # Do not log the request body: it can contain student work and answer evidence.
+        logger.error("student mistake explanation failed for model %s (%s)", model.id, type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Explanation failed; try again later") from exc
 
 
 @app.post("/analysis/answer-key-ocr")

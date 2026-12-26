@@ -20,6 +20,7 @@ export async function verifyPaperUploadPanel(ok: (condition: boolean, label: str
 
   let savedInfo = { pages: [{ pageIndex: 1, filename: "original.pdf" }], question_range: "第3至9题", extra_notes: "检查力学题" };
   let savedPoints = [{ question_number: 4.1, points: ["力的平衡"] }];
+  const version = "a".repeat(64);
   const writes: { path: string; body: Record<string, unknown> }[] = [];
   let analysisInput: Record<string, unknown> | undefined;
   install("fetch", async (url: string, init?: RequestInit) => {
@@ -39,20 +40,31 @@ export async function verifyPaperUploadPanel(ok: (condition: boolean, label: str
       if (pathname.endsWith("/paper/info")) {
         savedInfo = { ...savedInfo, question_range: body.questionRange, extra_notes: body.extraNotes };
       } else {
-        savedPoints = body.points.map((point: { question_number: number; point_text: string }) => ({
+        savedPoints = [...savedPoints, ...body.points.map((point: { question_number: number; point_text: string }) => ({
           question_number: point.question_number, points: [point.point_text],
-        }));
+        }))];
       }
       return Response.json({ success: true });
     }
     if (pathname.endsWith("/knowledge-points/analyze")) {
       analysisInput = JSON.parse(String(init?.body));
+      if (!analysisInput?.confirmedQuestionText) {
+        return Response.json({
+          needsConfirmation: true,
+          version,
+          questionTextCandidates: [
+            { questionNumber: 7, text: "7. 动量守恒题干" },
+            { questionNumber: 8, text: "8. 功率题干" },
+          ],
+          missingQuestions: [9],
+        });
+      }
       return Response.json({ knowledgePoints: [
         { questionNumber: 7, points: ["动量守恒"] }, { question_number: 8, points: ["功率"] },
-      ] });
+      ], existingPoints: savedPoints, missingQuestions: [9], version });
     }
     if (pathname.endsWith("/paper/info")) return Response.json(savedInfo);
-    if (pathname.endsWith("/knowledge-points")) return Response.json({ points: savedPoints });
+    if (pathname.endsWith("/knowledge-points")) return Response.json({ points: savedPoints, version });
     return Response.json({ error: "Unexpected request" }, { status: 500 });
   });
 
@@ -77,20 +89,35 @@ export async function verifyPaperUploadPanel(ok: (condition: boolean, label: str
       Boolean(document.body.textContent?.includes("第4.1题") && document.body.textContent.includes("力的平衡")),
     "原卷弹窗显示已保存的自定义范围、备注和知识点");
 
-    await click("开始分析");
+    await click("查看题目候选");
+    ok((document.querySelectorAll('[role="checkbox"]').length === 2) &&
+      Boolean(document.body.textContent?.includes("题号：9")) &&
+      Boolean(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="第7题题干"]')),
+    "自定义范围先展示逐题候选，并报告未识别题号");
+    await act(async () => {
+      for (const checkbox of [...document.querySelectorAll<HTMLElement>('[role="checkbox"]')]) checkbox.click();
+    });
+    await click("确认题干并分析");
     const rendered = document.body.textContent ?? "";
-    ok(rendered.includes("第7题") && rendered.includes("动量守恒") &&
-      rendered.includes("第8题") && rendered.includes("功率") &&
-      isDeepStrictEqual(analysisInput, { questionRange: "第3至9题", extraNotes: "检查力学题" }),
-    "知识点结果兼容两种题号字段，分析请求带上回显的参数");
+    ok(rendered.includes("第 7 题：动量守恒") && rendered.includes("第 8 题：功率") &&
+      isDeepStrictEqual(analysisInput, {
+        questionRange: "第3至9题",
+        extraNotes: "检查力学题",
+        version,
+        confirmedQuestionText: { "7": "7. 动量守恒题干", "8": "8. 功率题干" },
+      }),
+    "AI 仅收到教师勾选的题干，返回建议须再次逐题确认");
 
     await click("保存全部");
     ok(closeCount === 1 && isDeepStrictEqual(writes, [
       { path: "/api/cards/fixture/paper/info", body: { questionRange: "第3至9题", extraNotes: "检查力学题" } },
       { path: "/api/cards/fixture/knowledge-points", body: {
+        version,
+        confirmedQuestions: [7, 8],
         points: [{ question_number: 7, point_text: "动量守恒" }, { question_number: 8, point_text: "功率" }],
       } },
-    ]), "保存知识点时发送正确题号");
+    ]) && savedPoints.some((point) => point.question_number === 4.1),
+    "保存只提交教师确认的题目，保留此前的小数题号人工标注");
 
     await act(async () => render(false));
     savedInfo = { ...savedInfo, question_range: "全部", extra_notes: "再次打开时读取新备注" };
