@@ -1,6 +1,6 @@
 import { resolveScannerExam } from "./scannerExam";
 import { getMysqlDb, buildUpsertSQL, type DbAdapter } from "../db";
-import type { AnswerCard } from "../../shared/types";
+import type { AnswerCard, SubjectiveQuestionGrade, SubjectiveQuestionNumber } from "../../shared/types";
 import type { CombinedStudentResult } from "../../shared/grading";
 import { CardRepository } from "../repositories/CardRepository";
 import { objectiveMinimumScore, objectiveQuestionDefinitions } from "../../shared/grading";
@@ -418,17 +418,54 @@ async function preserveReviewedScannerScores(tx: DbAdapter, examId: number, stud
     return { ...question, score: clampPreservedScore(prior.score ?? 0, question.maxScore,
       objectiveMinimumScore(question.maxScore, rules.get(question.questionNumber))), selectedOptions };
   });
-  const subjectiveQuestions = result.subjectiveQuestions.map(question => {
-    const prior = stored.find(row => row.score_type === "subjective" && String(row.question_number) === String(question.questionNumber));
-    // Subjective scores may come from red-pen recognition, online review or arbitration;
-    // an answer-key regrade must not replace any of them with a fresh zero.
-    return prior && prior.score !== null ? { ...question, score: clampPreservedScore(prior.score, question.maxScore) } : question;
+  const recognizedSubjective = new Map(result.subjectiveQuestions.map(question => [String(question.questionNumber), question]));
+  const storedSubjective = new Map(stored
+    .filter(row => row.score_type === "subjective" && row.score !== null)
+    .map(row => [String(row.question_number), Number(row.score)]));
+  type SubjectiveDefinition = { id: string; number: SubjectiveQuestionNumber; score: number };
+  const subjectiveDefinitions: SubjectiveDefinition[] = card.bodyBlocks.flatMap(block =>
+    block.type === "subjective" ? block.questions.map(question => ({
+      id: question.id,
+      number: question.number,
+      score: question.score,
+    })) : []
+  );
+  const subjectiveQuestions: SubjectiveQuestionGrade[] = subjectiveDefinitions.flatMap(definition => {
+    const key = String(definition.number);
+    const recognized = recognizedSubjective.get(key);
+    const storedScore = storedSubjective.get(key);
+    if (!recognized && storedScore === undefined) return [];
+    const maxScore = Number.isFinite(definition.score) ? Math.max(0, definition.score) : 0;
+    if (recognized) {
+      // 红笔识别、网上阅卷与仲裁分都优先于按答案键重判出的新分。
+      return [{
+        ...recognized,
+        score: storedScore !== undefined ? clampPreservedScore(storedScore, recognized.maxScore) : recognized.score,
+      }];
+    }
+    // 禁用分数格的主观题不会出现在原生识别数组中，但已保存的网阅分仍是正式成绩。
+    return [{
+      questionId: definition.id,
+      questionNumber: definition.number,
+      score: clampPreservedScore(storedScore, maxScore),
+      maxScore,
+      status: "ok",
+      needsReview: false,
+      confidence: 1,
+      validCells: [],
+      invalidCells: [],
+      message: "保留已保存的人工/网阅成绩",
+    }];
   });
   const objectiveScore = roundScore(objectiveQuestions.reduce((sum, question) => sum + question.score, 0));
+  const objectiveMaxScore = roundScore(objectiveQuestions.reduce((sum, question) => sum + question.maxScore, 0));
   const subjectiveScore = roundScore(subjectiveQuestions.reduce((sum, question) => sum + question.score, 0));
+  const subjectiveMaxScore = roundScore(subjectiveQuestions.reduce((sum, question) => sum + question.maxScore, 0));
   return {
     ...result, objectiveQuestions, subjectiveQuestions,
-    objectiveScore, subjectiveScore, totalScore: roundScore(objectiveScore + subjectiveScore),
+    objectiveScore, objectiveMaxScore, subjectiveScore, subjectiveMaxScore,
+    totalScore: roundScore(objectiveScore + subjectiveScore),
+    totalMaxScore: roundScore(objectiveMaxScore + subjectiveMaxScore),
   };
 }
 

@@ -678,6 +678,36 @@ try {
   await checkCompanions(200);
   await releasePaper(exam, blankId, finalPart.id, b, db);
   await checkCompanions(403);
+  // 两个管理员同时向同一题块追加分配时，现有分配读取与写入必须处于同一互斥区。
+  {
+    const { createAssignments } = await import("../src/server/services/ReviewAssignmentService");
+    const assignmentExam = Number((await db.run(
+      "INSERT INTO exams(name,card_id,exam_mode,status) VALUES (?,?,'quiz','grading')",
+      "并发追加分配", card.id,
+    )).lastInsertRowid);
+    await db.run(
+      "INSERT INTO student_scores(exam_id,student_id,objective_score,subjective_score,total_score) VALUES (?,?,0,0,0),(?,?,0,0,0)",
+      assignmentExam, student, assignmentExam, other,
+    );
+    const originalNow = Date.now;
+    Date.now = () => 1_797_000_000_000;
+    try {
+      await Promise.all([
+        createAssignments(assignmentExam, normalId, new Map([[a, 1]]), a, db, { mode: "append", split: "random" }),
+        createAssignments(assignmentExam, normalId, new Map([[b, 1]]), b, db, { mode: "append", split: "random" }),
+      ]);
+    } finally {
+      Date.now = originalNow;
+    }
+    const concurrentAssignments = await db.all<{ teacher_id: number; assigned_student_ids: string }>(
+      "SELECT teacher_id,assigned_student_ids FROM review_assignments WHERE exam_id=? AND block_id=? ORDER BY teacher_id",
+      assignmentExam, normalId,
+    );
+    const assigned = concurrentAssignments.flatMap(row => JSON.parse(row.assigned_student_ids) as number[]);
+    assert.equal(concurrentAssignments.length, 2, "两次并发追加都应完成");
+    assert.equal(assigned.length, 2, "两次并发追加不能重复占用学生");
+    assert.equal(new Set(assigned).size, 2, "追加模式保持学生只归属一名教师");
+  }
   console.log(`${db.dialect}: ${blankParts.length} fill-blank panels as one review`);
   console.log(`${db.dialect}: ${parts.length} ordered panels, incomplete receipt and files, late first page, legacy claim, student renumbering and reuse, ambiguous replay, inherited half-point vote 20.5, invalid draft rejected with claim and votes retained, ceil double review 5.5 + 1 = 6.5, block full mark 8.5, sparse double reviews 1.5 + 1.5 + 1 = 4, unreachable totals return 422 with claims and votes retained, arbitration 32, latest import 45, amendment identical keeps publish / disputed rejected / changed unpublishes, analysis cache invalidated on question swap, privileged quota exempt, ranking binding 1/2 pct 100/0`);
 } finally {

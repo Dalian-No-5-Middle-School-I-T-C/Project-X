@@ -305,6 +305,37 @@ try {
   }
   const latestDocument = await studentCorrection(current,historicalExam.id,historyStudent.id);
   assert.deepEqual(latestDocument.pages.map(p=>p.sourceId),[String(historyIds[1])],"latest successful student batch excludes old and failed runs");
+  // 旧 scan_record 没有 layout_fingerprint；仅修改普通主观题满分仍应按识别几何兼容放行。
+  const legacyCard = structuredClone(current);
+  const legacySubjectiveBlock = legacyCard.bodyBlocks.find((item): item is Extract<(typeof legacyCard.bodyBlocks)[number], { type: "subjective" }> =>
+    item.type === "subjective" && item.id === "manual"
+  )!;
+  const legacyQuestion = legacySubjectiveBlock.questions[0];
+  legacyQuestion.style = "plain_subjective";
+  legacyQuestion.scoreGrid = { enabled: false };
+  legacyQuestion.score = 30;
+  const legacyLayout = structuredClone(buildLayout(legacyCard).pages.find(page =>
+    page.blocks.some(block => block.blockId === legacySubjectiveBlock.id)
+  )!);
+  const legacyLayoutQuestion = legacyLayout.blocks.find(block => block.blockId === legacySubjectiveBlock.id)?.questions?.[0];
+  assert(legacyLayoutQuestion, "旧卷版式必须包含主观题元数据");
+  legacyLayoutQuestion.score = 29;
+  const legacyBatch = await examRepo.createScanBatch(historicalExam.id, "done");
+  const legacyRecord = await examRepo.addScanRecord({
+    batch_id: legacyBatch, file_path: "legacy-max-only.png", file_name: "legacy-max-only.png",
+    student_id: historyStudent.id, student_number: "91005",
+  });
+  await db.run(
+    `INSERT INTO scan_correction_pages
+     (source_type, source_id, card_version, layout_json, recognition_json, revision)
+     VALUES ('scan_record', ?, ?, ?, ?, 1)`,
+    String(legacyRecord), cardFingerprint(legacyCard), JSON.stringify(legacyLayout),
+    JSON.stringify({ ...recognition, studentId: { status: "ok", value: "91005" } }),
+  );
+  await examRepo.finishBatchWithOutcome(legacyBatch, "done", 1, 0, null);
+  const legacyDocument = await studentCorrection(legacyCard, historicalExam.id, historyStudent.id);
+  assert.equal(legacyDocument.pages[0]?.sourceId, String(legacyRecord),
+    "旧 scan_record 仅改主观题满分时仍可打开整卡订正");
   const deletingSession = await store.createSession(card.id,"snapshot deletion");
   const deletingRecords=[];
   for(let i=1;i<=2;i++) {

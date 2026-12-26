@@ -38,6 +38,10 @@ export type AssignmentCreateOptions = {
   split?: "random" | "equal";
 };
 
+function reviewAssignmentLockName(examId: number): string {
+  return `projectx:exam-review-assign:${examId}`;
+}
+
 function toReviewAssignment(row: AssignmentRow, teacherName?: string): ReviewAssignment {
   return {
     id: row.id,
@@ -118,67 +122,69 @@ export async function createAssignments(
   const teacherIds = Array.from(teacherCounts.keys());
   if (teacherIds.length === 0) throw new Error("请至少选择一位阅卷教师");
 
-  // 阅卷任务以题块实际切块为准；没有切块时才回退到成绩名单（演示/旧数据）。
-  const cropRows = await db.all(
-    `SELECT DISTINCT student_id FROM answer_block_crops a
-     WHERE a.exam_id = ? AND a.block_id = ? AND a.student_id IS NOT NULL AND ${reviewUnitPredicate("a")}
-     ORDER BY a.student_id`,
-    examId,
-    blockId
-  ) as Array<{ student_id: number }>;
-  let allStudentIds = cropRows.map((row) => Number(row.student_id));
-  if (allStudentIds.length === 0) {
-    const studentRows = await db.all(
-      `SELECT DISTINCT ss.student_id
-       FROM student_scores ss
-       WHERE ss.exam_id = ?
-       ORDER BY ss.student_id`,
-      examId
+  // “读现有分配 + 计算未分配候选 + 写入 + 均衡”必须处于同一互斥区，
+  // 否则并发追加请求会同时把同一学生分给不同教师。
+  return db.transactionWithNamedLock(reviewAssignmentLockName(examId), 10_000, async (tx) => {
+    // 阅卷任务以题块实际切块为准；没有切块时才回退到成绩名单（演示/旧数据）。
+    const cropRows = await tx.all(
+      `SELECT DISTINCT student_id FROM answer_block_crops a
+       WHERE a.exam_id = ? AND a.block_id = ? AND a.student_id IS NOT NULL AND ${reviewUnitPredicate("a")}
+       ORDER BY a.student_id`,
+      examId,
+      blockId
     ) as Array<{ student_id: number }>;
-    allStudentIds = studentRows.map((r) => r.student_id);
-  }
-
-  const existing = mode === "append" ? await getAssignmentsByBlock(examId, blockId, db) : [];
-  const assignedIds = new Set<number>();
-  for (const assignment of existing) for (const id of assignment.assignedStudentIds) assignedIds.add(id);
-  const candidates = allStudentIds.filter((id) => !assignedIds.has(id));
-  if (candidates.length === 0) {
-    throw new Error(mode === "append" ? "本题块没有尚未分配的学生可追加" : "本题块没有可分配的学生");
-  }
-
-  let distribution: Map<number, number[]>;
-  if (split === "equal") {
-    distribution = new Map();
-    const base = Math.floor(candidates.length / teacherIds.length);
-    const remainder = candidates.length % teacherIds.length;
-    let cursor = 0;
-    teacherIds.forEach((teacherId, index) => {
-      const count = base + (index < remainder ? 1 : 0);
-      distribution.set(teacherId, candidates.slice(cursor, cursor + count));
-      cursor += count;
-    });
-  } else {
-    const totalRequested = studentsRequested(teacherCounts);
-    if (totalRequested > candidates.length) {
-      throw new Error(
-        mode === "append"
-          ? `追加总数(${totalRequested})超过未分配学生数(${candidates.length})`
-          : `分配总数(${totalRequested})超过考生总数(${allStudentIds.length})`
-      );
+    let allStudentIds = cropRows.map((row) => Number(row.student_id));
+    if (allStudentIds.length === 0) {
+      const studentRows = await tx.all(
+        `SELECT DISTINCT ss.student_id
+         FROM student_scores ss
+         WHERE ss.exam_id = ?
+         ORDER BY ss.student_id`,
+        examId
+      ) as Array<{ student_id: number }>;
+      allStudentIds = studentRows.map((r) => r.student_id);
     }
-    const seed = `${examId}_${blockId}_${Date.now()}`;
-    distribution = randomDistribute(candidates, teacherCounts, seed);
-  }
 
-  const upsertSQL = buildUpsertSQL(
-    db.dialect,
-    "review_assignments",
-    ["exam_id", "block_id", "teacher_id", "student_count", "assigned_student_ids", "auto_assigned"],
-    ["exam_id", "block_id", "teacher_id"],
-    ["student_count", "assigned_student_ids", "auto_assigned"]
-  );
+    const existing = mode === "append" ? await getAssignmentsByBlock(examId, blockId, tx) : [];
+    const assignedIds = new Set<number>();
+    for (const assignment of existing) for (const id of assignment.assignedStudentIds) assignedIds.add(id);
+    const candidates = allStudentIds.filter((id) => !assignedIds.has(id));
+    if (candidates.length === 0) {
+      throw new Error(mode === "append" ? "本题块没有尚未分配的学生可追加" : "本题块没有可分配的学生");
+    }
 
-  await db.transaction(async (tx) => {
+    let distribution: Map<number, number[]>;
+    if (split === "equal") {
+      distribution = new Map();
+      const base = Math.floor(candidates.length / teacherIds.length);
+      const remainder = candidates.length % teacherIds.length;
+      let cursor = 0;
+      teacherIds.forEach((teacherId, index) => {
+        const count = base + (index < remainder ? 1 : 0);
+        distribution.set(teacherId, candidates.slice(cursor, cursor + count));
+        cursor += count;
+      });
+    } else {
+      const totalRequested = studentsRequested(teacherCounts);
+      if (totalRequested > candidates.length) {
+        throw new Error(
+          mode === "append"
+            ? `追加总数(${totalRequested})超过未分配学生数(${candidates.length})`
+            : `分配总数(${totalRequested})超过考生总数(${allStudentIds.length})`
+        );
+      }
+      const seed = `${examId}_${blockId}_${Date.now()}`;
+      distribution = randomDistribute(candidates, teacherCounts, seed);
+    }
+
+    const upsertSQL = buildUpsertSQL(
+      tx.dialect,
+      "review_assignments",
+      ["exam_id", "block_id", "teacher_id", "student_count", "assigned_student_ids", "auto_assigned"],
+      ["exam_id", "block_id", "teacher_id"],
+      ["student_count", "assigned_student_ids", "auto_assigned"]
+    );
+
     // 覆盖模式先清空；追加模式保留旧分配并与同教师的新份数合并。
     if (mode === "replace") {
       await tx.run("DELETE FROM review_assignments WHERE exam_id = ? AND block_id = ?", examId, blockId);
@@ -202,12 +208,12 @@ export async function createAssignments(
         );
       }
     }
+
+    // v1.9.4：若未设仲裁人，自动把剩余/未分配卷均衡派发给已分配本题块的教师（份数差≤阈值）
+    await rebalanceWorkloadInTransaction(examId, blockId, tx);
+
+    return getAssignmentsByBlock(examId, blockId, tx);
   });
-
-  // v1.9.4：若未设仲裁人，自动把剩余/未分配卷均衡派发给已分配本题块的教师（份数差≤阈值）
-  await rebalanceWorkload(examId, blockId, db);
-
-  return getAssignmentsByBlock(examId, blockId, db);
 }
 
 function studentsRequested(teacherCounts: Map<number, number>): number {
@@ -227,10 +233,10 @@ function studentsRequested(teacherCounts: Map<number, number>): number {
  * 被追加卷的教师其 assignment 标记 auto_assigned=1（进度条加卷）。
  * 不搬运已阅/争议卷，且不会把卷交给已阅过该生的教师（避免自审）。
  */
-export async function rebalanceWorkload(
+async function rebalanceWorkloadInTransaction(
   examId: number,
   blockId: string,
-  db: DbAdapter = getMysqlDb()
+  db: DbAdapter
 ): Promise<void> {
   const config = await getBlockConfig(examId, blockId, "answer", 0, db);
   if (config.arbitratorId != null || config.autoReassignNoArb !== 1) return;
@@ -296,17 +302,24 @@ export async function rebalanceWorkload(
     minW.autoAssigned = 1;
   }
 
-  await db.transaction(async (tx) => {
-    for (const w of working) {
-      await tx.run(
-        "UPDATE review_assignments SET assigned_student_ids = ?, student_count = ?, auto_assigned = ? WHERE id = ?",
-        JSON.stringify(w.ids),
-        w.ids.length,
-        w.autoAssigned,
-        w.id
-      );
-    }
-  });
+  for (const w of working) {
+    await db.run(
+      "UPDATE review_assignments SET assigned_student_ids = ?, student_count = ?, auto_assigned = ? WHERE id = ?",
+      JSON.stringify(w.ids),
+      w.ids.length,
+      w.autoAssigned,
+      w.id
+    );
+  }
+}
+
+export async function rebalanceWorkload(
+  examId: number,
+  blockId: string,
+  db: DbAdapter = getMysqlDb()
+): Promise<void> {
+  await db.transactionWithNamedLock(reviewAssignmentLockName(examId), 10_000,
+    (tx) => rebalanceWorkloadInTransaction(examId, blockId, tx));
 }
 
 /** 删除某分配 */

@@ -16,6 +16,22 @@ try {
   }
   await db.run("UPDATE users SET student_number = 'ABC001' WHERE student_number = '91001'");
   const owner = (await db.get<{ id: number }>("SELECT id FROM users WHERE student_number = 'ABC001'"))!;
+  const { CardRepository } = await import("../src/server/repositories/CardRepository");
+  const { cardFingerprint, gradingVersion } = await import("../src/shared/cardVersion");
+  const { buildLayout } = await import("../src/shared/layout");
+  const cardRepo = new CardRepository();
+  const reviewCard = (await cardRepo.findById(info.cardId))!;
+  reviewCard.bodyBlocks.push({
+    id: "review-only", type: "subjective", blockKind: "answer", title: "仅网阅主观题",
+    questions: [{
+      id: "review-only-q", number: 2, score: 10, style: "manual_score_grid",
+      kind: "plain_box", minHeightMm: 20, scoreGrid: { enabled: false },
+    }],
+  });
+  await cardRepo.updateCard(reviewCard);
+  info.version = cardFingerprint((await cardRepo.findById(info.cardId))!);
+  assert.equal(buildLayout((await cardRepo.findById(info.cardId))!).pages.length, 1,
+    "加入无分数格主观题后夹具仍保持单页");
   const request = (url: string, init?: RequestInit) => fetch(`${fixture.baseUrl}/api/scanner/upload${url}`, {
     ...init, headers: { ...init?.headers, "X-Api-Key": info.key },
   });
@@ -60,7 +76,6 @@ try {
     assert.equal((await request(`/sessions/${wrongCase}/complete`, json({ cardVersion: info.version }))).status, 409,
       "SQLite's case-sensitive student-number matching must be preserved");
   }
-  const { CardRepository } = await import("../src/server/repositories/CardRepository");
   const { enqueueScannerSubmission } = await import("../src/server/services/scannerSubmissions");
   const recordId = batch.results[0].pages[0].recordId;
   const oldStudent = batch.results[0].studentId;
@@ -124,7 +139,6 @@ try {
   assert.equal(savedA.status, 200, await savedA.clone().text());
   const sessionB = await upload("91003", ["B"]);
   assert.equal((await request(`/sessions/${sessionB}/complete`, json({ cardVersion: info.version }))).status, 200);
-  const { gradingVersion } = await import("../src/shared/cardVersion");
   const remoteRecord = (await db.get<{ id: string }>("SELECT id FROM twain_scan_records WHERE session_id=?", sessionA))!.id;
   const regradeBody = { cardId: info.cardId, studentNumber: "91002", recordId: remoteRecord, version: gradingVersion(card) };
   const endpoint = `/sessions/${sessionA}/regrade`;
@@ -181,6 +195,37 @@ try {
   await db.run("UPDATE objective_questions SET scoring_rule_json=NULL WHERE block_id=?", "flow_q");
   await db.run("UPDATE question_scores SET manually_modified=0 WHERE student_id=?", studentB.id);
   assert.equal((await regradeScannerGroups(card, sessionB, ["0"])).results[0].totalScore, 0);
+  // 禁用分数格的主观题不会被原生识别上报；重判必须补回已保存的网阅分，不能把总分写成 0。
+  const reviewSession = await upload("91004", ["A"]);
+  assert.equal((await request(`/sessions/${reviewSession}/complete`, json({ cardVersion: info.version }))).status, 200);
+  const reviewStudent = (await db.get<{ id: number }>("SELECT id FROM users WHERE student_number='91004'"))!;
+  const reviewExam = (await db.get<{ exam_id: number }>(
+    "SELECT exam_id FROM scanner_submissions WHERE session_id=? AND group_id='0'",
+    reviewSession,
+  ))!.exam_id;
+  await db.run(
+    `INSERT INTO question_scores
+     (exam_id,student_id,question_number,question_id,score,max_score,score_type,selected_options,manually_modified)
+     VALUES (?,?,'2','review-only-q',7,10,'subjective',NULL,1)`,
+    reviewExam, reviewStudent.id,
+  );
+  await db.run(
+    "UPDATE student_scores SET objective_score=5,subjective_score=7,total_score=12,manually_modified=1 WHERE exam_id=? AND student_id=?",
+    reviewExam, reviewStudent.id,
+  );
+  const reviewRegrade = await regradeScannerGroups(card, reviewSession, ["0"]);
+  assert.equal(reviewRegrade.results[0]?.totalScore, 12,
+    "重判保留未出现在原生识别数组中的已保存主观题成绩");
+  const reviewedResult = JSON.parse((await db.get<{ result_json: string }>(
+    "SELECT result_json FROM scanner_submissions WHERE session_id=? AND group_id='0'",
+    reviewSession,
+  ))!.result_json);
+  assert.deepEqual(reviewedResult.subjectiveQuestions.map((question: any) =>
+    [question.questionNumber, question.score, question.maxScore]), [[2, 7, 10]]);
+  assert.equal(Number((await db.get<{ total_score: number }>(
+    "SELECT total_score FROM student_scores WHERE exam_id=? AND student_id=?",
+    reviewExam, reviewStudent.id,
+  ))!.total_score), 12, "重判落库总分与逐题主观分保持一致");
   const stale = structuredClone(card);
   const objective = stale.bodyBlocks.find(b => b.type === "objective")!;
   objective.answerKey = { 1: ["C"] };

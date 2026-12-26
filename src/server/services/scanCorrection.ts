@@ -193,7 +193,9 @@ export async function studentCorrection(card: AnswerCard, examId: number, studen
     if (!page) throw new Error("此卷缺少坐标映射，请使用新版 Windows 扫描端重新识别后改分");
     const expected = buildLayout(card).pages.find(p => p.pageNumber === page!.layout.pageNumber);
     if (!expected || (page.layoutFingerprint ? page.layoutFingerprint !== layoutFingerprint(card)
-      : stableVersionStringify(page.layout) !== stableVersionStringify(expected))) throw new Error("答题卡版式已变化，请重新识别，无需重新扫描");
+      : stableVersionStringify(canonicalRecognitionLayout(page.layout)) !== stableVersionStringify(canonicalRecognitionLayout(expected)))) {
+      throw new Error("答题卡版式已变化，请重新识别，无需重新扫描");
+    }
     pages.push(page);
   }
   if (!pages.length) throw new Error("未找到可编辑的完整原卷");
