@@ -17,7 +17,7 @@ import { databaseTimestamp } from "../db/timestamp";
  */
 import { getMysqlDb } from "../db";
 import type { DbAdapter } from "../db";
-import { getBlockConfig } from "./BlockGradingConfigService";
+import { createReviewHistoryCheck, type PoolReviewHistory } from "./reviewClaimHistory";
 import { listReviewBlockCrops } from "./AnswerBlockCropService";
 import { examClassPredicate } from "./examClassMemberships";
 import { getAssignmentsByBlock } from "./ReviewAssignmentService";
@@ -77,19 +77,7 @@ export async function getAssignedStudentIdSet(
   return new Set(ids.map(Number).filter((n) => Number.isFinite(n)));
 }
 
-/**
- * 评分历史（`score_breakdown`）解析：脏数据按「无历史」处理，
- * 与既有口径一致——无法解析的历史不应把卷子永久锁死在池中，也不应被当成已完成。
- */
-export function parseBreakdownHistory(raw: string | null | undefined): Array<{ reviewerId?: number }> {
-  if (!raw) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed as Array<{ reviewerId?: number }> : [];
-  } catch {
-    return [];
-  }
-}
+export { parseBreakdownHistory } from "./reviewClaimHistory";
 
 /**
  * 卷子是否已离开首评队列：首评已提交（等待下一评）、已评完，或转入争议池。
@@ -225,22 +213,6 @@ function statusClause(column = "status"): string {
   return `${column} IN ('${CLAIMABLE_STATUSES.join("','")}')`;
 }
 
-type PoolReviewHistory = { status: string | null; score_breakdown: string | null };
-
-/** Only the first reviewer can replace a vote after all assigned reviewers have voted. */
-async function mayClaimAgain(row: PoolReviewHistory, examId: number, blockId: string, teacherId: number, db: DbAdapter): Promise<boolean> {
-  const votes = parseBreakdownHistory(row.score_breakdown);
-  if (!votes.some(vote => vote.reviewerId === teacherId)) return true;
-  if (row.status !== "disputed" || votes[0]?.reviewerId !== teacherId) return false;
-  const config = await getBlockConfig(examId, blockId, "answer", 0, db);
-  if (!config.autoReassignNoArb || config.arbitratorId != null || votes.length >= config.reviewMode + 2) return false;
-  const assigned = await db.all<{ teacher_id: number }>(
-    "SELECT teacher_id FROM review_assignments WHERE exam_id=? AND block_id=?", examId, blockId
-  );
-  const reviewers = new Set(votes.map(vote => vote.reviewerId));
-  return assigned.some(row => row.teacher_id === teacherId) && assigned.every(row => reviewers.has(row.teacher_id));
-}
-
 /**
  * 领取临界区（PR #312 CR9）：把「读持有量 → 选卷子 → 占卷」串到同一位教师的一把锁里。
  *
@@ -283,7 +255,8 @@ export async function getPoolSummary(
   examId: number,
   blockId: string,
   teacherId?: number,
-  db: DbAdapter = getMysqlDb()
+  db: DbAdapter = getMysqlDb(),
+  exempt = false
 ): Promise<ReviewPoolSummary> {
   const rows = await db.all(
     `SELECT id, status, claimed_by, score_breakdown
@@ -345,6 +318,9 @@ export async function getPoolSummary(
     });
   }
 
+  const held = teacherId
+    ? await countHeldPapers(teacherId, { examId, blockId }, db)
+    : { inBlock: 0, total: 0 };
   return {
     examId,
     blockId,
@@ -355,6 +331,10 @@ export async function getPoolSummary(
     disputedCount,
     pendingCount,
     myClaimedCount,
+    claimLimit: MAX_HELD_PAPERS_PER_BLOCK,
+    heldTotalCount: held.total,
+    canClaimMore: inPoolCount > 0 && (exempt
+      || (held.inBlock < MAX_HELD_PAPERS_PER_BLOCK && held.total < MAX_HELD_PAPERS_TOTAL)),
     assignments: assignmentSummaries
   };
 }
@@ -450,12 +430,13 @@ export async function claimNextPaper(
     let candidate;
     let unavailable: string | undefined;
     const essays = await loadEssayReviews(tx, examId, blockId);
+    const mayClaimAgain = createReviewHistoryCheck(examId, blockId, teacherId, tx);
     for (const item of candidates) {
       const essay = essays.get(item.id);
       if (essay && essay.unit.id !== item.id) continue;
       const issue = essayReviewIssue(essay, item.id);
       if (issue) { unavailable = issue; continue; }
-      if (await mayClaimAgain(item, examId, blockId, teacherId, tx)) { candidate = item; break; }
+      if (await mayClaimAgain(item)) { candidate = item; break; }
     }
     if (!candidate) throw new ReviewPoolError(unavailable ?? "试卷池暂无可用试卷");
 
@@ -508,14 +489,15 @@ export async function claimSpecificPaper(
       review_round: number | null;
       is_unit: number;
     } | undefined;
-    if (existing && !Number(existing.is_unit)) throw new ReviewPoolError("该切图不能领取，请从试卷池领取整篇作文");
+    if (existing && !Number(existing.is_unit)) throw new ReviewPoolError("该切图不能单独领取，请从试卷池领取整篇作文或完整题块");
     if (existing) {
       const essays = await loadEssayReviews(tx, examId, blockId, existing.student_id ?? undefined);
       const issue = essayReviewIssue(essays.get(cropId), cropId);
       if (issue) throw new ReviewPoolError(issue);
     }
     // 已评过的人不能再领（含自己首评后的复核轮次），复核由题块内的其他人承接
-    if (existing && !await mayClaimAgain(existing, examId, blockId, teacherId, tx)) {
+    const mayClaimAgain = createReviewHistoryCheck(examId, blockId, teacherId, tx);
+    if (existing && !await mayClaimAgain(existing)) {
       throw new ReviewPoolError("您已批阅过该试卷，不能重复领取");
     }
     // PR #312 CR1：待复核卷子跨切片可领，范围判定与自动领取共用同一谓词，两条路径不会走出两套规则

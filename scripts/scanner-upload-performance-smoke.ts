@@ -19,9 +19,19 @@ try {
   const { enqueueScannerSubmission } = await import("../src/server/services/scannerSubmissions");
   const { runOcrOnSession } = await import("../src/apps/answer-card/server/scanner/scanner-service");
   const db = getMysqlDb(), card = (await new CardRepository().findById(info.cardId))!;
+  // 上传的识别结果必须覆盖当前版式上的客观题，否则服务端按缓存未命中拒绝（与扫描端一致）。
+  const { buildLayout } = await import("../src/shared/layout");
+  const objectiveNumbersByPage = new Map<number, number[]>(buildLayout(card).pages.map(page => [
+    page.pageNumber,
+    [...new Set(page.blocks.flatMap(block => (("items" in block ? block.items : []) ?? [])
+      .map(item => (item as { questionNumber?: number }).questionNumber)
+      .filter((n): n is number => typeof n === "number" && n > 0)))].sort((a, b) => a - b),
+  ]));
   const recognition = (pageNumber: number): CombinedRecognitionResult => ({ status: "ok", pageNumber,
     identity: { status: "verified", code: "QR_VERIFIED", cardId: card.id, pageNumber },
-    studentId: { status: "ok", value: "91001" }, questions: [], subjectiveQuestions: [],
+    studentId: { status: "ok", value: "91001" },
+    questions: (objectiveNumbersByPage.get(pageNumber) ?? []).map(questionNumber => ({ questionNumber, selectedOptions: ["A"], confidence: 1 })),
+    subjectiveQuestions: [],
     geometry: { imageWidth: 24, imageHeight: 24, imageToLayout: [1,0,0,0,1,0,0,0,1], layoutToImage: [1,0,0,0,1,0,0,0,1] },
   });
   const session = await store.createSession(card.id, "400-page query regression");

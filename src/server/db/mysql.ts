@@ -80,6 +80,7 @@ export interface DbAdapter {
    * 「不需要这道闸」处理，避免为了这一项去改所有仓储里的适配器替身。
    */
   hasOpenTransaction?(): boolean;
+  readonly transactionBound?: boolean;
   /** 事务 */
   transaction<T>(fn: (db: DbAdapter) => Promise<T>, mode?: "readSnapshot"): Promise<T>;
   /**
@@ -245,12 +246,18 @@ class SqliteAdapter implements DbAdapter {
     }
   }
 
+  /** 命名锁调用共享的进程内串行链：SQLite 只有一条连接，并发事务会在 BEGIN 上嵌套。 */
+  private namedLockChain: Promise<unknown> = Promise.resolve();
+
   /**
-   * SQLite 没有 `GET_LOCK`：本适配器只有一条 better-sqlite3 连接，进程内互斥由调用方
-   * 的串行链保证，跨进程互斥由文件锁保证，因此持锁事务就是普通事务（锁名被忽略）。
+   * SQLite 没有 `GET_LOCK`：本适配器只有一条 better-sqlite3 连接，进程内互斥由这条
+   * 串行链保证，跨进程互斥由文件锁保证（锁名被忽略）。不排队时并发增改账号会在
+   * BEGIN 上撞「cannot start a transaction within a transaction」。
    */
   async transactionWithNamedLock<T>(_lockName: string, _waitMs: number, fn: (tx: DbAdapter) => Promise<T>): Promise<T> {
-    return this.transaction(fn);
+    const run = this.namedLockChain.then(() => this.transaction(fn));
+    this.namedLockChain = run.then(() => undefined, () => undefined);
+    return run;
   }
 }
 
@@ -330,8 +337,10 @@ function createMariadbPool(): Pool {
 class MariadbAdapter implements DbAdapter {
   readonly dialect = "mariadb" as const;
   private executor: Pool | PoolConnection;
+  readonly transactionBound: boolean;
 
   constructor(source?: PoolConnection) {
+    this.transactionBound = Boolean(source);
     if (source) {
       this.executor = source;
     } else {
@@ -355,7 +364,7 @@ class MariadbAdapter implements DbAdapter {
     return { lastInsertRowid: r.insertId, changes: r.affectedRows };
   }
   async exec(sql: string): Promise<void> {
-    await this.executor.execute(sql);
+    await this.executor.query(sql);
   }
   /**
    * MariaDB 的读走连接池：池里的另一条连接只看得到已提交快照（默认 REPEATABLE READ），
@@ -1295,6 +1304,23 @@ export async function runMariadbMigrations(conn: mariadb.Connection | mariadb.Po
     "ALTER TABLE twain_scan_sessions ADD COLUMN IF NOT EXISTS exam_id INT NULL",
     "ALTER TABLE twain_scan_sessions ADD COLUMN IF NOT EXISTS exam_origin VARCHAR(16) NULL",
     "CREATE INDEX IF NOT EXISTS idx_twain_sessions_exam ON twain_scan_sessions(exam_id)",
+  ] });
+
+  // v74: geometry and grading versions are independent. Never backfill the
+  // historical mixed fingerprint into a geometry-only column.
+  mariadbMigrations.push({ version: 74, name: "scanner-layout-grading-versions", sqls: [
+    // Repair databases that already used 72 and 73 for the earlier regrade branch.
+    ...mariadbMigrations.filter(m => m.version === 72 || m.version === 73).flatMap(m => m.sqls),
+    "ALTER TABLE twain_scan_sessions ADD COLUMN IF NOT EXISTS layout_fingerprint VARCHAR(24)",
+    "ALTER TABLE twain_scan_sessions ADD COLUMN IF NOT EXISTS grading_version VARCHAR(24)",
+    "ALTER TABLE scan_correction_pages ADD COLUMN IF NOT EXISTS layout_fingerprint VARCHAR(24)",
+    "ALTER TABLE scan_correction_pages ADD COLUMN IF NOT EXISTS grading_version VARCHAR(24)",
+  ] });
+
+  // v75: bind a stable student ID when the receipt is first saved. Student numbers
+  // can be reassigned to another account; regrade must not follow the reused number.
+  mariadbMigrations.push({ version: 75, name: "scanner-submission-student-id", sqls: [
+    "ALTER TABLE scanner_submissions ADD COLUMN IF NOT EXISTS student_id INT NULL",
   ] });
 
   for (const m of mariadbMigrations) {

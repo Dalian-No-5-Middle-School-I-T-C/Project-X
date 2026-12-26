@@ -2,10 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowLeft, Play } from "lucide-react";
 import { Badge, Button, EmptyState, SegmentedControl, Spinner, notify } from "./ui/v2";
 import { authFetch } from "../auth/api";
-import { fetchCardDetailSynced } from "../lib/scannerSync";
+import { fetchCardDetailSynced, importCardLocally } from "../lib/scannerSync";
 import { scannerUploadManager } from "../lib/scannerUploadManager";
 import { forgetQueuedGroup, isGroupQueued, readPreviewDiscards, readQueuedGroups, rememberPreviewDiscard } from "../lib/scannerUploadLedger";
-import { cardFingerprint } from "../../../../shared/cardVersion";
+import { cardFingerprint, gradingVersion, layoutFingerprint } from "../../../../shared/cardVersion";
 import { buildLayout } from "../../../../shared/layout";
 import {
   buildPostprocessGroups, buildPostprocessQueue, matchingLayoutPageCount, observedLayoutPageCount,
@@ -17,8 +17,41 @@ import { localChannel, loadSessionMeta, PostprocessHttpError, queueGroupUpload, 
 import { PostprocessResultsView } from "./scanner-postprocess/PostprocessResultsView";
 import { PostprocessCorrectionView } from "./scanner-postprocess/PostprocessCorrectionView";
 import { PostprocessQueueView, type ScanMeta } from "./scanner-postprocess/PostprocessQueueView";
-import { getScannerMode, isRemoteServerConfigured } from "../lib/scannerMode";
+import { getScannerMode, readServerUrl, isRemoteServerConfigured } from "../lib/scannerMode";
 import { clearPostprocessView, readPostprocessView, writePostprocessView, type ExamOriginSource, type PostprocessSessionRef } from "../lib/postprocessResume";
+
+export async function runGroupBatches(
+  targets: Array<{ sessionId: string; groupIds: string[] }>,
+  send: (sessionId: string, ids: string[]) => Promise<{
+    results?: Array<{ groupId: string; ok: boolean; message?: string }>; warnings?: string[];
+  }>,
+) {
+  let ok = 0;
+  const failedKeys: string[] = [];
+  const messages = new Set<string>();
+  for (const { sessionId, groupIds } of targets) {
+    for (let start = 0; start < groupIds.length; start += 100) {
+      const ids = groupIds.slice(start, start + 100);
+      try {
+        const response = await send(sessionId, ids);
+        const results = new Map(response.results?.map(row => [row.groupId, row]));
+        for (const id of ids) {
+          const row = results.get(id);
+          if (row?.ok) ok++;
+          else {
+            failedKeys.push(`${sessionId}/${id}`);
+            messages.add(row?.message || "分组结果缺失，请重试");
+          }
+        }
+        for (const warning of response.warnings ?? []) messages.add(warning);
+      } catch (error) {
+        failedKeys.push(...ids.map(id => `${sessionId}/${id}`));
+        messages.add(error instanceof Error ? error.message : "批次处理失败");
+      }
+    }
+  }
+  return { ok, failed: failedKeys.length, failedKeys, messages: [...messages] };
+}
 
 type View = "results" | "correction" | "queue";
 
@@ -35,11 +68,13 @@ export interface ScannerPostprocessPageProps {
   onBack: () => void;
   /** 同一答题卡继续扫下一批：回到工作台并自动开扫，新批次累加到本页。 */
   onContinueScan?: () => void;
+  /** 空批次已从后端删除：父级同步移出会话列表，恢复标记也随之下线。 */
+  onSessionRemoved?: (sessionId: string) => void;
   /** 停留位置按账号隔离：同机多人共用时不互相改写恢复位置。 */
   userId?: number | null;
 }
 
-export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examSource = null, examServerUrl = "", sessions, onSessionsEmptied, onBack, onContinueScan, userId, onUploadRegion }: ScannerPostprocessPageProps) {
+export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examSource = null, examServerUrl = "", sessions, onSessionsEmptied, onSessionRemoved, onBack, onContinueScan, userId, onUploadRegion }: ScannerPostprocessPageProps) {
   const normalizedExamId = typeof examId === "number" && Number.isSafeInteger(examId) && examId > 0 ? examId : null;
   const normalizedExamSource: ExamOriginSource | null =
     normalizedExamId !== null && (examSource === "remote" || examSource === "local") ? examSource : null;
@@ -79,6 +114,11 @@ export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examS
   const [waitingAttempt, setWaitingAttempt] = useState(0);
   const [stoppingWait, setStoppingWait] = useState(false);
   const [resumedFromCrash, setResumedFromCrash] = useState(false);
+  const [removedSessions, setRemovedSessions] = useState<Set<string>>(() => new Set());
+  const activeSessions = useMemo(
+    () => sessions.filter(session => !removedSessions.has(session.sessionId)),
+    [sessions, removedSessions],
+  );
   /** 本页见过的异常组（sid/gid）：失败卷与冲突副本还没建过回执，订正后允许补传一次。
    *  识别成功的卷（含存疑卷）已在 reload 的首传里排队，不再建第二份回执。 */
   const abnormalKey = `projectx-postprocess-abnormal/${cardId}`;
@@ -95,7 +135,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examS
   /** setView 还没提交时，结果页的清理不能先把刚读到的崩溃标记清掉。 */
   const pendingRestoredView = useRef<View | null>(null);
 
-  // 通道唯一为本地（spec §5 通道裁定）：远端语义只经 queueGroupUpload 补传承担；
+  // 原卷走本机通道，远端补传、重判和正式成绩回读由上传管理器按回执定位。
   // 审查 P1-2：选中远端考试时无论当前存储模式为何，本机一律走 previewOnly，禁止推断或改写本机考试。
   const localExam = localBoundExamId !== null;
   const isRemoteSelectedExam = normalizedExamSource === "remote";
@@ -128,7 +168,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examS
       const nextBatches: Record<string, ScanBatchResponse> = {};
       const nextMetas: Record<string, SessionMeta> = {};
       const stillRunning: string[] = [];
-      for (const { sessionId } of sessions) {
+      for (const { sessionId } of activeSessions) {
         if (skipSessions?.has(sessionId)) continue;
         try {
           const batch = omitPreviewDiscardedGroups(await channel.results(sessionId), discarded, sessionId);
@@ -150,9 +190,16 @@ export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examS
         setRemoteCard(loaded.remote);
         return { batches: {}, metas: {}, card: display, waitingSessions: stillRunning, confirmed: false };
       }
-      // 记入学号、判分成功的卷（含仍带存疑标记的）都已随批上传，存疑状态随回执返回；
-      // 失败组与冲突副本还没有学号或归属，服务端无处挂这份成绩，继续留在本机处理，
-      // 处理完（改考号/重识别）由下面的补传路径上传。
+      if (isRemoteUploadOn() && (!normalizedExamServerUrl || normalizedExamServerUrl === readServerUrl())) {
+        let missing = 0;
+        for (const [sid, next] of Object.entries(nextBatches)) {
+          missing += await scannerUploadManager.refreshUploadedScores(cardId, sid, next.results, remoteBoundExamId);
+          if (revision !== reloadRevision.current) return unconfirmed;
+        }
+        if (missing) notify.info(`${missing} 份原卷未能核对服务器正式成绩，暂显示本机预览`);
+      }
+      // 存疑卷必须先由老师确认再上传（#381 P0-3）：首传只带无存疑题的卷，失败组与冲突
+      // 副本同样留在本机处理，处理完（改考号/重识别/确认存疑）由补传路径上传。
       for (const [sid, next] of Object.entries(nextBatches)) {
         for (const result of next.results) {
           if (result.needsReviewCount > 0) abnormalSeen.current.add(`${sid}/${result.groupId}`);
@@ -189,7 +236,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examS
     } finally {
       if (revision === reloadRevision.current) setLoading(false);
     }
-  }, [cardId, sessions, channel, abnormalKey, isRemoteUploadOn, enrichSessionMeta, localExam]);
+  }, [cardId, activeSessions, channel, abnormalKey, isRemoteUploadOn, enrichSessionMeta, localExam, normalizedExamServerUrl, remoteBoundExamId]);
 
   useEffect(() => { if (sessions.length) void reload(); }, [reload, sessions.length]);
 
@@ -249,25 +296,37 @@ export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examS
     const localPageCount = localCard ? buildLayout(localCard).pages.length : 0;
     const remotePageCount = remoteCard ? buildLayout(remoteCard).pages.length : 0;
     const map: Record<string, { pageCount: number; layoutStale: boolean }> = {};
-    for (const { sessionId } of sessions) {
+    for (const { sessionId } of activeSessions) {
       map[sessionId] = matchingLayoutPageCount({
-        cardVersion: metas[sessionId]?.cardVersion ?? null,
+        cardVersion: localCard && metas[sessionId]?.layoutFingerprint === layoutFingerprint(localCard)
+          ? localFingerprint : metas[sessionId]?.cardVersion ?? null,
         localFingerprint, localPageCount, remoteFingerprint, remotePageCount,
         observedMaxLayoutPage: observedLayoutPageCount(batches[sessionId]),
       });
     }
     return map;
-  }, [sessions, batches, metas, localCard, remoteCard]);
+  }, [activeSessions, batches, metas, localCard, remoteCard]);
   const layoutStale = Object.values(sessionLayouts).some(entry => entry.layoutStale);
   const groups = useMemo(() => {
     if (!card) return [];
-    return sessions.flatMap(({ sessionId }) => buildPostprocessGroups(
+    return activeSessions.flatMap(({ sessionId }) => buildPostprocessGroups(
       batches[sessionId] ?? { results: [], failures: [] },
       sessionId,
       sessionLayouts[sessionId]?.pageCount ?? 0,
     ));
-  }, [batches, sessions, sessionLayouts, card]);
+  }, [batches, activeSessions, sessionLayouts, card]);
   const queue = useMemo(() => buildPostprocessQueue(groups), [groups]);
+  const activeSessionGroups = useMemo(
+    () => active ? groups.filter((group) => group.sessionId === active.sessionId) : [],
+    [active, groups],
+  );
+  const activeGroupIndex = active
+    ? activeSessionGroups.findIndex((group) => group.groupId === active.groupId)
+    : -1;
+  const navigateActiveGroup = (direction: -1 | 1) => {
+    const target = activeSessionGroups[activeGroupIndex + direction];
+    if (target) setActive(target);
+  };
 
   const handleQueueCurrent = useCallback((sessionId: string, groupId: string, itemId?: string) => {
     setQueueCurrent({ sessionId, groupId, itemId });
@@ -329,7 +388,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examS
   }, [view]);
   const issueGroups = useMemo(() => new Set(queue.map(item => `${item.sessionId}/${item.groupId}`)).size, [queue]);
   const uploaded = useMemo(() => Object.values(batches).flatMap(b => b.results).filter(r => r.saved).length, [batches]);
-  const remoteCancelledUploadCount = useMemo(() => sessions.reduce((count, { sessionId }) => {
+  const remoteCancelledUploadCount = useMemo(() => activeSessions.reduce((count, { sessionId }) => {
     if (metas[sessionId]?.status !== "cancelled") return count;
     const uploadCardId = card?.id ?? cardId;
     return count + (batches[sessionId]?.results ?? [])
@@ -341,7 +400,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examS
           && !isGroupQueued(cardId, sessionId, result.groupId)
           && !scannerUploadManager.hasGroupUpload(uploadCardId, result.groupId, sessionId);
       }).length;
-  }, 0), [batches, card?.id, cardId, metas, queueRevision, sessions]);
+  }, 0), [batches, card?.id, cardId, metas, queueRevision, activeSessions]);
 
   /**
    * 仅本地模式的「保存成绩入库」：扫描完成后本页会自动接管工作台视图，
@@ -361,7 +420,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examS
     try {
       let failures = 0;
       let savedGroups = 0;
-      for (const { sessionId } of sessions) {
+      for (const { sessionId } of activeSessions) {
         // 存疑卷一起提交（issue #352）：低置信度只作为复核标记，不拦入库。
         // failures 里的那些没有学号或没有完整页，本来就不在 results 里，跟着提交只会写出无主成绩。
         const groupIds = (batches[sessionId]?.results ?? [])
@@ -392,7 +451,7 @@ export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examS
       const uploadCardId = card?.id ?? cardId;
       let queued = 0;
       let missingVersion = false;
-      for (const { sessionId } of sessions) {
+      for (const { sessionId } of activeSessions) {
         if (metas[sessionId]?.status !== "cancelled") continue;
         for (const result of batches[sessionId]?.results ?? []) {
           if (result.saved || result.needsReviewCount > 0) continue;
@@ -412,6 +471,99 @@ export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examS
     } finally {
       setSavingAll(false);
     }
+  }
+
+  async function handleRetryGroups(targets: Array<{ sessionId: string; groupIds: string[] }>, regrade = false) {
+    const remote = isRemoteModeSelected() || isRemoteSelectedExam;
+    if (remote && regrade && (!isRemoteUploadOn() || (normalizedExamServerUrl && normalizedExamServerUrl !== readServerUrl()))) throw new Error("请先连接原上传服务器");
+    let version = "";
+    let latestRemoteCard: AnswerCard | null = null;
+    let needsLocalCardImport = false;
+    let localCardImported = false;
+    if (remote && regrade) {
+      const { local, remote: latest } = await loadPostprocessCards(cardId, localExam);
+      if (!latest || latest.id !== cardId) throw new Error("请连接原服务器，同步最新答案后再重判");
+      if (!local || layoutFingerprint(latest) !== layoutFingerprint(local)) throw new Error("答题卡版式已变化，请先核对原卷");
+      version = gradingVersion(latest);
+      latestRemoteCard = latest;
+      needsLocalCardImport = gradingVersion(local) !== version;
+    }
+    let official = 0;
+    const outcome = await runGroupBatches(targets, async (sessionId, groupIds) => {
+      if (remote && regrade) {
+        // 先核对/重判已上传到远端服务器的正式成绩；只有远端确认成功或本就未上传的卷，
+        // 才同步本机答题卡与预览缓存，避免远端失败时本机已被写成新分而服务端仍为旧分。
+        const uploadedOkIds: string[] = [];
+        const pendingIds: string[] = [];
+        const failedResults: Array<{ groupId: string; ok: boolean; message?: string }> = [];
+        const queue = [...groupIds];
+        async function remoteWorker() {
+          while (queue.length > 0) {
+            const groupId = queue.shift()!;
+            const student = batches[sessionId]?.results.find(row => row.groupId === groupId)?.studentId;
+            if (!student) {
+              failedResults.push({ groupId, ok: false, message: "找不到原卷学号" });
+              continue;
+            }
+            try {
+              const score = await scannerUploadManager.regradeUploaded(cardId, sessionId, groupId, student, version, remoteBoundExamId);
+              if (score) {
+                official++;
+                uploadedOkIds.push(groupId);
+              } else {
+                pendingIds.push(groupId);
+              }
+            } catch (error) {
+              failedResults.push({ groupId, ok: false, message: error instanceof Error ? error.message : "服务器重判失败" });
+            }
+          }
+        }
+        await Promise.all(Array.from({ length: Math.min(4, groupIds.length) }, remoteWorker));
+        const localCacheIds = [...uploadedOkIds, ...pendingIds];
+        if (!localCacheIds.length) return { results: failedResults };
+        try {
+          if (needsLocalCardImport && !localCardImported && latestRemoteCard) {
+            await importCardLocally(latestRemoteCard);
+            localCardImported = true;
+          }
+          const response = await channel.request(`/api/scanner/session/${encodeURIComponent(sessionId)}/regrade`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ groupIds: localCacheIds, cacheOnly: true }),
+          });
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.message || "本机预览缓存同步失败");
+          return {
+            ...data,
+            results: [...failedResults, ...(Array.isArray(data.results) ? data.results : [])],
+          };
+        } catch (localErr) {
+          const reason = localErr instanceof Error ? localErr.message : "本机预览缓存同步失败";
+          return {
+            results: [
+              ...failedResults,
+              ...uploadedOkIds.map(groupId => ({ groupId, ok: true })),
+              ...pendingIds.map(groupId => ({ groupId, ok: false, message: reason })),
+            ],
+            warnings: uploadedOkIds.length
+              ? [`服务器已重判 ${uploadedOkIds.length} 份正式成绩，但本机预览缓存同步失败（${reason}），请稍后刷新`]
+              : undefined,
+          };
+        }
+      }
+      const url = regrade ? `/api/scanner/session/${encodeURIComponent(sessionId)}/regrade` : channel.retryGroupsUrl(sessionId);
+      const response = await channel.request(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ groupIds, ...(remote ? { previewOnly: true } : {}) }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || "批次处理失败");
+      return data;
+    });
+    await reload();
+    if (official) outcome.messages.push(`服务器已重判 ${official} 份正式成绩`);
+    return outcome;
   }
 
   async function handleDelete(targets: Array<{ sessionId: string; groupIds: string[] }>, force: boolean) {
@@ -484,6 +636,18 @@ export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examS
     }
   }
 
+  async function handleDeleteSession(sessionId: string) {
+    if ((batches[sessionId]?.results.length ?? 0) > 0) {
+      throw new Error("该批次仍保留答卷，不能直接清理会话");
+    }
+    const response = await channel.request(`/api/scanner/scan/${sessionId}`, { method: "DELETE" });
+    const data = await response.json().catch(() => ({} as { message?: string }));
+    if (!response.ok) throw new Error(data.message || "清理空会话失败");
+    setRemovedSessions(previous => new Set(previous).add(sessionId));
+    onSessionRemoved?.(sessionId);
+    notify.success("空扫描批次已清理");
+  }
+
   /**
    * 处理完一条之后重拉。首传已在 reload 里对全部识别成功的组排队（存疑卷也算）。
    * 这里只补「还没传过」的失败/冲突保留份；已经传过的组不再建第二份回执。
@@ -511,6 +675,11 @@ export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examS
     if (!result || !meta) {
       if (wasAbnormal) notify.error("没有找到可补传的识别结果");
       else if (alreadyQueued) notify.info("该卷已随本批上传，本机改动不再重复上传；服务器成绩请走 Web 成绩修改。");
+      return;
+    }
+    // 只修完一部分问题就保存时同样不得补传：与首传口径一致，存疑题必须全部复核。
+    if (result.needsReviewCount > 0) {
+      notify.info(`该卷仍有 ${result.needsReviewCount} 题存疑待复核，复核完成后再补传`);
       return;
     }
     const inPage = sessionId in fresh.batches;
@@ -634,7 +803,12 @@ export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examS
         <PostprocessResultsView
           groups={groups}
           channel={channel}
+          sessions={activeSessions}
+          remote={isRemoteUploadOn()}
           onDelete={handleDelete}
+          onDeleteSession={handleDeleteSession}
+          onRetryGroups={handleRetryGroups}
+          onRegradeGroups={targets => handleRetryGroups(targets, true)}
           onSaveAll={isRemoteModeSelected()
             ? (isRemoteUploadOn() && remoteCancelledUploadCount > 0 ? saveAllRemote : undefined)
             : (isRemoteSelectedExam ? undefined : saveAllLocal)}
@@ -668,6 +842,10 @@ export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examS
             draftOnly={isRemoteModeSelected() || isRemoteSelectedExam}
             highlightQuestion={highlight}
             visible={view === "correction"}
+            userId={userId}
+            hasPrevGroup={activeGroupIndex > 0}
+            hasNextGroup={activeGroupIndex >= 0 && activeGroupIndex < activeSessionGroups.length - 1}
+            onNavigateGroup={navigateActiveGroup}
             onUploadAbandoned={() => queuedByPage.current.delete(`${active.sessionId}/${active.groupId}`)}
             onSaved={() => syncAfterFix(active.sessionId, active.groupId)}
           />
@@ -781,6 +959,8 @@ function ensureFirstUploads(
   let missingVersion = false;
   for (const [sessionId, batch] of Object.entries(batches)) {
     for (const result of batch.results) {
+      // 存疑卷在老师确认前不得自动上传；确认后的补传走 syncAfterFix。
+      if (result.needsReviewCount > 0) continue;
       const key = `${sessionId}/${result.groupId}`;
       if (deleting.has(key) || suppressed.has(key)) continue;
       const outcome = queueCleanGroup(cardId, uploadCardId, sessionId, metas[sessionId], result, queued);

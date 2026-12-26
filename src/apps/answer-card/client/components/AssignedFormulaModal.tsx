@@ -138,9 +138,19 @@ export function AssignedFormulaModal({ examId, examName, subject, onClose, onSav
                 control={
                   <Checkbox
                     checked={formula?.enabled ?? false}
-                    onCheckedChange={(checked) =>
-                      setFormula((f) => (f ? { ...f, enabled: checked === true } : null))
-                    }
+                    onCheckedChange={(checked) => {
+                      if (checked !== true) {
+                        setFormula((f) => (f ? { ...f, enabled: false } : null));
+                        return;
+                      }
+                      // 从未配置过公式时勾选「启用」必须生出一份可编辑配置，不能继续是 null。
+                      const preset = presets[0]?.formula;
+                      setFormula((f) => f
+                        ? { ...f, enabled: true }
+                        : preset
+                          ? { ...structuredClone(preset), enabled: true }
+                          : { type: "proportional", params: { minIn: 0, maxIn: 0, minOut: 0, maxOut: 0 }, enabled: true });
+                    }}
                     disabled={formula?.type === "custom"}
                   />
                 }

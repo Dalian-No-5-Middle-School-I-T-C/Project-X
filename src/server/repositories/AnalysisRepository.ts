@@ -1650,6 +1650,28 @@ export class AnalysisRepository {
       const prevStudents = await this.db.all(`SELECT student_id, total_score FROM student_scores WHERE exam_id = ? ORDER BY total_score DESC`, prevExam.id) as any[];
       competitionRank(prevStudents, (r: any) => r.total_score, (r: any, rank: number) => prevRankMap.set(r.student_id, rank));
     }
+    // 「需要复核」的数据源是扫描回执里保存的识别结论；学号文本列在 MariaDB 上可能与
+    // users 的排序规则不同，不能直接 JOIN 比较，按回执逐条解析后再按学号匹配。
+    const receiptRows = await this.db.all(
+      `SELECT student_id, student_number, result_json FROM scanner_submissions
+       WHERE exam_id = ? AND state = 'saved' AND result_json IS NOT NULL
+       ORDER BY session_id ASC, group_id ASC`,
+      examId
+    ) as Array<{ student_id: number | null; student_number: string; result_json: string }>;
+    const needsReviewById = new Map<number, boolean>();
+    const needsReviewByNumber = new Map<string, boolean>();
+    for (const receipt of receiptRows) {
+      let flagged: boolean;
+      try {
+        const parsed = JSON.parse(receipt.result_json) as { needsReviewCount?: number };
+        flagged = Number(parsed.needsReviewCount ?? 0) > 0;
+      } catch {
+        // 旧版回执可能不是合法 JSON；没有可信结论时不标记复核。
+        continue;
+      }
+      if (receipt.student_id != null) needsReviewById.set(Number(receipt.student_id), flagged);
+      else needsReviewByNumber.set(String(receipt.student_number), flagged);
+    }
 
     const toRow = (s: any) => {
       const prevRank = prevRankMap.get(s.student_id) ?? null;
@@ -1658,6 +1680,10 @@ export class AnalysisRepository {
       if (displayMode === "deviation") dv = populationStd > 0 ? Math.round((50 + 10 * (s.total_score - populationMean) / populationStd) * 10) / 10 : 50;
       else if (displayMode === "zscore") dv = populationStd > 0 ? Math.round(((s.total_score - populationMean) / populationStd) * 100) / 100 : 0;
       else if (displayMode === "percentile") dv = rankPercentile(s.gradeRank, allStudents.length);
+      // 学号可被复用：已绑定学生 ID 的回执优先按 ID 匹配，只有旧回执才退回学号。
+      const needsReview = needsReviewById.has(Number(s.student_id))
+        ? needsReviewById.get(Number(s.student_id))!
+        : (needsReviewByNumber.get(String(s.student_number)) ?? false);
       return {
         studentId: s.student_id,
         studentNumber: s.student_number,
@@ -1675,6 +1701,7 @@ export class AnalysisRepository {
         displayValue: dv,
         objectiveScore: s.objective_score,
         subjectiveScore: s.subjective_score,
+        needsReview,
       };
     };
 

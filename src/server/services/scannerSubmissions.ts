@@ -1,14 +1,17 @@
 import { resolveScannerExam } from "./scannerExam";
 import { getMysqlDb, buildUpsertSQL, type DbAdapter } from "../db";
-import type { AnswerCard } from "../../shared/types";
+import type { AnswerCard, SubjectiveQuestionGrade, SubjectiveQuestionNumber } from "../../shared/types";
 import type { CombinedStudentResult } from "../../shared/grading";
+import { CardRepository } from "../repositories/CardRepository";
+import { objectiveMinimumScore, objectiveQuestionDefinitions } from "../../shared/grading";
+import { gradingVersion, layoutFingerprint } from "../../shared/cardVersion";
 import type { ScanBatchResponse, ScanConflictCard, ScanBatchPage } from "../../shared/scanPages";
-import { validateSessionGroupStructure, collectSessionResults, gradeSessionGroup, groupSessionPages, legacySessionBlockReason } from "../../apps/answer-card/server/scanner/session-results";
-import { listScanRecordsGroupedByStudent, type ScanRecordWithResult, type StudentGradingResultRow } from "../../apps/answer-card/server/database/scan-store";
+import { validateSessionGroupStructure, collectSessionResults, gradeSessionGroup, groupSessionPages, legacySessionBlockReason, type SavedSessionGrade } from "../../apps/answer-card/server/scanner/session-results";
+import { listScanRecordsGroupedByStudent, upsertStudentGradingResult, type ScanRecordWithResult, type StudentGradingResultRow } from "../../apps/answer-card/server/database/scan-store";
 import { persistScannerResultToMainDb } from "./scannerResultPersistence";
-import { recomputeExamRankings } from "./rankingUpdate";
+import { recomputeExamRankings, roundScore } from "./rankingUpdate";
 import { analysisCache } from "./analysisCache";
-import { assertCorrectionPageProvenance } from "./scanCorrectionProvenance";
+import { assertCorrectionPageProvenance, needsCorrectionProvenance, upgradeSessionLayoutVersions } from "./scanCorrectionProvenance";
 import { ensureExamParticipants, isExamParticipant } from "./examParticipants";
 import { databaseTimestamp } from "../db/timestamp";
 import { markScoreMutated } from "./examPublishEvents";
@@ -18,7 +21,18 @@ import { retireSupersededCropImages } from "./AnswerBlockCropService";
 
 /** Resolve persisted receipt ownership, including retries after exam closure. */
 export async function findSavedScannerOwners(db: DbAdapter, sessionId: string, groupId: string,
-  studentNumber: string, cardId: string): Promise<Array<{ exam_id: number; student_id: number }>> {
+  studentNumber: string, cardId: string, studentId?: number | null): Promise<Array<{ exam_id: number; student_id: number }>> {
+  if (studentId != null) {
+    // 新回执在学生首次入库时就绑定了账号 ID，不再跟随可能被复用的学号。
+    return db.all<{ exam_id: number; student_id: number }>(
+      `SELECT s.exam_id, ss.student_id FROM scanner_submissions s
+       JOIN exams e ON e.id = s.exam_id
+       JOIN student_scores ss ON ss.exam_id = s.exam_id AND ss.student_id = s.student_id
+       WHERE s.session_id = ? AND s.group_id = ? AND s.student_number = ? AND s.student_id = ? AND s.state = 'saved'
+         AND e.card_id = ?
+         AND NOT EXISTS (SELECT 1 FROM exam_archives ea WHERE ea.exam_id = e.id AND ea.is_deleted = 1)`,
+      sessionId, groupId, studentNumber, studentId, cardId);
+  }
   return db.all<{ exam_id: number; student_id: number }>(
     `SELECT s.exam_id, ss.student_id FROM scanner_submissions s
      JOIN exams e ON e.id = s.exam_id
@@ -35,13 +49,15 @@ export async function findSavedScannerOwners(db: DbAdapter, sessionId: string, g
 
 interface Receipt {
   exam_id: number; session_id: string; group_id: string; student_number: string;
+  student_id: number | null;
   state: string; previously_saved: number; pages_json: string;
   result_json: string | null; score_snapshot: string | null;
 }
 
 /** Bind only the pages owned by a saved receipt, in the caller's save transaction. */
 export async function linkSavedScannerCrops(db: DbAdapter, cardId: string, receipt: Receipt): Promise<void> {
-  const owners = await findSavedScannerOwners(db, receipt.session_id, receipt.group_id, receipt.student_number, cardId);
+  const owners = await findSavedScannerOwners(db, receipt.session_id, receipt.group_id, receipt.student_number, cardId,
+    receipt.student_id ?? null);
   if (owners.length !== 1 || Number(owners[0].exam_id) !== Number(receipt.exam_id)) {
     throw new Error("扫描成绩回执归属缺失或不唯一，切图关联未完成");
   }
@@ -270,7 +286,9 @@ export async function discardScannerGroup(card: AnswerCard, sessionId: string, g
 
 async function restoreScoreSnapshot(tx: DbAdapter, row: Receipt): Promise<void> {
   const examId = row.exam_id;
-  const user = await tx.get<{ id: number }>("SELECT id FROM users WHERE student_number = ?", row.student_number);
+  const user = row.student_id != null
+    ? await tx.get<{ id: number }>("SELECT id FROM users WHERE id = ? AND role_id = 3", row.student_id)
+    : await tx.get<{ id: number }>("SELECT id FROM users WHERE student_number = ?", row.student_number);
   if (!user) throw new Error("订正学号不在学生名单中");
   const roster = await ensureExamParticipants(tx, examId);
   if (roster.rosterKnown && roster.participantCount > 0 && !await isExamParticipant(tx, examId, user.id)) throw new Error("订正学号不在应考名单中");
@@ -316,17 +334,19 @@ export async function recoverScannerSubmissionSnapshot(examId: number, sessionId
       if (studentNumber) {
         if (sessionId !== `legacy:${examId}`) throw new Error("扫描原卷请通过会话订正学号");
         if (row.state === "saved") throw new Error("成绩已保存，请先处理重复冲突");
+        const target = await tx.get<{ id: number }>("SELECT id FROM users WHERE student_number=? AND role_id=3", studentNumber);
+        if (!target) throw new Error("订正学号不在学生名单中");
         const existingSources = await receipts(tx, examId);
         if (!existingSources.some(r => r.student_number === studentNumber && (r.result_json || r.score_snapshot))) {
           const otherScore = await tx.get<{ student_id: number }>("SELECT ss.* FROM student_scores ss JOIN users u ON u.id = ss.student_id WHERE ss.exam_id = ? AND u.student_number = ?", examId, studentNumber);
           if (otherScore) {
             const questions = await tx.all("SELECT * FROM question_scores WHERE exam_id = ? AND student_id = ?", examId, otherScore.student_id);
             await tx.run(buildUpsertSQL(tx.dialect, "scanner_submissions",
-              ["exam_id", "session_id", "group_id", "student_number", "state", "previously_saved", "pages_json", "score_snapshot"], ["exam_id", "session_id", "group_id"]),
-              examId, `legacy:${examId}`, String(otherScore.student_id), studentNumber, "saved", 1, "[]", JSON.stringify({ score: otherScore, questions }));
+              ["exam_id", "session_id", "group_id", "student_number", "student_id", "state", "previously_saved", "pages_json", "score_snapshot"], ["exam_id", "session_id", "group_id"]),
+              examId, `legacy:${examId}`, String(otherScore.student_id), studentNumber, otherScore.student_id, "saved", 1, "[]", JSON.stringify({ score: otherScore, questions }));
           }
         }
-        await tx.run("UPDATE scanner_submissions SET student_number = ?, state = 'pending' WHERE exam_id = ? AND session_id = ? AND group_id = ?", studentNumber, examId, row.session_id, groupId);
+        await tx.run("UPDATE scanner_submissions SET student_number = ?, student_id = ?, state = 'pending' WHERE exam_id = ? AND session_id = ? AND group_id = ?", studentNumber, target.id, examId, row.session_id, groupId);
         const current = await receipts(tx, examId);
         for (const number of new Set([row.student_number, studentNumber])) {
           if (current.filter(r => r.student_number === number).length > 1) await withdraw(tx, examId, number);
@@ -346,6 +366,367 @@ export async function recoverScannerSubmissionSnapshot(examId: number, sessionId
   });
 }
 
+export type ScannerRegradeItemResult = {
+  groupId: string;
+  ok: boolean;
+  status?: "regraded" | "unchanged";
+  saved?: boolean;
+  totalScore?: number;
+  message?: string;
+};
+
+type StoredQuestionScore = {
+  question_number: number | string;
+  score_type: string;
+  score: number | null;
+  selected_options: string | null;
+  manually_modified: number | null;
+};
+
+function sameStoredScore(left: unknown, right: unknown): boolean {
+  if (left == null || right == null) return left == null && right == null;
+  const a = Number(left);
+  const b = Number(right);
+  return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 1e-9;
+}
+
+/** 保留的人工分同样受当前满分约束：改小满分后旧分不能以 5/3 的形式继续参与总分。 */
+function clampPreservedScore(score: unknown, maxScore: number, minimum = 0): number {
+  const value = Number(score);
+  const max = Number.isFinite(maxScore) ? Math.max(0, maxScore) : 0;
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(minimum, Math.min(value, max));
+}
+
+/** Keep teacher/online-review marks authoritative while applying current answer keys and rules. */
+async function preserveReviewedScannerScores(tx: DbAdapter, examId: number, studentId: number,
+  result: CombinedStudentResult, card: AnswerCard): Promise<CombinedStudentResult> {
+  const stored = await tx.all<StoredQuestionScore>(
+    "SELECT question_number,score_type,score,selected_options,manually_modified FROM question_scores WHERE exam_id=? AND student_id=?",
+    examId, studentId,
+  );
+  const rules = new Map(card.bodyBlocks.flatMap(block => block.type === "objective" ? objectiveQuestionDefinitions(block) : [])
+    .map(q => [q.questionNumber, q.scoringRule]));
+  const objectiveQuestions = result.objectiveQuestions.map(question => {
+    const prior = stored.find(row => row.score_type === "objective" && String(row.question_number) === String(question.questionNumber));
+    if (!prior || !Number(prior.manually_modified ?? 0)) return question;
+    let selectedOptions = question.selectedOptions;
+    try {
+      const parsed = prior.selected_options ? JSON.parse(prior.selected_options) : null;
+      if (Array.isArray(parsed) && parsed.every(value => typeof value === "string")) selectedOptions = parsed;
+    } catch { /* retain the recognized options if an old manual row is malformed */ }
+    return { ...question, score: clampPreservedScore(prior.score ?? 0, question.maxScore,
+      objectiveMinimumScore(question.maxScore, rules.get(question.questionNumber))), selectedOptions };
+  });
+  const recognizedSubjective = new Map(result.subjectiveQuestions.map(question => [String(question.questionNumber), question]));
+  const storedSubjective = new Map(stored
+    .filter(row => row.score_type === "subjective" && row.score !== null)
+    .map(row => [String(row.question_number), Number(row.score)]));
+  type SubjectiveDefinition = { id: string; number: SubjectiveQuestionNumber; score: number };
+  const subjectiveDefinitions: SubjectiveDefinition[] = card.bodyBlocks.flatMap(block =>
+    block.type === "subjective" ? block.questions.map(question => ({
+      id: question.id,
+      number: question.number,
+      score: question.score,
+    })) : []
+  );
+  const subjectiveQuestions: SubjectiveQuestionGrade[] = subjectiveDefinitions.flatMap(definition => {
+    const key = String(definition.number);
+    const recognized = recognizedSubjective.get(key);
+    const storedScore = storedSubjective.get(key);
+    if (!recognized && storedScore === undefined) return [];
+    const maxScore = Number.isFinite(definition.score) ? Math.max(0, definition.score) : 0;
+    if (recognized) {
+      // 红笔识别、网上阅卷与仲裁分都优先于按答案键重判出的新分。
+      return [{
+        ...recognized,
+        score: storedScore !== undefined ? clampPreservedScore(storedScore, recognized.maxScore) : recognized.score,
+      }];
+    }
+    // 禁用分数格的主观题不会出现在原生识别数组中，但已保存的网阅分仍是正式成绩。
+    return [{
+      questionId: definition.id,
+      questionNumber: definition.number,
+      score: clampPreservedScore(storedScore, maxScore),
+      maxScore,
+      status: "ok",
+      needsReview: false,
+      confidence: 1,
+      validCells: [],
+      invalidCells: [],
+      message: "保留已保存的人工/网阅成绩",
+    }];
+  });
+  const objectiveScore = roundScore(objectiveQuestions.reduce((sum, question) => sum + question.score, 0));
+  const objectiveMaxScore = roundScore(objectiveQuestions.reduce((sum, question) => sum + question.maxScore, 0));
+  const subjectiveScore = roundScore(subjectiveQuestions.reduce((sum, question) => sum + question.score, 0));
+  const subjectiveMaxScore = roundScore(subjectiveQuestions.reduce((sum, question) => sum + question.maxScore, 0));
+  return {
+    ...result, objectiveQuestions, subjectiveQuestions,
+    objectiveScore, objectiveMaxScore, subjectiveScore, subjectiveMaxScore,
+    totalScore: roundScore(objectiveScore + subjectiveScore),
+    totalMaxScore: roundScore(objectiveMaxScore + subjectiveMaxScore),
+  };
+}
+
+/**
+ * 重判是否真的改变成绩：只比逐题得分、分项分与总分。
+ * result_json 与识别结果里还有 correctOptions 等判分元数据，答案键调整而学生得分不变时
+ * 它们也会变化，不能据此触发撤回公布与改分审计。
+ */
+async function scannerResultScoresChanged(tx: DbAdapter, examId: number, studentId: number,
+  priorScore: Record<string, unknown>, result: CombinedStudentResult): Promise<boolean> {
+  if (!sameStoredScore(priorScore.objective_score, result.objectiveScore)
+    || !sameStoredScore(priorScore.subjective_score, result.subjectiveScore)
+    || !sameStoredScore(priorScore.total_score, result.totalScore)) return true;
+  const stored = await tx.all<{ question_number: number | string; score_type: string; score: number | null }>(
+    "SELECT question_number,score_type,score FROM question_scores WHERE exam_id=? AND student_id=?",
+    examId, studentId,
+  );
+  const byKey = new Map(stored.map(row => [`${row.score_type}:${String(row.question_number)}`, row.score]));
+  for (const question of result.objectiveQuestions) {
+    const key = `objective:${String(question.questionNumber)}`;
+    if (!byKey.has(key) || !sameStoredScore(byKey.get(key), question.score)) return true;
+    byKey.delete(key);
+  }
+  for (const question of result.subjectiveQuestions) {
+    const key = `subjective:${String(question.questionNumber)}`;
+    if (!byKey.has(key) || !sameStoredScore(byKey.get(key), question.score)) return true;
+    byKey.delete(key);
+  }
+  return false;
+}
+
+/**
+ * 分数未变时也要刷新逐题元数据（满分、选项、题目标识），避免改分上限与分析沿用旧值。
+ * 这里只写元数据，不触发公布撤回或改分审计。
+ */
+async function refreshScannerQuestionMetadata(tx: DbAdapter, examId: number, studentId: number,
+  result: CombinedStudentResult): Promise<void> {
+  for (const question of result.objectiveQuestions) {
+    await tx.run(
+      "UPDATE question_scores SET max_score=?, selected_options=? WHERE exam_id=? AND student_id=? AND question_number=? AND score_type='objective'",
+      question.maxScore, JSON.stringify(question.selectedOptions), examId, studentId, question.questionNumber,
+    );
+  }
+  for (const question of result.subjectiveQuestions) {
+    await tx.run(
+      "UPDATE question_scores SET max_score=?, question_id=? WHERE exam_id=? AND student_id=? AND question_number=? AND score_type='subjective'",
+      question.maxScore, question.questionId, examId, studentId, String(question.questionNumber),
+    );
+  }
+}
+
+/**
+ * Regrade selected complete papers from their stored OMR. This never invokes OCR.
+ * Saved receipts are updated atomically with scores, audit, publication policy,
+ * rankings and assigned scores; a repeated identical request performs no score write.
+ */
+export async function regradeScannerGroups(card: AnswerCard, sessionId: string, groupIds: readonly string[],
+  actorId: number | null = null, mode: "local" | "cache" | { recordId: string; studentNumber: string } = "local"): Promise<{ ok: boolean; results: ScannerRegradeItemResult[] }> {
+  return enqueueScannerSubmission(async () => {
+    const db = getMysqlDb();
+    const session = await db.get<{ card_id: string; status: string }>(
+      "SELECT card_id,status FROM twain_scan_sessions WHERE id=?", sessionId);
+    if (!session || session.card_id !== card.id) throw new Error("原扫描会话与答题卡不匹配");
+    if (session.status === "scanning") throw new Error("扫描会话仍在进行，请完成后再重判");
+    const records = (await listScanRecordsGroupedByStudent(sessionId, undefined, db)).flatMap(group => group.records);
+    const { groups, pageCount } = groupSessionPages(card, records);
+    const legacyBlock = legacySessionBlockReason({ pageCount, sided: card.sided, records, groups });
+    const studentGroups = new Map<string, number>();
+    for (const [, rows] of groups) {
+      const numbers = new Set(rows.map(row => row.record.student_id).filter((id): id is string => Boolean(id)));
+      for (const number of numbers) studentGroups.set(number, (studentGroups.get(number) ?? 0) + 1);
+    }
+    const results: ScannerRegradeItemResult[] = [];
+    const succeededGroupIds = new Set<string>();
+    for (const groupId of [...new Set(groupIds)]) {
+      try {
+        const rows = groups.get(groupId);
+        if (!rows) throw new Error("答题卡分组不存在");
+        if (legacyBlock) throw new Error(legacyBlock);
+        validateSessionGroupStructure(card, rows, pageCount);
+        const numbers = [...new Set(rows.map(row => row.record.student_id).filter((id): id is string => Boolean(id)))];
+        if (numbers.length !== 1 || !numbers[0]) throw new Error("未识别到唯一学号，请先订正后重判");
+        if ((studentGroups.get(numbers[0]) ?? 0) > 1) throw new Error("同一学号出现多份答题卡，请先处理重复卷");
+        const studentNumber = numbers[0];
+        const resolved = await resolveScannerExam(card.id, sessionId, db);
+        const outcome = await db.transaction(async tx => {
+          if (resolved.exam) await lockExam(tx, resolved.exam.id);
+          const txSession = await tx.get<{ card_id: string; status: string }>(
+            "SELECT card_id,status FROM twain_scan_sessions WHERE id=?", sessionId);
+          if (!txSession || txSession.card_id !== card.id) throw new Error("原扫描会话与答题卡不匹配");
+          if (txSession.status === "scanning") throw new Error("扫描会话仍在进行，请完成后再重判");
+          const txResolved = await resolveScannerExam(card.id, sessionId, tx);
+          if ((txResolved.exam?.id ?? null) !== (resolved.exam?.id ?? null)) {
+            throw new Error("扫描会话关联考试已变化，请刷新后重判");
+          }
+          const current = await new CardRepository(tx).findById(card.id);
+          if (!current || gradingVersion(current) !== gradingVersion(card) || layoutFingerprint(current) !== layoutFingerprint(card)) {
+            throw new Error("答题卡版式或判分规则已变化，请刷新后重判");
+          }
+          const txRecords = (await listScanRecordsGroupedByStudent(sessionId, undefined, tx)).flatMap(group => group.records);
+          const { groups: txGroups, pageCount: txPageCount } = groupSessionPages(current, txRecords);
+          const txLegacyBlock = legacySessionBlockReason({ pageCount: txPageCount, sided: current.sided, records: txRecords, groups: txGroups });
+          if (txLegacyBlock) throw new Error(txLegacyBlock);
+          const txRows = txGroups.get(groupId);
+          if (!txRows) throw new Error("答题卡分组已变化，请刷新后重判");
+          validateSessionGroupStructure(current, txRows, txPageCount);
+          const txNumbers = [...new Set(txRows.map(row => row.record.student_id).filter((id): id is string => Boolean(id)))];
+          if (txNumbers.length !== 1 || txNumbers[0] !== studentNumber) {
+            throw new Error("原卷学号已变化，请刷新后重判");
+          }
+          const txStudentGroupCount = [...txGroups.values()].filter(g => g.some(row => row.record.student_id === studentNumber)).length;
+          if (txStudentGroupCount > 1) throw new Error("同一学号出现多份答题卡，请先处理重复卷");
+          await upgradeSessionLayoutVersions(tx, current, sessionId, { updateGradingVersion: false });
+          const sessionVersion = await tx.get<{ card_version: string | null; layout_fingerprint: string | null; grading_version: string | null; version_source: string }>(
+            "SELECT card_version,layout_fingerprint,grading_version,version_source FROM twain_scan_sessions WHERE id=?", sessionId);
+          const provenanceRequired = sessionVersion
+            ? needsCorrectionProvenance({ card_id: card.id, ...sessionVersion }) : false;
+          for (const { record } of txRows) {
+            const fingerprint = await assertCorrectionPageProvenance(tx, current, record.id);
+            if (!fingerprint && provenanceRequired) throw new Error("此旧卷尚未完成原图与答题卡版本核验，请打开整卡改分，重新识别并保存");
+            await tx.run("UPDATE scan_correction_pages SET grading_version=? WHERE source_type='twain_scan_record' AND source_id=?",
+              gradingVersion(current), record.id);
+          }
+          const computed = gradeSessionGroup(current, txRows, studentNumber);
+          let result = computed, saved = false, changed = true;
+          const receipt = mode !== "cache" && txResolved.exam ? await tx.get<Receipt>(
+            "SELECT * FROM scanner_submissions WHERE exam_id=? AND session_id=? AND group_id=? AND state='saved'",
+            txResolved.exam.id, sessionId, groupId) : undefined;
+          if (typeof mode === "object" && (!receipt || studentNumber !== mode.studentNumber ||
+              !txRows.some(({ record }) => record.id === mode.recordId) ||
+              !(JSON.parse(receipt.pages_json) as ScanBatchPage[]).some(page => page.recordId === mode.recordId))) {
+            throw new Error("原卷与入库回执已变化，请重新核对");
+          }
+          if (receipt) {
+            // 学号可以被改给另一名学生复用；重判必须按首次入库时绑定的账号 ID 写分，
+            // 并与原卷当前学号交叉核对。旧回执没有这个绑定，不能凭学号猜测归属。
+            if (receipt.student_id == null) throw new Error("扫描成绩回执缺少稳定的学生归属，请人工核对后重新保存");
+            if (receipt.student_number !== studentNumber) throw new Error("原卷学号与成绩回执不一致，请人工核对后处理");
+            const related = await tx.all<{ group_id: string }>(
+              "SELECT group_id FROM scanner_submissions WHERE exam_id=? AND student_number=? AND state NOT IN ('superseded','discarded')",
+              txResolved.exam!.id, studentNumber);
+            if (related.length !== 1) throw new Error("重复学号：所有相关答题卡需订正后重新保存");
+            const user = await tx.get<{ id: number }>("SELECT id FROM users WHERE id=? AND role_id=3", receipt.student_id);
+            const numberOwner = await tx.get<{ id: number }>("SELECT id FROM users WHERE student_number=?", studentNumber);
+            if (!user || !numberOwner || Number(numberOwner.id) !== Number(user.id)) {
+              throw new Error("原卷学号与成绩回执归属不一致，请人工核对后处理");
+            }
+            const priorScore = await tx.get<Record<string, unknown>>(
+              "SELECT * FROM student_scores WHERE exam_id=? AND student_id=?", txResolved.exam!.id, user.id);
+            if (!priorScore) throw new Error("扫描成绩回执缺少正式成绩，无法重判");
+            result = await preserveReviewedScannerScores(tx, txResolved.exam!.id, user.id, computed, current);
+            changed = await scannerResultScoresChanged(tx, txResolved.exam!.id, user.id, priorScore, result);
+            if (changed) {
+              await persistScannerResultToMainDb(card.id, result, true, {
+                db: tx, examId: txResolved.exam!.id, actorId, studentId: user.id,
+              });
+              await tx.run(
+                "INSERT INTO answer_overrides (exam_id,card_id,question_number,score_type,override_type,old_value,new_value,created_by,created_at) VALUES (?,?,NULL,'objective','regrade',?,?,?,?)",
+                txResolved.exam!.id, card.id,
+                JSON.stringify({ sessionId, groupId, studentNumber, totalScore: priorScore.total_score,
+                  objectiveScore: priorScore.objective_score, subjectiveScore: priorScore.subjective_score }),
+                JSON.stringify({ sessionId, groupId, studentNumber, totalScore: result.totalScore,
+                  objectiveScore: result.objectiveScore, subjectiveScore: result.subjectiveScore,
+                  gradingVersion: gradingVersion(current) }), actorId, databaseTimestamp(),
+              );
+              const recalc = await recomputeExamRankings(tx, txResolved.exam!.id);
+              if (!recalc.assignedScoresRecalculated) throw new Error(`赋分重算失败，重判未保存：${recalc.assignedScoreError}`);
+            } else {
+              await refreshScannerQuestionMetadata(tx, txResolved.exam!.id, user.id, result);
+            }
+            await tx.run("UPDATE scanner_submissions SET result_json=? WHERE exam_id=? AND session_id=? AND group_id=?",
+              JSON.stringify({ ...result, gradingVersion: gradingVersion(current) }), txResolved.exam!.id, sessionId, groupId);
+            saved = true;
+          } else {
+            const cached = await tx.get<StudentGradingResultRow>(
+              "SELECT * FROM twain_student_grading_results WHERE session_id=? AND student_id=?", sessionId, studentNumber);
+            changed = !cached || cached.objective_json !== JSON.stringify(result.objectiveQuestions)
+              || cached.subjective_json !== JSON.stringify(result.subjectiveQuestions)
+              || Number(cached.total_score) !== result.totalScore || Number(cached.max_score) !== result.totalMaxScore
+              || Number(cached.page_count) !== result.pageCount;
+          }
+          // Refresh per-page consumers without touching the recognized answers or invoking OMR.
+          for (const page of computed.pages) {
+            await tx.run("UPDATE twain_recognition_results SET total_score=?,max_score=?,grade_status='done' WHERE scan_record_id=?",
+              page.totalScore, page.totalMaxScore, page.recordId);
+          }
+          if (changed || receipt) await upsertStudentGradingResult({
+            sessionId, studentId: studentNumber,
+            objectiveJson: JSON.stringify(result.objectiveQuestions),
+            subjectiveJson: JSON.stringify(result.subjectiveQuestions),
+            totalScore: result.totalScore, maxScore: result.totalMaxScore, pageCount: result.pageCount,
+          }, tx);
+          return { changed, saved, result };
+        });
+        if (outcome.saved) analysisCache.invalidateExam(resolved.exam!.id);
+        succeededGroupIds.add(groupId);
+        results.push({ groupId, ok: true, status: outcome.changed ? "regraded" : "unchanged",
+          saved: outcome.saved, totalScore: outcome.result.totalScore });
+      } catch (error) {
+        results.push({ groupId, ok: false, message: error instanceof Error ? error.message : "重判失败" });
+      }
+    }
+    if (groups.size > 0 && succeededGroupIds.size === groups.size) {
+      const resolvedEnd = await resolveScannerExam(card.id, sessionId, db);
+      await db.transaction(async tx => {
+        if (resolvedEnd.exam) await lockExam(tx, resolvedEnd.exam.id);
+        const current = await new CardRepository(tx).findById(card.id);
+        if (current && gradingVersion(current) === gradingVersion(card) && layoutFingerprint(current) === layoutFingerprint(card)) {
+          await tx.run("UPDATE twain_scan_sessions SET grading_version=? WHERE id=?", gradingVersion(current), sessionId);
+        }
+      });
+    }
+    return { ok: results.every(result => result.ok), results };
+  });
+}
+
+/** Read one session at a time. Group IDs are only unique within that session. */
+export async function readSavedGroupScores(db: DbAdapter, examId: number,
+  savedRows: readonly Pick<Receipt, "group_id" | "student_number" | "student_id">[]) {
+  const savedGroups = new Map<string, Pick<CombinedStudentResult, "objectiveScore" | "subjectiveScore" | "totalScore">>();
+  // Keep student-number matching in SQL: MariaDB may compare case/accent
+  // insensitively, and old users/receipt columns can have different collations.
+  // Binding each number preserves the original comparison without a column
+  // join, while bounded UNION batches avoid a database round trip per receipt.
+  for (let start = 0; start < savedRows.length; start += 100) {
+    const chunk = savedRows.slice(start, start + 100);
+    const found = await db.all<{ group_id: string; total_score: number; objective_score: number; subjective_score: number }>(chunk.map(() =>
+      `SELECT ? AS group_id, ss.total_score, ss.objective_score, ss.subjective_score
+        FROM student_scores ss JOIN users u ON u.id = ss.student_id
+        WHERE ss.exam_id = ? AND u.student_number = ? AND (? IS NULL OR ss.student_id = ?)`
+    ).join(" UNION ALL "), ...chunk.flatMap(row => [row.group_id, examId, row.student_number, row.student_id, row.student_id]));
+    for (const row of found) savedGroups.set(row.group_id, {
+      totalScore: Number(row.total_score),
+      objectiveScore: Number(row.objective_score),
+      subjectiveScore: Number(row.subjective_score),
+    });
+  }
+  return savedGroups;
+}
+
+function cardMaxScores(card: AnswerCard): Pick<CombinedStudentResult, "objectiveMaxScore" | "subjectiveMaxScore" | "totalMaxScore"> {
+  let objectiveMaxScore = 0;
+  let subjectiveMaxScore = 0;
+  for (const block of card.bodyBlocks) {
+    if (block.type === "objective") {
+      objectiveMaxScore += objectiveQuestionDefinitions(block).reduce(
+        (sum, question) => sum + (Number.isFinite(question.score) ? Math.max(0, question.score) : 0), 0);
+    } else {
+      subjectiveMaxScore += block.questions.reduce(
+        (sum, question) => sum + (Number.isFinite(question.score) ? Math.max(0, question.score) : 0), 0);
+    }
+  }
+  objectiveMaxScore = roundScore(objectiveMaxScore);
+  subjectiveMaxScore = roundScore(subjectiveMaxScore);
+  return {
+    objectiveMaxScore,
+    subjectiveMaxScore,
+    totalMaxScore: roundScore(objectiveMaxScore + subjectiveMaxScore),
+  };
+}
+
 /** Both paths consume Windows recognition records; this service never runs OMR. */
 export async function processScannerSession(card: AnswerCard, sessionId: string,
   mode: "preview" | "batch_preview" | "validate" | "save" = "preview", saveGroupId?: string, saveGroupIds?: ReadonlySet<string>,
@@ -357,6 +738,15 @@ export async function processScannerSession(card: AnswerCard, sessionId: string,
 export async function processScannerSessionInQueue(db: DbAdapter, card: AnswerCard, sessionId: string,
   mode: "preview" | "batch_preview" | "validate" | "save" = "preview", saveGroupId?: string, saveGroupIds?: ReadonlySet<string>,
   blockUnreviewed = false): Promise<ScanBatchResponse> {
+    const sessionMeta = await db.get<{
+      layout_fingerprint?: string | null;
+      exam_origin?: string | null;
+    }>("SELECT * FROM twain_scan_sessions WHERE id = ?", sessionId);
+    if (mode === "save" && sessionMeta?.layout_fingerprint
+      && sessionMeta.layout_fingerprint !== layoutFingerprint(card)) {
+      throw Object.assign(new Error("答题卡版式已变化，请重新识别，无需重新扫描"), { status: 409 });
+    }
+    const isRemoteStaging = sessionMeta?.exam_origin === "remote";
     const records = (await listScanRecordsGroupedByStudent(sessionId, undefined, db)).flatMap(g => g.records);
     const { groups, pageCount } = groupSessionPages(card, records);
     const invalidGroups = new Set<string>();
@@ -398,19 +788,6 @@ export async function processScannerSessionInQueue(db: DbAdapter, card: AnswerCa
     // 审查 P1-1 / P1-2 / P1-3：远端考试在本机暂存的会话（exam_origin='remote'）在服务端业务层彻底与本机考试隔离：
     // 禁止写入本机正式成绩、禁止推断本机考试、禁止读写本机 scanner_submissions 或触发撤分、不混入本机 reviewCards，
     // 仅基于当前会话自身原卷演算并检测本批次内重复学号。
-    let isRemoteStaging = false;
-    try {
-      const sessionMeta = await db.get<{ exam_origin: string | null }>(
-        "SELECT exam_origin FROM twain_scan_sessions WHERE id = ?",
-        sessionId
-      );
-      isRemoteStaging = sessionMeta?.exam_origin === "remote";
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const code = (err as { code?: string })?.code ?? "";
-      const isMissingColumn = code === "ER_BAD_FIELD_ERROR" || /no such column|Unknown column/i.test(msg);
-      if (!isMissingColumn) throw err;
-    }
     if (isRemoteStaging || mode === "batch_preview") {
       if (isRemoteStaging && mode === "save") {
         throw new Error("当前会话归属远端考试，不能写入本机考试成绩；请切换为上传服务器");
@@ -528,8 +905,8 @@ export async function processScannerSessionInQueue(db: DbAdapter, card: AnswerCa
             if (verified) {
               const originalGroup = [...groupSessionPages(card, oldRecords).groups].find(([, rows]) => rows.some(r => r.record.id === verified!.pages[0].recordId))!;
               await tx.run(buildUpsertSQL(tx.dialect, "scanner_submissions",
-                ["exam_id", "session_id", "group_id", "student_number", "state", "previously_saved", "pages_json", "result_json"], ["exam_id", "session_id", "group_id"]),
-                exam.id, oldCache.session_id, originalGroup[0], studentNumber, "saved", 1, JSON.stringify(originalGroup[1].map(r => r.page)), JSON.stringify(verified));
+                ["exam_id", "session_id", "group_id", "student_number", "student_id", "state", "previously_saved", "pages_json", "result_json"], ["exam_id", "session_id", "group_id"]),
+                exam.id, oldCache.session_id, originalGroup[0], studentNumber, score.student_id, "saved", 1, JSON.stringify(originalGroup[1].map(r => r.page)), JSON.stringify(verified));
               continue;
             }
           }
@@ -537,8 +914,8 @@ export async function processScannerSessionInQueue(db: DbAdapter, card: AnswerCa
             "SELECT r.id, r.page_num, r.side FROM twain_scan_records r JOIN twain_student_grading_results g ON g.session_id = r.session_id AND g.student_id = r.student_id WHERE r.card_id = ? AND r.student_id = ?", card.id, studentNumber);
           const legacyPages = priorPages.map(r => ({ recordId: r.id, pageNum: r.page_num, side: r.side, layoutPage: 1 }));
           await tx.run(buildUpsertSQL(tx.dialect, "scanner_submissions",
-            ["exam_id", "session_id", "group_id", "student_number", "state", "previously_saved", "pages_json", "score_snapshot"], ["exam_id", "session_id", "group_id"]),
-          exam.id, `legacy:${exam.id}`, String(score.student_id), studentNumber, "saved", 1, JSON.stringify(legacyPages), JSON.stringify({ score, questions }));
+            ["exam_id", "session_id", "group_id", "student_number", "student_id", "state", "previously_saved", "pages_json", "score_snapshot"], ["exam_id", "session_id", "group_id"]),
+          exam.id, `legacy:${exam.id}`, String(score.student_id), studentNumber, score.student_id, "saved", 1, JSON.stringify(legacyPages), JSON.stringify({ score, questions }));
         }
         const all = await receipts(tx, exam.id);
         for (const studentNumber of affectedStudents) {
@@ -573,35 +950,22 @@ export async function processScannerSessionInQueue(db: DbAdapter, card: AnswerCa
       }
     }
     let all = await receipts(db, exam.id);
-    const cached: StudentGradingResultRow[] = [];
+    const cached: SavedSessionGrade[] = [];
     const savedRows = all.filter(r => r.session_id === sessionId && r.state === "saved" && r.result_json
       && candidates.some(candidate => candidate.groupId === r.group_id));
-    const savedGroups = new Set<string>();
-    // Keep student-number matching in SQL: MariaDB may compare case/accent
-    // insensitively, and old users/receipt columns can have different collations.
-    // Binding each number preserves the original comparison without a column
-    // join, while bounded UNION batches avoid a database round trip per receipt.
-    for (let start = 0; start < savedRows.length; start += 100) {
-      const chunk = savedRows.slice(start, start + 100);
-      const found = await db.all<{ group_id: string }>(chunk.map(() =>
-        `SELECT ? AS group_id WHERE EXISTS (
-          SELECT 1 FROM student_scores ss JOIN users u ON u.id = ss.student_id
-          WHERE ss.exam_id = ? AND u.student_number = ?)`
-      ).join(" UNION ALL "), ...chunk.flatMap(row => [row.group_id, exam.id, row.student_number]));
-      for (const row of found) savedGroups.add(row.group_id);
-    }
+    const savedGroups = await readSavedGroupScores(db, exam.id, savedRows);
+    const maxScores = cardMaxScores(card);
     for (const row of savedRows) {
-      if (!savedGroups.has(row.group_id)) continue;
+      const scores = savedGroups.get(row.group_id);
+      if (!scores) continue;
       // Historical partial saves can have grades and receipts but unbound crops.
       // Replay repairs their ownership without rewriting scores or publication.
       if (mode === "save" && (saveGroupId === undefined || row.group_id === saveGroupId) && (!saveGroupIds || saveGroupIds.has(row.group_id))) await db.transaction(async tx => {
         await lockExam(tx, exam.id);
         await linkSavedScannerCrops(tx, card.id, row);
       });
-      const result = JSON.parse(row.result_json!) as CombinedStudentResult;
-      cached.push({ student_id: row.student_number, objective_json: JSON.stringify(result.objectiveQuestions),
-        subjective_json: JSON.stringify(result.subjectiveQuestions), total_score: result.totalScore,
-        max_score: result.totalMaxScore, page_count: result.pageCount } as StudentGradingResultRow);
+      const result = JSON.parse(row.result_json!) as SavedSessionGrade["result"];
+      if (result.studentId === row.student_number) cached.push({ groupId: row.group_id, result, scores: { ...scores, ...maxScores } });
     }
     const activeRecords = [...groups].filter(([groupId]) => !discarded.has(groupId)).flatMap(([, rows]) => rows.map(row => row.record));
     const response = await collectSessionResults(card, activeRecords, cached, mode === "save" ? async result => {
@@ -622,16 +986,32 @@ export async function processScannerSessionInQueue(db: DbAdapter, card: AnswerCa
         const explicitlySelected = saveGroupId === candidate.groupId || saveGroupIds?.has(candidate.groupId);
         if (receipt.state === "correction" && !explicitlySelected) throw new Error("此卷待核对，请在整卡改分或异常卷列表中显式保存此卷");
         if (receipt.state === "held" || receipt.state === "roster") throw new Error("此卷待老师确认，已有正式成绩保持不变，请在考试或成绩分析页面处理");
-        for (const page of candidate.pages) await assertCorrectionPageProvenance(tx, card, page.recordId);
-        if (receipt?.score_snapshot && receipt.previously_saved && receipt.state !== "saved") {
+        const sessionVersion = await tx.get<{ card_version: string | null; layout_fingerprint: string | null; grading_version: string | null; version_source: string }>(
+          "SELECT card_version,layout_fingerprint,grading_version,version_source FROM twain_scan_sessions WHERE id=?", sessionId);
+        const provenanceRequired = sessionVersion
+          ? needsCorrectionProvenance({ card_id: card.id, ...sessionVersion }) : false;
+        for (const page of candidate.pages) {
+          const fingerprint = await assertCorrectionPageProvenance(tx, card, page.recordId);
+          if (!fingerprint && provenanceRequired) throw new Error("此旧卷尚未完成原图与答题卡版本核验，请打开整卡改分，重新识别并保存");
+        }
+        const user = await tx.get<{ id: number }>("SELECT id FROM users WHERE student_number = ? AND role_id = 3", result.studentId);
+        if (!user) throw new Error(`学号 ${result.studentId} 不在学生名单中，成绩未入库`);
+        // 回执已绑定原学生时不能把原卷改写给复用了该学号的另一名学生。
+        if (receipt.student_id != null && Number(receipt.student_id) !== Number(user.id)) {
+          throw new Error("原卷成绩回执归属与当前学号不一致，请人工核对后再保存");
+        }
+        if (receipt.state === "saved" && await tx.get("SELECT 1 FROM student_scores WHERE exam_id=? AND student_id=?", exam.id, user.id)) {
+          throw new Error("该卷已有正式成绩，原卷或判分规则已变化，请核对后显式重判");
+        }
+        if (receipt.score_snapshot && receipt.previously_saved && receipt.state !== "saved") {
           await restoreScoreSnapshot(tx, receipt);
         } else {
-          await persistScannerResultToMainDb(card.id, result, true, { db: tx, examId: exam.id });
+          await persistScannerResultToMainDb(card.id, result, true, { db: tx, examId: exam.id, studentId: user.id });
         }
-        await tx.run("UPDATE scanner_submissions SET state = 'saved', previously_saved = 1, result_json = ? WHERE exam_id = ? AND session_id = ? AND group_id = ?",
-          JSON.stringify(result), exam.id, sessionId, candidate.groupId);
+        await tx.run("UPDATE scanner_submissions SET state = 'saved', previously_saved = 1, result_json = ?, student_id = ? WHERE exam_id = ? AND session_id = ? AND group_id = ?",
+          JSON.stringify({ ...result, gradingVersion: gradingVersion(card) }), user.id, exam.id, sessionId, candidate.groupId);
         await linkSavedScannerCrops(tx, card.id, {
-          ...receipt, state: "saved", pages_json: JSON.stringify(candidate.pages)
+          ...receipt, state: "saved", student_id: user.id, pages_json: JSON.stringify(candidate.pages)
         });
         await tx.run(buildUpsertSQL(tx.dialect, "twain_student_grading_results",
           ["session_id", "student_id", "objective_json", "subjective_json", "total_score", "max_score", "page_count"], ["session_id", "student_id"]),

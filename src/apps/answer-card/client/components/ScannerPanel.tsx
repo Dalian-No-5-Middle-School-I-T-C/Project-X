@@ -25,7 +25,7 @@ import type { ScanBatchResponse, ScanBatchFailure, ScanBatchResult, ScanConflict
 import type { ScannerSourcesResult, ScanProgressEvent } from "../../server/scanner/scanner-types";
 import { ScanPreviewModal } from "./ScanPreviewModal";
 import type { AnswerCard } from "../../../../shared/types";
-import { cardFingerprint } from "../../../../shared/cardVersion";
+import { cardFingerprint, gradingVersion, layoutFingerprint } from "../../../../shared/cardVersion";
 import { isStandbyIdleMiss, STANDBY_REARM_MIN_MS } from "../../../../shared/scannerStandby";
 import { UpdateCheckCard } from "./UpdateCheckCard";
 import {
@@ -435,7 +435,7 @@ export function ScannerPanel({ cardId, examId = null, examSource = null, examSer
   const uploadJobsRef = useRef<Record<string, string>>({});
   const sessionUploadRef = useRef<{ sessionId: string; cardId: string; examId: number | null;
     remoteExamId: number | null; remoteExamServerUrl: string;
-    identityMode: "strict" | "legacy"; cardVersion: string; dpi: number; paperSize: string } | null>(null);
+    identityMode: "strict" | "legacy"; cardVersion: string; layoutFingerprint: string; gradingVersion: string; dpi: number; paperSize: string } | null>(null);
   const scanAttemptRef = useRef(0);
   const detailRevisionRef = useRef(0);
   const uploadState = useSyncExternalStore(scannerUploadManager.subscribe, scannerUploadManager.getState);
@@ -1062,8 +1062,14 @@ export function ScannerPanel({ cardId, examId = null, examSource = null, examSer
     if (!metadata || metadata.sessionId !== sid) return;
     const nextJobs = { ...uploadJobsRef.current };
     let queued = 0;
+    let reviewHeld = 0;
     for (const result of data.results) {
-      // 存疑题随结果一起上传，由服务器保存并返回 needsReviewCount；不要在上传前拦下整份卷。
+      // 存疑卷在老师复核前不得自动上传：与后处理页首传同一口径，
+      // 复核完成后再由后处理页补传，避免低置信度结果直接写成远端正式成绩。
+      if (result.needsReviewCount > 0) {
+        reviewHeld += 1;
+        continue;
+      }
       if (nextJobs[result.groupId]) continue;
       if (isGroupQueued(metadata.cardId, sid, result.groupId)) continue;
       if (scannerUploadManager.hasGroupUpload(metadata.cardId, result.groupId, sid)) continue;
@@ -1076,6 +1082,7 @@ export function ScannerPanel({ cardId, examId = null, examSource = null, examSer
         remoteExamId: metadata.remoteExamId,
         remoteExamServerUrl: metadata.remoteExamServerUrl,
         dpi: metadata.dpi, paperSize: metadata.paperSize, cardVersion: metadata.cardVersion,
+        layoutFingerprint: metadata.layoutFingerprint, gradingVersion: metadata.gradingVersion,
         pages: result.pages.map(page => ({
           recordId: page.recordId,
           pageNum: page.pageNum, side: page.side, groupId: result.groupId,
@@ -1099,7 +1106,9 @@ export function ScannerPanel({ cardId, examId = null, examSource = null, examSer
     }
     uploadJobsRef.current = nextJobs;
     setUploadJobs(nextJobs);
-    if (queued > 0) setResultMessage("成功答题卡已加入上传队列，图片将在后台续传；失败答题卡保留在本机，可继续订正。");
+    if (queued > 0) setResultMessage(reviewHeld > 0
+      ? `成功答题卡已加入上传队列；${reviewHeld} 份含存疑题的答题卡已保留，复核后再上传。`
+      : "成功答题卡已加入上传队列，图片将在后台续传；失败答题卡保留在本机，可继续订正。");
   }
 
   /** 这一组不再有上传任务占位：清掉行内标记，否则 queueSuccessfulUploads 会永久跳过它（评审 P2）。 */
@@ -1356,6 +1365,9 @@ export function ScannerPanel({ cardId, examId = null, examSource = null, examSer
       if (!cardResponse.ok) throw new Error("读取答题卡版本失败，请重试");
       const card = await cardResponse.json() as AnswerCard;
       const version = cardFingerprint(card);
+      // 上传会话按版式与判分两个指纹分别核验：补齐后，答案/分值改动不再迫使重新扫描。
+      const sessionLayout = layoutFingerprint(card);
+      const sessionGrading = gradingVersion(card);
       if (attempt !== scanAttemptRef.current) return;
       const identityMode = legacyIdentity ? "legacy" : "strict";
       const res = await authFetch("/api/scanner/scan", {
@@ -1402,7 +1414,7 @@ export function ScannerPanel({ cardId, examId = null, examSource = null, examSer
         remoteExamId: remoteBoundExamId,
         remoteExamServerUrl: remoteBoundServerUrl,
         identityMode,
-        cardVersion: version,
+        cardVersion: version, layoutFingerprint: sessionLayout, gradingVersion: sessionGrading,
         dpi,
         paperSize,
       };

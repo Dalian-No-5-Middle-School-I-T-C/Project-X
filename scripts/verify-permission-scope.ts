@@ -481,6 +481,41 @@ async function main(): Promise<void> {
   ok(Number(db.prepare("SELECT is_head_teacher FROM teacher_classes WHERE teacher_id = ? AND class_id = ?").get(teacherA.id, classA)?.is_head_teacher) === 0, "学科老师的班主任标记已还原");
   ok(db.prepare("SELECT 1 FROM teacher_classes WHERE teacher_id = ? AND class_id = ?").get(teacherA.id, classB) === undefined, "临时加上的目标班关联已移除");
   ok(Number(db.prepare("SELECT is_head_teacher FROM teacher_classes WHERE teacher_id = ? AND class_id = ?").get(head.id, classA)?.is_head_teacher) === 1, "原班主任标记已恢复");
+  // 仅通过按班关系成为班主任、但没有全局 teacher_role 的账号，也能批量调班/移出。
+  const batchHead = await users.createUser({
+    username: "t-batch-head", password: "pass-1234", name: "按班班主任", role_id: 2,
+  });
+  const batchHeadToken = (await authService.login("t-batch-head", "pass-1234")).token!;
+  const batchStudentNumber = "8901";
+  const batchStudent = await users.createUser({
+    username: "s-8901", password: "pass-1234", name: "批量调班学生", role_id: 3, student_number: batchStudentNumber,
+  });
+  db.prepare("INSERT INTO class_students (class_id, student_id) VALUES (?, ?)").run(classA, batchStudent.id);
+  await classAdmin.replaceClassHeadTeacher(classA, batchHead.id);
+  await classAdmin.replaceClassHeadTeacher(classB, batchHead.id);
+  matrix(batchHead.id, { class_id: classA, can_view_students: 0 });
+  const batchHeadDenied = await send(
+    `/api/users/classes/${classA}/students/batch-remove`, "POST", batchHeadToken, { studentIds: [batchStudent.id] },
+  );
+  ok(batchHeadDenied.status === 403 && String(batchHeadDenied.body?.message).includes("学生名单")
+    && db.prepare("SELECT 1 FROM class_students WHERE class_id=? AND student_id=?").get(classA, batchStudent.id),
+  "无全局细分角色的按班班主任仍必须通过源班名单权限");
+  clearMatrix(batchHead.id);
+  const batchMove = await send(
+    `/api/users/classes/${classA}/students/batch-move`, "POST", batchHeadToken,
+    { targetClassId: classB, studentIds: [batchStudent.id] },
+  );
+  ok(batchMove.status === 200
+    && db.prepare("SELECT 1 FROM class_students WHERE class_id=? AND student_id=?").get(classB, batchStudent.id),
+  "仅按 class.is_head_teacher 认定的班主任可批量调班");
+  const batchRemove = await send(
+    `/api/users/classes/${classB}/students/batch-remove`, "POST", batchHeadToken, { studentIds: [batchStudent.id] },
+  );
+  ok(batchRemove.status === 200
+    && !db.prepare("SELECT 1 FROM class_students WHERE class_id=? AND student_id=?").get(classB, batchStudent.id),
+  "仅按 class.is_head_teacher 认定的班主任可批量移出");
+  await classAdmin.replaceClassHeadTeacher(classA, head.id);
+  await classAdmin.replaceClassHeadTeacher(classB, head.id);
 
   console.log("\n== R29 应考名单读取与整体替换 ==");
   ok((await get(`/api/exams/${examA}/participants`, tokenS1)).status === 403, "学生读取应考名单被 403");
@@ -501,6 +536,12 @@ async function main(): Promise<void> {
   ok(patchOut.status === 403 && patchOut.body?.code === "ORG_OUT_OF_SCOPE", `把考试改到非任教班级被 403（实际 ${patchOut.status}）`);
   const patchRename = await send(`/api/exams/${examA}`, "PATCH", tokenA, { name: "A班数学考·改名" });
   ok(patchRename.status === 200, `不动范围的普通编辑仍成功（实际 ${patchRename.status}）`);
+  // 晨测全量可见：整份表单回写但学科/模式与库里一致时只改名称应成功；真正改学科仍被范围门拦下。
+  const quizRename = await send(`/api/exams/${examQuiz}`, "PATCH", tokenB, { name: "A班晨测·改名", subject: "数学", mode: "quiz" });
+  ok(quizRename.status === 200, `学科与模式原样回写时只改名称不再被范围门误拦（实际 ${quizRename.status}）`);
+  const quizSubjectChange = await send(`/api/exams/${examQuiz}`, "PATCH", tokenB, { subject: "语文" });
+  ok(quizSubjectChange.status === 403 && quizSubjectChange.body?.code === "ORG_OUT_OF_SCOPE",
+    `学科真的变化时仍被 403（实际 ${quizSubjectChange.status}）`);
 
   console.log("\n== R09 整卷成绩/答案写不再继承「可见即可写」 ==");
   const quizPut = await send(`/api/exams/${examQuiz}/student/${sids["9001"]}/scores`, "PUT", tokenB, { scores: [{ questionNumber: 21, scoreType: "subjective", score: 1 }] });
@@ -1172,13 +1213,20 @@ async function main(): Promise<void> {
   ok(cropIdsOf(dCropList).includes("pc-b1-9003") && cropIdsOf(dCropList).includes("pc-b1-9001")
     && !cropIdsOf(dCropList).includes("pc-b1-9002"),
     `D 教师的清单含本人切片 + 跨切片待复核卷，不含无人开评的那份（实际 ${JSON.stringify([...new Set(cropIdsOf(dCropList))])}）`);
-  ok(!aCropList.includes(String(sids["9003"])) && !aCropList.includes("9003"),
+  // 按字段精确判定：响应体里新增的时间戳等数字会误伤裸子串匹配。
+  const listRowsOf = (body: string): Array<{ studentId?: number; studentNumber?: string }> => {
+    try { return (JSON.parse(body) as { rows?: Array<{ studentId?: number; studentNumber?: string }> }).rows ?? []; }
+    catch { return []; }
+  };
+  ok(listRowsOf(aCropList).every((row) => Number(row.studentId) !== sids["9003"] && row.studentNumber !== `S${sids["9003"]}`),
     "A 教师的清单响应体里读不到 D 教师切片学生的学号与学生 ID（横向越权不再只是「看不见图」）");
   const traceA = await get(`/api/review/exams/${examA}/trace?blockId=B1`, tokenA);
   const traceAIds = [...new Set((traceA.body?.data ?? []).map((t: { cropId: string }) => String(t.cropId)))];
   ok(traceA.status === 200 && traceAIds.includes("pc-b1-9001") && !traceAIds.includes("pc-b1-9003")
     && !traceAIds.includes("pc-b1-9002"),
     `阅卷溯源同样按逐生切片收口（实际 ${JSON.stringify(traceAIds)}）`);
+  ok((traceA.body?.data ?? []).every((row: { blockId?: string }) => row.blockId === "B1"),
+    "溯源响应携带 blockId，前端按题块二次过滤不再把行全滤掉");
   const traceD = await get(`/api/review/exams/${examA}/trace?blockId=B1`, tokenD);
   const traceDIds = [...new Set((traceD.body?.data ?? []).map((t: { cropId: string }) => String(t.cropId)))];
   ok(traceDIds.includes("pc-b1-9003") && !traceDIds.includes("pc-b1-9002"),

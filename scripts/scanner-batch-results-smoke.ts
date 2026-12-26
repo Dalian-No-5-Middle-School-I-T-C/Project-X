@@ -457,7 +457,7 @@ try {
   assert.equal(await db.get("SELECT id FROM student_scores WHERE exam_id=? AND student_id=?", exam.lastInsertRowid, historicalUser.lastInsertRowid), null);
   await db.run("UPDATE scanner_submissions SET state='discarded' WHERE session_id=?", redundant.id);
   await db.run("UPDATE scanner_submissions SET state='pending' WHERE session_id=?", historical.id);
-  await db.run("UPDATE twain_scan_sessions SET card_version=NULL,version_source='legacy' WHERE id=?", historical.id);
+  await db.run("UPDATE twain_scan_sessions SET card_version=NULL,layout_fingerprint=NULL,grading_version=NULL,version_source='legacy' WHERE id=?", historical.id);
   assert.equal((await remote(historical.id, "complete", {})).status, 409, "Unknown historical versions cannot be inferred from the current card");
   assert.equal((await remote(historical.id, "complete", { cardVersion })).status, 409, "A caller fingerprint cannot establish historical provenance");
   assert.deepEqual(await db.get("SELECT card_version,version_source FROM twain_scan_sessions WHERE id=?", historical.id),
@@ -722,6 +722,27 @@ try {
   applyScanStudentId(identityRejected, "91001");
   assert.equal(identityRejected.status, "failed");
   assert.equal(identityRejected.studentId, undefined);
+  const { recomputeExamRankings } = await import("../src/server/services/rankingUpdate");
+  const rankingExam = (await db.run("INSERT INTO exams (name,status) VALUES (?, 'grading')", "大场排名")).lastInsertRowid;
+  for (let offset = 0; offset < 6554; offset += 200) {
+    const names = Array.from({ length: Math.min(200, 6554 - offset) }, (_, i) => "rank386_" + (offset + i));
+    await db.run(`INSERT INTO users (username,password_hash,name,role_id) VALUES ${names.map(() => "(?,'test','排名',3)").join(",")}`, ...names);
+  }
+  await db.run("INSERT INTO student_scores (exam_id,student_id,total_score) SELECT ?,id,id FROM users WHERE username LIKE 'rank386%'", rankingExam);
+  const ordered = await db.all<{ id: number; total_score: number }>("SELECT id,total_score FROM student_scores WHERE exam_id=? ORDER BY total_score DESC", rankingExam);
+  assert.equal(ordered.length, 6554);
+  await db.run("UPDATE student_scores SET total_score=? WHERE id=?", ordered[499].total_score, ordered[500].id);
+  const condition = `NEW.id = ${ordered[800].id}`;
+  await db.exec(db.dialect === "sqlite"
+    ? `CREATE TRIGGER scanner_batch_failure BEFORE UPDATE ON student_scores WHEN ${condition} BEGIN SELECT RAISE(ABORT, 'rank failure'); END`
+    : `CREATE TRIGGER scanner_batch_failure BEFORE UPDATE ON student_scores FOR EACH ROW BEGIN IF ${condition} THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'rank failure'; END IF; END`);
+  await assert.rejects(recomputeExamRankings(db, rankingExam), /rank failure/);
+  assert.equal(await db.get("SELECT id FROM student_scores WHERE exam_id=? AND \`rank\` IS NOT NULL", rankingExam), null);
+  await db.exec("DROP TRIGGER scanner_batch_failure");
+  await db.transaction(tx => recomputeExamRankings(tx, rankingExam));
+  const ranks = await db.all<{ rank: number; percentile: number }>("SELECT \`rank\`,percentile FROM student_scores WHERE exam_id=? ORDER BY total_score DESC", rankingExam);
+  assert.deepEqual([ranks[0].rank, ranks[0].percentile, ranks[499].rank, ranks[500].rank, ranks[501].rank, ranks.at(-1)!.percentile],
+    [1, 100, 500, 500, 502, 0]);
   console.log(`PASS scanner batch HTTP + ${db.dialect}: isolated saving, missing users/exams/roster, duplicate old/new withdrawal, retained evidence, correction, idempotency, concurrent submissions`);
 } finally {
   await db.exec("DROP TRIGGER IF EXISTS scanner_batch_failure");

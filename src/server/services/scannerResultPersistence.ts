@@ -7,7 +7,7 @@ export async function persistScannerResultToMainDb(
     cardId: string,
     result: CombinedStudentResult,
     requireExam = false,
-    context?: { db: DbAdapter; examId: number; rosterApproval?: boolean }
+    context?: { db: DbAdapter; examId: number; rosterApproval?: boolean; actorId?: number | null; studentId?: number }
   ): Promise<number> {
     if (!result.studentId || result.studentId === "未识别") { if (requireExam) throw new Error("学号未识别，成绩未入库"); return 0; }
 
@@ -33,8 +33,10 @@ export async function persistScannerResultToMainDb(
     );
     const gradedAt = databaseTimestamp();
 
-    // Find user by student_number
-    const user = await db.get("SELECT id FROM users WHERE student_number = ?", result.studentId) as { id: number } | undefined;
+    // 重判等路径传入首次入库时绑定的学生 ID：学号可能已被改给别人复用。
+    const user = context?.studentId != null
+      ? await db.get("SELECT id FROM users WHERE id = ? AND role_id = 3", context.studentId) as { id: number } | undefined
+      : await db.get("SELECT id FROM users WHERE student_number = ?", result.studentId) as { id: number } | undefined;
     if (!user) { if (requireExam) throw new Error(`学号 ${result.studentId} 不在学生名单中，成绩未入库`); return 0; }
 
     // Find exams linked to this card
@@ -69,7 +71,7 @@ export async function persistScannerResultToMainDb(
         // Whether this write also withdraws publication is decided by the
         // administrator policy (auto_unpublish_on_score_change), but it must
         // commit or roll back together with the score changes below.
-        await markScoreMutated(tx, exam.id, null, "scanner_save");
+        await markScoreMutated(tx, exam.id, context?.actorId ?? null, "scanner_save");
         const obj = roundScore(result.objectiveScore);
         const subj = roundScore(result.subjectiveScore);
         const total = roundScore(result.totalScore);

@@ -475,6 +475,8 @@ CREATE TABLE IF NOT EXISTS answer_block_crops (
 
 CREATE TABLE IF NOT EXISTS twain_scan_sessions (
     card_version VARCHAR(24),
+    layout_fingerprint VARCHAR(24),
+    grading_version VARCHAR(24),
     version_source VARCHAR(24) NOT NULL DEFAULT 'upload',
     identity_mode VARCHAR(16) NOT NULL DEFAULT 'strict',
     warnings_json TEXT,
@@ -793,6 +795,7 @@ INSERT OR IGNORE INTO data_retention_policies (id, name, retain_days, auto_archi
 CREATE TABLE IF NOT EXISTS scanner_submissions (
     exam_id INTEGER NOT NULL REFERENCES exams(id) ON DELETE CASCADE,
     session_id TEXT NOT NULL, group_id TEXT NOT NULL, student_number TEXT NOT NULL,
+    student_id INTEGER NULL,
     state VARCHAR(16) NOT NULL DEFAULT 'pending', previously_saved INTEGER NOT NULL DEFAULT 0,
     pages_json TEXT NOT NULL, result_json TEXT, score_snapshot TEXT,
     PRIMARY KEY (exam_id, session_id, group_id)
@@ -848,6 +851,7 @@ CREATE TABLE IF NOT EXISTS exam_answer_key_pages (
 
 CREATE TABLE IF NOT EXISTS scan_correction_pages (
  source_type VARCHAR(32) NOT NULL, source_id VARCHAR(128) NOT NULL, card_version VARCHAR(24) NOT NULL,
+ layout_fingerprint VARCHAR(24), grading_version VARCHAR(24),
  layout_json TEXT NOT NULL, recognition_json TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
  modified_by INTEGER, modified_at VARCHAR(32), recovery_fingerprint VARCHAR(64), PRIMARY KEY (source_type, source_id)
 );

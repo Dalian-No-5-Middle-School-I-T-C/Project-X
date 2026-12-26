@@ -251,3 +251,27 @@
   --container-content: var(--px-content-max-w);
   --container-content-wide: var(--px-content-max-w-wide);
 }
+
+/* 打印隔离只在报告单加载完成且组件仍挂载时启用，普通页面打印不受影响。
+   报告自身的定位、分页和打印显隐由组件上的工具类负责。 */
+@media print {
+  html,
+  body,
+  #root {
+    height: auto !important;
+    overflow: visible !important;
+    background: #fff !important;
+  }
+  /* Radix Dialog 给 body 加的滚动锁选择器优先级高于上面的 body 规则，
+     不显式覆盖会把多页报告单裁成一屏。 */
+  body[data-scroll-locked] {
+    overflow: visible !important;
+  }
+  body[data-report-print-active="true"] * {
+    visibility: hidden !important;
+  }
+  body[data-report-print-active="true"] [data-report-print-visible],
+  body[data-report-print-active="true"] [data-report-print-visible] * {
+    visibility: visible !important;
+  }
+}

@@ -37,6 +37,8 @@ import {
   normalizeAnswerKeyMode,
   type AnswerKeyMode,
 } from "../../shared/answerKeyMode";
+import { decryptField } from "../lib/field-crypto";
+import { getAiProviderForUser } from "./exam-groups-helpers";
 
 /**
  * 成绩查询 API
@@ -302,6 +304,26 @@ router.post("/me/exams/:examId/ai-analysis", async (req: Request, res: Response)
     // 复用统一的 llmclient 转发封装（自动拉起 sidecar + 内部鉴权头），
     // 避免与 llm-client.ts 的环境变量命名（LLMCLIENT_URL/LLMCLIENT_INTERNAL_API_KEY）不一致。
     const model = typeof req.body?.model === "string" ? req.body.model : undefined;
+    const rawProviderId = req.body?.providerId;
+    let providerOverride: Record<string, unknown> | undefined;
+    if (rawProviderId !== undefined && rawProviderId !== null && rawProviderId !== "") {
+      const providerId = Number(rawProviderId);
+      if (!Number.isInteger(providerId) || providerId <= 0) {
+        res.status(400).json({ message: "无效的 AI 服务商 ID" });
+        return;
+      }
+      const provider = await getAiProviderForUser(providerId, req.user!.id);
+      if (!provider) {
+        // 安全 R24：个人/系统服务商不可见或已停用时不得静默回落公共模型。
+        res.status(409).json({ message: "AI 服务商不可用（不存在或已被停用），请重新选择" });
+        return;
+      }
+      providerOverride = {
+        provider_type: provider.provider_type,
+        base_url: provider.base_url,
+        api_key: decryptField(provider.api_key) ?? "",
+      };
+    }
     const reservedRunId = await reserveAiCall(getMysqlDb(), req.user?.id ?? null, {
       feature: "student_analysis",
       model: model ?? null,
@@ -320,6 +342,7 @@ router.post("/me/exams/:examId/ai-analysis", async (req: Request, res: Response)
           callerRole: "student",
           studentId: req.user!.id,
           model,
+          ...(providerOverride ? { providerOverride } : {}),
           locale: "zh-CN",
         }),
       }, 120_000, { runId, provider: "llmclient", model: model ?? null, stage: "analysis" })

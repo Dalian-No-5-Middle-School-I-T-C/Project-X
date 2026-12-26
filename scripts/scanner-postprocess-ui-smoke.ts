@@ -104,6 +104,7 @@ const puts: Array<{ groupId: string; draft: boolean; pages: Array<{ sourceId: st
 const correctionGets: string[] = [];
 const deletes: Array<{ url: string; body: { groupIds: string[]; force?: boolean; previewOnly?: boolean } }> = [];
 const saveBodies: unknown[] = [];
+const regradeBodies: unknown[] = [];
 const saveCalls: string[] = [];
 const discards: Array<{ url: string; body: unknown }> = [];
 const participantUrls: string[] = [];
@@ -180,6 +181,10 @@ install("fetch", async (input: unknown, init?: RequestInit) => {
     busyCancelled = true;
     busyCancels += 1;
     return Response.json({ status: "cancelled", message: "扫描已取消" }, { status: busyCancelStatus });
+  }
+  if (method === "POST" && url.endsWith("/session/scan-1/regrade")) {
+    regradeBodies.push(JSON.parse(String(init?.body)));
+    return Response.json({ results: [{ groupId: "2", ok: true }] });
   }
   const sessionMatch = url.match(/\/api\/scanner\/session\/([^/]+)\/(validate|results)/);
   if (sessionMatch) {
@@ -277,7 +282,7 @@ install("fetch", async (input: unknown, init?: RequestInit) => {
 });
 
 const { createRoot } = await import("react-dom/client");
-const { ScannerPostprocessPage } = await import("../src/apps/answer-card/client/components/ScannerPostprocessPage");
+const { ScannerPostprocessPage, runGroupBatches } = await import("../src/apps/answer-card/client/components/ScannerPostprocessPage");
 const { TooltipProvider } = await import("../src/apps/answer-card/client/components/ui/v2");
 const { scannerUploadManager } = await import("../src/apps/answer-card/client/lib/scannerUploadManager");
 const uploads: StartUploadInput[] = [];
@@ -323,6 +328,20 @@ const digitCell = (index: number, digit: number) => layout.elements.find(
   element => element.type === "student_digit" && element.digitIndex === index && element.digit === digit)!.id;
 const optionCell = (question: number, option: string) => layout.elements.find(
   element => element.type === "objective_option" && element.questionNumber === question && element.option === option)!.id;
+
+for (const count of [100, 101, 200, 201]) {
+  const calls: number[] = [];
+  const groupIds = Array.from({ length: count }, (_, i) => String(i));
+  const outcome = await runGroupBatches([{ sessionId: "batch", groupIds }], async (_, ids) => {
+    calls.push(ids.length);
+    if (count === 201 && calls.length === 2) throw new Error("中间批失败");
+    return { results: ids.map(groupId => ({ groupId, ok: true })) };
+  });
+  assert.equal(calls.length, Math.ceil(count / 100));
+  assert.ok(calls.every(n => n <= 100));
+  assert.equal(outcome.ok, count === 201 ? 101 : count);
+  assert.deepEqual(outcome.failedKeys, count === 201 ? groupIds.slice(100, 200).map(id => "batch/" + id) : []);
+}
 
 let failure: unknown = null;
 try {
@@ -374,6 +393,12 @@ try {
   await clickText("全选当前结果（1）");
   assert.equal(document.querySelector('[aria-label="选择 10003"]')?.getAttribute("aria-pressed"), "true");
   assert.match(text(), /删除选中（1）/);
+  dom.window.confirm = () => true;
+  await clickText("按最新答案重判正常卷（1）");
+  await settle();
+  assert.deepEqual(regradeBodies, [{ groupIds: ["2"] }]);
+  assert.match(text(), /已重判 1 张/);
+  await clickText("全选当前结果（1）");
   await clickText("全部 3");
   await clickText("列表");
   const selectHeader = () => document.querySelector('thead [role="checkbox"][aria-label="全选当前结果"]');
@@ -464,7 +489,8 @@ try {
   await clickText("异常处理");
   await settle();
   assert.match(text(), /考号问题/, "考号未识别进队列");
-  assert.match(text(), /第 1 \/ 2 条/);
+  // 队列按批次 + 组号排序后，定位的考号组排在第 2 条（存疑组在前）。
+  assert.match(text(), /第 2 \/ 2 条/);
   const studentInput = document.querySelector('input[aria-label="考号"]') as HTMLInputElement | null;
   const rosterSearch = document.querySelector('input[aria-label="搜索学生"]') as HTMLInputElement | null;
   assert(studentInput, "改考号必须有独立输入入口");
@@ -513,8 +539,8 @@ try {
   secondGroupResolved = true;
   await act(async () => { confirm.click(); });
   await settle();
-  assert.equal(uploads.length, 3, "后处理页首传会带上所有识别成功的卷，已处理组也在其中");
-  assert.deepEqual(uploads.map(item => item.name), ["扫描_10001", "扫描_10003", "扫描_10002"]);
+  assert.equal(uploads.length, 2, "首传只带无存疑题的卷，处理完的失败卷补传一次");
+  assert.deepEqual(uploads.map(item => item.name), ["扫描_10003", "扫描_10002"]);
   for (const upload of uploads) {
     assert.equal(upload.cardVersion, scanVersion, "补传必须上报扫描当时的卡版本");
     assert.notEqual(upload.cardVersion, version, "不能改用页面后来拉到的最新卡指纹");
@@ -523,7 +549,7 @@ try {
     assert.equal(upload.kind, "scan");
     assert.equal(upload.pages.length, 1);
   }
-  assert.equal(uploads.some(item => item.name === "扫描_10001"), true, "存疑卷也要先上传，复核在服务器侧完成");
+  assert.equal(uploads.some(item => item.name === "扫描_10001"), false, "存疑卷在老师确认前不得随首传自动上传（#381 P0-3）");
 
   // ── 队列进度：处理完一条后条数减少、已处理计数保留 ──
   await settle();
@@ -548,8 +574,8 @@ try {
   assert(uploads.some(item => item.name === "扫描_10001" && item.localSessionId === "scan-1"), "存疑题全部确认后仍要补传到远端");
   assert(puts.some(entry => entry.groupId === "2" && !entry.draft), "仅本地模式的改分仍然正式入库");
   assert.equal(uploads.length, 3, "已经上传过的存疑卷不能再建第二份回执");
-  assert(notices.some(message => message.includes("已随本批上传")),
-    "已上传组的本机改分必须指路 Web 成绩修改，不能静默留在本机");
+  assert(notices.some(message => message.includes("已加入上传队列")),
+    "存疑卷确认后必须补传到远端，并明确提示已加入上传队列");
 
   // ── 续扫第二批：groupId 跨会话重号，删除与选择都必须按会话隔离 ──
   await act(async () => { root.unmount(); });
@@ -638,8 +664,9 @@ try {
   allClean = false; secondGroupResolved = false;
   const viewKey = `projectx-postprocess-view/v1/anon/${encodeURIComponent(card.id)}`;
   localStorage.removeItem(viewKey);
-  // scan-1 的队列是 [考号问题 组 1, 存疑 组 0]；停在第二条才是「恢复中间那一条」
-  localStorage.setItem(viewKey, JSON.stringify({ view: "queue", sessionId: "scan-1", groupId: "0", at: Date.now() }));
+  // scan-1 的队列按批次+组号排序为 [存疑 组 0, 考号问题 组 1]；
+  // 恢复标记故意指到组 1（队列第二条），才能证明不是「总回队首」。
+  localStorage.setItem(viewKey, JSON.stringify({ view: "queue", sessionId: "scan-1", groupId: "1", at: Date.now() }));
   const resumeHost = document.createElement("div");
   document.body.appendChild(resumeHost);
   root3 = createRoot(resumeHost);
@@ -651,26 +678,32 @@ try {
   });
   await settle();
   assert.match(resumeHost.textContent ?? "", /第 2 \/ 2 条/,
-    `恢复要停在崩溃前那一条，不是队首（实际 ${resumeHost.textContent?.match(/第 \d+ \/ \d+ 条/)?.[0] ?? "没有条数"}）`);
+    `恢复要停在崩溃前那一条（实际 ${resumeHost.textContent?.match(/第 \d+ \/ \d+ 条/)?.[0] ?? "没有条数"}）`);
   assert.match(resumeHost.textContent ?? "", /已恢复上次停留的卷/, "恢复要当场告诉老师停在了哪一张");
   const resumedMarker = JSON.parse(localStorage.getItem(viewKey) ?? "null") as { view: string; sessionId: string; groupId: string } | null;
   assert.deepEqual(resumedMarker && { view: resumedMarker.view, sessionId: resumedMarker.sessionId, groupId: resumedMarker.groupId },
-    { view: "queue", sessionId: "scan-1", groupId: "0" }, "恢复标记不能被队列首帧的上报改写回队首");
+    { view: "queue", sessionId: "scan-1", groupId: "1" }, "恢复标记不能被队列首帧的上报改写回队首");
   // 队列里翻到另一条、离开再回来：要停在刚才那一条，而不是最初定位的那条。
   await act(async () => {
     [...resumeHost.querySelectorAll("button")].find(node => node.textContent?.trim() === "下一条")!.click();
   });
   await settle();
   assert.match(resumeHost.textContent ?? "", /第 1 \/ 2 条/, "下一条要翻到队首");
-  // 队列翻到另一条后直接点顶栏「卡查看与改分」：必须打开当前那条，不能停在恢复时的旧 active。
+  // 再前进到第二条（非队首），证明「去别的视图再回来」保留的是当前项而不是队首。
+  await act(async () => {
+    [...resumeHost.querySelectorAll("button")].find(node => node.textContent?.trim() === "下一条")!.click();
+  });
+  await settle();
+  assert.match(resumeHost.textContent ?? "", /第 2 \/ 2 条/, "再前进一条回到考号项");
+  // 队列翻到第二条后直接点顶栏「卡查看与改分」：必须打开当前那条，不能停在队首或恢复时的旧 active。
   await clickText("卡查看与改分"); await settle();
   assert.match(correctionGets.at(-1) ?? "", /\/groups\/1\/correction$/, "顶栏切换要用队列当前项的组打开改分页");
   await clickText("异常处理"); await settle();
   await clickText("扫描结果"); await settle();
   assert.equal(readPostprocessView(card.id), null, "从异常处理回到扫描结果时清掉队列恢复位置");
   await clickText("异常处理"); await settle();
-  assert.match(resumeHost.textContent ?? "", /第 1 \/ 2 条/,
-    `从别的视图回来要停在刚才那一条，不能跳回最初定位的那条（实际 ${resumeHost.textContent?.match(/第 \d+ \/ \d+ 条/)?.[0] ?? "没有条数"}）`);
+  assert.match(resumeHost.textContent ?? "", /第 2 \/ 2 条/,
+    `从别的视图回来要停在刚才那一条，不能跳回队首（实际 ${resumeHost.textContent?.match(/第 \d+ \/ \d+ 条/)?.[0] ?? "没有条数"}）`);
   // root3 交给下一段卸载（那里本来就先 unmount 再清恢复标记）
   allClean = resumeFlags.allClean; secondGroupResolved = resumeFlags.secondGroupResolved;
 

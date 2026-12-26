@@ -192,6 +192,9 @@ async function click(label: string) {
 function hasAction(label: string) {
   return [...document.querySelectorAll("button")].some(node => node.textContent?.trim() === label);
 }
+function rowText(studentId: string) {
+  return [...document.querySelectorAll("tr")].find(node => node.textContent?.includes(studentId))?.textContent ?? "";
+}
 let panelMounted = true;
 try {
   await act(async () => { root.render(createElement(TooltipProvider, null, createElement(ScannerPanel, { cardId: card.id,
@@ -218,8 +221,8 @@ try {
   // This handler was installed by the scan-start render, before the legacy
   // session state was committed. It must still upload with the session snapshot.
   await act(async () => { streams[0].done(); }); await settle();
-  assert.equal(uploads.length, 2);
-  assert.equal(uploads.some(item => item.name === "扫描_91009"), true, "存疑卷也要随完成自动上传");
+  assert.equal(uploads.length, 1);
+  assert.equal(uploads.some(item => item.name === "扫描_91009"), false, "存疑卷在复核前不得自动上传");
   assert.equal(uploads[0].identityMode, "legacy");
   assert.equal(uploads[0].cardVersion, version);
   await click("开始新扫描"); await settle();
@@ -228,9 +231,9 @@ try {
   await click("开始扫描"); await settle();
   assert.equal(scans[1].identityMode, "strict", "Legacy mode applies to one session");
   await act(async () => { streams[1].done(); }); await settle();
-  assert.equal(uploads.length, 4);
-  assert.equal(uploads[2].identityMode, "strict");
-  assert.equal(uploads[2].cardVersion, nextVersion);
+  assert.equal(uploads.length, 2);
+  assert.equal(uploads[1].identityMode, "strict");
+  assert.equal(uploads[1].cardVersion, nextVersion);
   assert.equal(uploads[0].cardVersion, version, "Later card loads cannot replace the original session version");
   await click("开始新扫描"); await settle();
   includeFailure = true;
@@ -253,7 +256,7 @@ try {
   assert(hasAction("查看") && hasAction("查看失败卡"), "Both successful and failed cards can be viewed");
   assert(hasAction("整卡改分") && hasAction("重新识别此卡"), "Correction controls remain available");
   assert(hasAction("保存成功部分到服务器"), "Partial results retain the explicit save action");
-  assert.equal(uploads.length, 4, "A failed batch does not automatically upload partial results");
+  assert.equal(uploads.length, 2, "A failed batch does not automatically upload partial results");
   await click("查看"); await settle();
   assert(document.querySelector('[role="dialog"] img[src*="page-1"]'), "View opens the retained page image");
   await act(async () => { document.querySelector<HTMLButtonElement>('[aria-label="关闭"]')!.click(); }); await settle();
@@ -264,11 +267,11 @@ try {
   assert(document.body.textContent?.includes("重识别告警：历史灰度卷需改用彩色"),
     "重新识别返回的告警要显示在扫描告警区");
   await click("刷新汇总"); await settle();
-  assert.equal(uploads.length, 4, "Refreshing or correcting a partial session cannot auto-upload its successful cards");
+  assert.equal(uploads.length, 2, "Refreshing or correcting a partial session cannot auto-upload its successful cards");
   assert(document.body.textContent?.includes("实际输出 DPI 与设置不一致"), "Refresh and retry preserve the device error");
   await click("保存成功部分到服务器"); await settle();
-  assert.equal(uploads.length, 6, "An explicit save uploads retained successful cards");
-  assert.equal(uploads[4].cardVersion, nextVersion);
+  assert.equal(uploads.length, 3, "An explicit save uploads retained successful cards; review papers stay local");
+  assert.equal(uploads[2].cardVersion, nextVersion);
   assert(document.body.textContent?.includes("实际输出 DPI 与设置不一致"), "Explicit save also preserves the device error");
   await act(async () => { partial.onerror?.(); }); await settle();
   assert.equal(streams.length, 3, "Terminal errors do not reconnect the stream");
@@ -277,7 +280,7 @@ try {
   includeFailure = false;
   await click("开始扫描"); await settle();
   await act(async () => { streams[3].done(); }); await settle();
-  assert.equal(uploads.length, 8, "A new complete session resumes normal automatic uploads");
+  assert.equal(uploads.length, 4, "A new complete session resumes normal automatic uploads");
   // 上传在途时禁用整卡改分：逐页现读本机订正，中途保存会让服务器收到半旧半新的快照。
   const realGroupBlock = scannerUploadManager.groupUploadBlock;
   scannerUploadManager.groupUploadBlock = () => "in-flight";
@@ -305,11 +308,12 @@ try {
   assert(hasAction("放弃续传"), "可续传的半成品必须给出明确的解锁动作");
   assert([...document.querySelectorAll("button")].some(node => node.textContent?.trim() === "整卡改分" && node.disabled),
     "半成品没处理完时那一组不能改分");
-  assert(!document.body.textContent?.includes("待上传"), "入队标记还在时这两行都显示已加入队列");
+  assert(!rowText("91001").includes("待上传"), "入队标记还在时正常卷显示已加入队列");
+  assert(rowText("91009").includes("待上传"), "存疑卷在复核前不自动入队");
   await click("放弃续传"); await settle();
   assert.deepEqual(abandonedGroups, ["0"], "放弃续传要点名到被点击的那一组");
   assert(!hasAction("放弃续传"), "放弃后这一组不再需要解锁动作");
-  assert(document.body.textContent?.includes("待上传"), "放弃后要清掉行内入队标记，否则这一组永远不会重传");
+  assert(rowText("91001").includes("待上传"), "放弃后要清掉行内入队标记，否则这一组永远不会重传");
   blockedGroups = new Set();
   scannerUploadManager.groupUploadBlock = realGroupBlock;
   scannerUploadManager.abandonGroupUpload = realAbandon;
@@ -401,7 +405,7 @@ try {
   assert(document.body.textContent?.includes("91001") && hasAction("整卡改分") && hasAction("重新识别此卡"));
   assert.equal(uploads.length, uploadBaseline, "Terminal replay hydrates persisted pages without uploading");
   await click("保存成功部分到服务器"); await settle();
-  assert.equal(uploads.length, uploadBaseline + 2);
+  assert.equal(uploads.length, uploadBaseline + 1);
   await click("开始新扫描"); await settle();
   await click("开始扫描"); await settle();
   // Missing page events during a disconnect must also recover from persisted records.
@@ -414,11 +418,11 @@ try {
   await click("刷新汇总"); await settle();
   assert(document.body.textContent?.includes("扫描中断，已保留 2 页"), "Persisted count replaces the incomplete SSE page list");
   assert(document.body.textContent?.includes("重连后扫描中断"));
-  assert.equal(uploads.length, uploadBaseline + 2);
+  assert.equal(uploads.length, uploadBaseline + 1);
   await click("开始新扫描"); await settle();
   await click("开始扫描"); await settle();
   await act(async () => { streams[9].done(); }); await settle();
-  assert.equal(uploads.length, uploadBaseline + 4, "The next completed session still uploads normally after terminal recovery");
+  assert.equal(uploads.length, uploadBaseline + 2, "The next completed session still uploads normally after terminal recovery");
   assert(!document.body.textContent?.includes("重连后扫描中断"));
   assert(document.body.textContent?.includes("扫描完成"));
   assert(snapshotRequests.length >= 7, "Error classification reads persisted pages, including zero-page errors and refreshes");
@@ -429,7 +433,7 @@ try {
   await click("开始新扫描"); await settle();
   await click("开始扫描"); await settle();
   await act(async () => { streams.at(-1)!.done(); }); await settle();
-  assert.equal(uploads.length, beforeMetaFail + 2, "考试信息接口失败时，成功卷仍然入队");
+  assert.equal(uploads.length, beforeMetaFail + 1, "考试信息接口失败时，成功卷仍然入队");
   assert.equal(uploads.at(-1)?.examId ?? null, null, "考试信息失败时不把上一场考试带进上传任务");
   assert(!document.body.textContent?.includes("汇总失败"), "可选的考试信息失败不能显示成汇总失败");
   assert(!document.querySelector('[aria-label="搜索学生"]'), "考试信息失败时重复卷退回手输考号");
@@ -439,7 +443,7 @@ try {
   await click("开始新扫描"); await settle();
   await click("开始扫描"); await settle();
   await act(async () => { streams.at(-1)!.done(); }); await settle();
-  assert.equal(uploads.length, beforeMetaText + 2, "考试信息不是 JSON 时，成功卷仍然入队");
+  assert.equal(uploads.length, beforeMetaText + 1, "考试信息不是 JSON 时，成功卷仍然入队");
   assert.equal(uploads.at(-1)?.examId ?? null, null);
 
   snapshotExamId = 11;
@@ -476,7 +480,7 @@ try {
   await click("开始扫描"); await settle();
   await act(async () => { streams.at(-1)!.done(); });
   await settle();
-  assert.equal(uploads.length, beforeHeldMeta + 2, "考试信息一直不返回时，成功卷仍然先入队");
+  assert.equal(uploads.length, beforeHeldMeta + 1, "考试信息一直不返回时，成功卷仍然先入队");
   assert.equal(uploads.at(-1)?.examId ?? null, null, "迟到的考试信息不能提前写进上传任务");
   assert(!document.body.textContent?.includes("汇总失败"), "考试信息未返回不能显示成汇总失败");
   assert(hasAction("开始新扫描"), "汇总不能一直停在等待考试信息");
@@ -498,7 +502,7 @@ try {
   assert.equal(scans.at(-1)?.sourceName, previouslySelectedSource, "继续扫描沿用上一次的数据源与设置");
   assert(hasAction("停止扫描"), "继续扫描直接进入扫描中");
   await act(async () => { streams.at(-1)?.done(); }); await settle();
-  assert.equal(uploads.length, uploadsBeforeContinue + 2, "继续扫出的批次完成后照常上传");
+  assert.equal(uploads.length, uploadsBeforeContinue + 1, "继续扫出的批次完成后照常上传");
 
   // 扫描中离开面板（关闭 / 返回工作台）：停掉后台扫描，并把已扫页面交给后处理页，
   // 否则设备继续送纸、这一批却再也找不到入口。

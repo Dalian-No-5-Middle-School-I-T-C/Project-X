@@ -98,6 +98,117 @@ export function objectiveBlockTotalScore(block: ObjectiveBlock): number {
   return Math.round(sum * 100) / 100;
 }
 
+// 分值精确到千分位。保留 1/3 等步长的原始精度，逐个结果取整，避免累积误差。
+function objectiveScoreRange(maxScore: number, step: number) {
+  const max = Number.isFinite(maxScore) ? Math.max(0, maxScore) : 0;
+  const interval = Number.isFinite(step) && step > 0 ? Math.max(step, 0.001) : max;
+  return { max, interval };
+}
+
+function roundCandidate(value: number): number {
+  return value > Number.MAX_SAFE_INTEGER / 1000 ? value : Math.round(value * 1000) / 1000;
+}
+
+/** 候选过多时返回空数组，界面改用直接输入，校验不依赖枚举。 */
+export function objectiveScoreCandidates(
+  maxScore: number,
+  step: number,
+  mode: ObjectiveMode = "multiple"
+): number[] {
+  const { max, interval } = objectiveScoreRange(maxScore, step);
+  if (max === 0) return [0];
+  if (mode === "single") return [0, max];
+  if (max / interval > 512) return [];
+  const values = new Set<number>([0]);
+  for (let index = 1; index * interval < max; index += 1) {
+    values.add(Math.min(max, roundCandidate(index * interval)));
+  }
+  values.add(max);
+  return [...values];
+}
+
+export function objectiveScoreHint(maxScore: number, step: number, mode: ObjectiveMode): string {
+  const options = objectiveScoreCandidates(maxScore, step, mode);
+  if (options.length && options.length <= 32) return options.join("、");
+  const { max, interval } = objectiveScoreRange(maxScore, step);
+  return `0 至 ${max} 分，按 ${interval} 分递增（四舍五入到千分位），也可给满分`;
+}
+
+export function isLegalObjectiveScore(
+  score: number,
+  maxScore: number,
+  step: number,
+  mode: ObjectiveMode = "multiple"
+): boolean {
+  if (!Number.isFinite(score)) return false;
+  const { max, interval } = objectiveScoreRange(maxScore, step);
+  const matches = (value: number) => Math.abs(value - score) < 1e-9;
+  if (matches(0) || matches(max)) return true;
+  if (mode === "single" || score < 0 || score > max) return false;
+  // 四舍五入可能使候选落在原始倍数两侧，检查相邻两个倍数即可。
+  const lower = Math.floor(score / interval);
+  return [lower, lower + 1].some(index => {
+    const value = index * interval;
+    return value < max && matches(roundCandidate(value));
+  });
+}
+
+function scaledGcd(left: number, right: number): number {
+  let a = left;
+  let b = right;
+  while (b !== 0) {
+    const next = a % b;
+    a = b;
+    b = next;
+  }
+  return a;
+}
+
+/**
+ * 人工改分步进：按计分规则实际能产生的分值求最大公约数。
+ * 多选规则常给出 2/4 这类分档，用「满分 ÷ 选项数」当步进会把合法分值判成非法。
+ */
+/** 机改存量分的合法下限：计分规则含任何负向得分项时允许 [-maxScore, 0]，其余从 0 起。 */
+export function objectiveMinimumScore(maxScore: number, scoringRule: ObjectiveScoringRule | undefined | null): number {
+  const maximum = Number(maxScore);
+  const bound = Number.isFinite(maximum) ? Math.abs(maximum) : 0;
+  if (!scoringRule) return 0;
+  if (Number(scoringRule.wrongOrExtraScore ?? 0) < 0) return -bound;
+  const partialValues = scoringRule.type === "fixed_partial"
+    ? [scoringRule.partialScore]
+    : scoringRule.type === "per_selected_count"
+      ? Object.values(scoringRule.partialScores ?? {})
+      : Object.values(scoringRule.partialScoresByCorrectCount ?? {}).flatMap((row) => Object.values(row ?? {}));
+  return partialValues.some((value) => Number(value) < 0) ? -bound : 0;
+}
+
+export function objectiveScoringStep(
+  definition: Pick<ObjectiveQuestionDefinition, "score" | "optionCount" | "scoringRule">
+): number {
+  const fallback = definition.score / (definition.optionCount || 1);
+  const rule = definition.scoringRule;
+  if (!rule) return fallback;
+  const wrongOrExtra = Number(rule.wrongOrExtraScore ?? 0);
+  const hasWrongOutcome = Number.isFinite(wrongOrExtra) && Math.abs(wrongOrExtra) > 0;
+  // 没有错选计分时保持原语义（含部分分为 0 的退化规则）。
+  if (rule.type === "fixed_partial" && !hasWrongOutcome) return rule.partialScore;
+  const values = rule.type === "fixed_partial"
+    ? [rule.partialScore]
+    : rule.type === "per_selected_count"
+      ? Object.values(rule.partialScores)
+      : Object.values(rule.partialScoresByCorrectCount).flatMap((row) => Object.values(row ?? {}));
+  // 错选/多选扣分同样是判分规则实际会产出的分值（例如固定部分分 2 分、错选记 1 分）。
+  // 只按部分分求步进会把机改已经落库的合法分数判成非法，老师一改就被 400。
+  if (hasWrongOutcome) values.push(Math.abs(wrongOrExtra));
+  let step = 0;
+  for (const value of values) {
+    const scaled = Math.round(Math.abs(Number(value)) * 1000);
+    if (!Number.isFinite(scaled) || scaled <= 0) continue;
+    step = step === 0 ? scaled : scaledGcd(step, scaled);
+  }
+  return step > 0 ? step / 1000 : fallback;
+}
+
 export function findObjectiveQuestion(
   card: AnswerCard,
   questionNumber: number
@@ -559,19 +670,20 @@ export function gradeSessionStudentResults(
       }
     }
 
+    const scoped = pageGradingRow(row, reportedNumbers);
     return {
       recordId: page.recordId,
       pageNum: page.pageNum,
       side: page.side,
       imagePath: page.imagePath,
-      objectiveScore: row.objectiveScore,
-      objectiveMaxScore: row.objectiveMaxScore,
-      subjectiveScore: row.subjectiveScore,
-      subjectiveMaxScore: row.subjectiveMaxScore,
-      totalScore: row.totalScore,
-      totalMaxScore: row.totalMaxScore,
+      objectiveScore: scoped.objectiveScore,
+      objectiveMaxScore: scoped.objectiveMaxScore,
+      subjectiveScore: scoped.subjectiveScore,
+      subjectiveMaxScore: scoped.subjectiveMaxScore,
+      totalScore: scoped.totalScore,
+      totalMaxScore: scoped.totalMaxScore,
       ocrStatus: page.ocrStatus,
-      needsReviewCount: row.needsReviewCount
+      needsReviewCount: scoped.needsReviewCount
     };
   });
 
@@ -604,38 +716,25 @@ export function gradeSessionStudentResults(
   };
 }
 
-/**
- * 计算单页实际识别上报题目的分数、满分与待复核数；
- * 流式首次识别、重识别与整卡订正共用同一口径，避免多页卡将整卡满分重复叠加到每一页。
- */
-export function computePageScopedGrade(
-  card: AnswerCard,
-  fileName: string,
-  recognition: CombinedRecognitionResult
-): {
-  objectiveScore: number;
-  objectiveMaxScore: number;
-  subjectiveScore: number;
-  subjectiveMaxScore: number;
-  totalScore: number;
-  maxScore: number;
-  needsReviewCount: number;
-} {
-  const graded = gradeCombinedRecognition(card, fileName, recognition);
-  const reportedQuestionNumbers = new Set(
-    (recognition.questions ?? []).map((item) => Number(item.questionNumber))
-  );
-  const pageObjectiveGrades = graded.questions.filter((q) =>
-    reportedQuestionNumbers.has(Number(q.questionNumber))
-  );
-  const objectiveScore = Math.round(pageObjectiveGrades.reduce((sum, q) => sum + q.score, 0) * 100) / 100;
-  const objectiveMaxScore = Math.round(pageObjectiveGrades.reduce((sum, q) => sum + q.maxScore, 0) * 100) / 100;
-  const subjectiveScore = graded.subjectiveScore;
-  const subjectiveMaxScore = graded.subjectiveMaxScore;
-  const totalScore = Math.round((objectiveScore + subjectiveScore) * 100) / 100;
-  const maxScore = Math.round((objectiveMaxScore + subjectiveMaxScore) * 100) / 100;
-  const needsReviewCount =
-    pageObjectiveGrades.filter((q) => q.needsReview).length
-    + graded.subjectiveQuestions.filter((q) => q.needsReview).length;
-  return { objectiveScore, objectiveMaxScore, subjectiveScore, subjectiveMaxScore, totalScore, maxScore, needsReviewCount };
+/** 整卡合并需要未识别题的占位项，单页明细和单页满分只统计本页实际上报的题。 */
+export function pageGradingRow(graded: CombinedGradingRow, reported = new Set(
+  graded.recognition.questions.map(item => Number(item.questionNumber))
+)): CombinedGradingRow {
+  const questions = graded.questions.filter(q => reported.has(Number(q.questionNumber)));
+  const score = roundScore(questions.reduce((sum, q) => sum + q.score, 0));
+  const maxScore = roundScore(questions.reduce((sum, q) => sum + q.maxScore, 0));
+  return {
+    ...graded, questions, score, maxScore, objectiveScore: score, objectiveMaxScore: maxScore,
+    totalScore: roundScore(score + graded.subjectiveScore),
+    totalMaxScore: roundScore(maxScore + graded.subjectiveMaxScore),
+    issueCount: questions.filter(q => q.status === "missing_key").length + (graded.recognition.status === "ok" ? 0 : 1),
+    needsReviewCount: questions.filter(q => q.needsReview).length + graded.subjectiveQuestions.filter(q => q.needsReview).length,
+  };
+}
+
+/** 流式首次识别、重识别、重判与整卡订正共用单页口径。 */
+export function computePageScopedGrade(card: AnswerCard, fileName: string, recognition: CombinedRecognitionResult) {
+  const { objectiveScore, objectiveMaxScore, subjectiveScore, subjectiveMaxScore, totalScore, totalMaxScore, needsReviewCount }
+    = pageGradingRow(gradeCombinedRecognition(card, fileName, recognition));
+  return { objectiveScore, objectiveMaxScore, subjectiveScore, subjectiveMaxScore, totalScore, maxScore: totalMaxScore, needsReviewCount };
 }

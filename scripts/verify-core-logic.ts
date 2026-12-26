@@ -1,3 +1,4 @@
+import { parseScoreDraft } from "../src/apps/answer-card/client/lib/scoreDraft";
 import "./verify-subjective-identity";
 /**
  * 核心业务逻辑单元验证（纯函数 + 请求校验，不依赖数据库/服务器）。
@@ -32,9 +33,12 @@ import {
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { gradeCombinedRecognition, gradeObjectiveQuestion, gradeObjectiveRecognition, gradeSessionStudentResults, gradeSubjectiveRecognition, normalizeObjectiveQuestions, objectiveBlockTotalScore, objectiveQuestionDefinitions } from "../src/shared/grading";
+import { gradeCombinedRecognition, gradeObjectiveQuestion, gradeObjectiveRecognition, gradeSessionStudentResults, gradeSubjectiveRecognition, isLegalObjectiveScore, normalizeObjectiveQuestions, objectiveBlockTotalScore, objectiveQuestionDefinitions, objectiveScoreCandidates, objectiveScoringStep } from "../src/shared/grading";
 import { applyScorePerQuestion } from "../src/apps/answer-card/client/cardModel";
+import { findQuestionNumberConflicts, newObjectiveQuestionConfig, nextFreeQuestionNumber, parseObjectiveAnswerBlock, shiftedObjectiveQuestions, shiftObjectiveQuestionStart } from "../src/shared/objectiveAnswerInput";
+import { buildExamGroupExportOverview, rankExportClasses } from "../src/server/services/examGroupExport";
 import { createDefaultCard } from "../src/shared/defaultCard";
+import { gradingVersion, layoutFingerprint } from "../src/shared/cardVersion";
 import { applySubjectTemplate } from "../src/shared/cardTemplates";
 import {
   CreateCardSchema,
@@ -611,6 +615,204 @@ section("14. 客观题总分单一事实源 —— 卡面标题与导出弹窗�
 
   check("0.3 × 10 求和不产生浮点尾差",
     objectiveBlockTotalScore(objectiveBlock(10, 0.3, Array.from({ length: 10 }, () => 0.3))) === 3);
+}
+
+section("15. objectiveAnswerInput —— 单行空白分题与整卡题号冲突");
+{
+  const multi = objectiveBlock(2, 2, [2, 2]);
+  multi.mode = "multi";
+  for (const question of multi.questions!) question.mode = "multi";
+  const spaced = parseObjectiveAnswerBlock(multi, "AC BD");
+  check("多选块单行「AC BD」按空白拆成两题，而不是粘成 ACBD",
+    spaced.errors.length === 0 && spaced.rows.length === 2 &&
+    spaced.rows[0].options.join("") === "AC" && spaced.rows[1].options.join("") === "BD");
+  const commaed = parseObjectiveAnswerBlock(multi, "AC,BD");
+  check("多选块单行「AC,BD」同样拆成两题",
+    commaed.errors.length === 0 &&
+    commaed.rows[0].options.join("") === "AC" && commaed.rows[1].options.join("") === "BD");
+  const singleLetters = objectiveBlock(2, 2, [2, 2]);
+  singleLetters.mode = "multi";
+  const letters = parseObjectiveAnswerBlock(singleLetters, "A B");
+  check("多选块里写「A B」仍按两题解析",
+    letters.errors.length === 0 && letters.rows[0].options.join("") === "A" && letters.rows[1].options.join("") === "B");
+
+  const subjectiveQ2: SubjectiveBlock = {
+    id: "sub2",
+    type: "subjective",
+    title: "主观题",
+    questions: [{ id: "s2", number: 2, score: 5, style: "plain_subjective", kind: "lined_answer", minHeightMm: 30 }]
+  };
+  const conflictCard = card("yuwen", [objectiveBlock(2, 2, [2, 2]), subjectiveQ2]);
+  check("整卡题号冲突能跨块发现（客观 2 与主观 2 撞号）",
+    JSON.stringify(findQuestionNumberConflicts(conflictCard, "obj", [2])) === "[2]" &&
+    findQuestionNumberConflicts(conflictCard, "obj", [3]).length === 0);
+
+  const gap = objectiveBlock(2, 2, [2, 2]);
+  gap.questions![1].questionNumber = 3;
+  const neighbor = { ...objectiveBlock(1, 2), id: "neighbor", questionStart: 4 };
+  const gapCard = card("yuwen", [gap, neighbor]);
+  const preview = shiftedObjectiveQuestions(gap, 2).map(q => q.questionNumber);
+  check("平移预览保留空号，发现跨块第 4 题冲突且未修改原题",
+    JSON.stringify(findQuestionNumberConflicts(gapCard, gap.id, preview)) === "[4]" &&
+    gap.questions![1].questionNumber === 3);
+  neighbor.questionStart = 3;
+  check("空号不误报冲突", findQuestionNumberConflicts(gapCard, gap.id, preview).length === 0);
+  shiftObjectiveQuestionStart(gap, 2);
+  check("预览和实际平移均为 2、4", JSON.stringify(preview) === "[2,4]" &&
+    JSON.stringify(gap.questions!.map(q => q.questionNumber)) === JSON.stringify(preview));
+
+  // 新增题号要同时避开本块已占用的空洞题号和其他题块的占用。
+  const holed = objectiveBlock(3, 2, [2, 2, 2]);
+  holed.questions![2].questionNumber = 4; // 本块题号：1、2、4
+  const holeCard = card("yuwen", [holed, { ...subjectiveQ2, questions: [{ ...subjectiveQ2.questions[0], number: 5 }] }]);
+  check("本块题号有空洞时新增题号补洞而不是跳过", nextFreeQuestionNumber(holeCard, "obj", 3, [1, 2, 4]) === 3);
+  check("补洞时若与其他题块撞号继续顺延", nextFreeQuestionNumber(holeCard, "obj", 4, [1, 2, 4]) === 6);
+  check("普通连续题号直接取末尾 +1", nextFreeQuestionNumber(conflictCard, "obj", 3) === 3);
+}
+
+section("16. 大考导出总览 —— 同科目多场考试各自成列");
+{
+  const members = [
+    { exam_id: 1, exam_name: "期中", subject: "数学", sort_order: 1, assigned_formula: null },
+    { exam_id: 2, exam_name: "期末", subject: "数学", sort_order: 2, assigned_formula: null },
+    { exam_id: 3, exam_name: "期中", subject: "语文", sort_order: 3, assigned_formula: null },
+  ];
+  const scores = [
+    { student_id: 1, exam_id: 1, total_score: 80, assigned_score: null, student_number: "001", name: "甲", class_id: 1, class_name: "一班" },
+    { student_id: 1, exam_id: 2, total_score: 90, assigned_score: null, student_number: "001", name: "甲", class_id: 1, class_name: "一班" },
+    { student_id: 1, exam_id: 3, total_score: 70, assigned_score: null, student_number: "001", name: "甲", class_id: 1, class_name: "一班" },
+  ];
+  const { headers, rows } = buildExamGroupExportOverview(members, scores, "raw");
+  const row = rows[0];
+  check("同科目多场考试导出表头不重名", new Set(headers).size === headers.length);
+  check("同科目两场考试的原始分分别保留", row["数学（期中）原始分"] === 80 && row["数学（期末）原始分"] === 90);
+  check("无重名的科目仍用裸科目名作列键", headers.includes("语文原始分") && row["语文原始分"] === 70);
+  check("总分为参与考试分数之和", row["原始总分"] === 240);
+}
+
+section("16.1 大考导出按科目快照算班排，多班学生计入每个班");
+{
+  const members = [
+    { exam_id: 1, exam_name: "甲卷", subject: "数学", sort_order: 1 },
+    { exam_id: 2, exam_name: "乙卷", subject: "语文", sort_order: 2 },
+  ];
+  const score = (student: number, exam: number, cls: number, total: number) => ({
+    student_id: student, student_number: String(student), name: String(student), exam_id: exam,
+    class_id: cls, class_name: "同名班", total_score: total, assigned_score: null,
+  });
+  const math = [score(2, 1, 1, 100), score(1, 1, 1, 90), score(1, 1, 2, 90), score(3, 1, 2, 80)];
+  const chinese = [score(3, 2, 2, 90), score(1, 2, 2, 80), score(2, 2, 1, 70)];
+  const subjectRanks = rankExportClasses(math);
+  check("单科表展示一班第 2 名，二班其他学生也计入这名多班同学", subjectRanks.get(1) === 2 && subjectRanks.get(3) === 2);
+  const { rows } = buildExamGroupExportOverview(members, [...math, ...chinese], "raw");
+  const first = rows.find(row => row["考号"] === "1")!;
+  const third = rows.find(row => row["考号"] === "3")!;
+  check("数学只计一次分，多班学生不挤占年排", rows.length === 3 && first["原始总分"] === 170 && third["数学年排"] === 3);
+  check("数学总览与单科表班排一致，语文用本场班级快照", first["数学班排"] === 2 && third["数学班排"] === 2 && first["语文班排"] === 2);
+  const partial = buildExamGroupExportOverview(members, [...math, chinese[1]], "raw").rows;
+  check("缺考者科目留空，首场第二个班也按全体成员计算总分班排",
+    partial.find(row => row["考号"] === "3")?.["总分班排"] === 2 && partial.find(row => row["考号"] === "3")?.["语文班排"] === "");
+}
+
+section("17. 客观题人工改分步进 —— 按计分规则的实际分值取公约数");
+{
+  const inheritedRule = { type: "fixed_partial", partialScore: 1, wrongOrExtraScore: 0 } as const;
+  const ruleBlock: ObjectiveBlock = {
+    id: "inherit-rule", type: "objective", title: "继承规则", questionStart: 1, questionCount: 1,
+    mode: "multiple", optionCount: 4, scorePerQuestion: 4, density: "normal",
+    answerKey: { 1: ["A", "B"], 2: ["A", "B"] },
+    questions: [{
+      questionNumber: 1, mode: "multiple", optionCount: 4, score: 4,
+      answerKey: ["A", "B"], scoringRule: inheritedRule,
+    }],
+  };
+  ruleBlock.questions!.push(newObjectiveQuestionConfig(ruleBlock, 2, inheritedRule));
+  ruleBlock.questionCount = ruleBlock.questions!.length;
+  const inheritedGrades = gradeObjectiveRecognition({ bodyBlocks: [ruleBlock] } as AnswerCard, "inherit-rule.png", {
+    status: "ok", questions: [
+      { questionNumber: 1, selectedOptions: ["A"], confidence: 1 },
+      { questionNumber: 2, selectedOptions: ["A"], confidence: 1 },
+    ],
+  });
+  check("新增多选题继承块级固定部分分规则，新旧题按同一规则得分",
+    inheritedGrades.questions.length === 2 && inheritedGrades.questions.every((question) => question.score === 1 &&
+      JSON.stringify(objectiveQuestionDefinitions(ruleBlock).find((definition) => definition.questionNumber === question.questionNumber)?.scoringRule) === JSON.stringify(inheritedRule)));
+  const perSelectedStep = objectiveScoringStep({
+    score: 6, optionCount: 4, scoringRule: { type: "per_selected_count", partialScores: { 1: 2, 2: 4 } },
+  });
+  check("分组给分规则取 2/4 的公约数 2，而不是 6÷4", perSelectedStep === 2);
+  const preciseMax = 2.0001;
+  const selectedMax = objectiveScoreCandidates(preciseMax, preciseMax / 4).at(-1);
+  const parsedMax = parseScoreDraft(String(selectedMax), true, preciseMax);
+  check("旧卡高精度满分可选择并提交，普通改分仍限三位小数",
+    parsedMax === preciseMax && isLegalObjectiveScore(parsedMax, preciseMax, preciseMax / 4) &&
+    parseScoreDraft("1.0001", true, preciseMax) === null && parseScoreDraft("2.0001", true) === null);
+  const tiny = objectiveScoringStep({ score: 4, optionCount: 4, scoringRule: { type: "fixed_partial", partialScore: 1e-12 } });
+  check("极小部分分按千分位校验，超长候选切换到手输",
+    isLegalObjectiveScore(0, 4, tiny) && isLegalObjectiveScore(4, 4, tiny) &&
+    isLegalObjectiveScore(0.001, 4, tiny) && !isLegalObjectiveScore(0.0005, 4, tiny) &&
+    objectiveScoreCandidates(4, tiny).length === 0 && objectiveScoreCandidates(1e12, 1).length === 0);
+  check("三等分按每个结果取整，候选与改分校验一致",
+    JSON.stringify(objectiveScoreCandidates(1, 1 / 3)) === "[0,0.333,0.667,1]" &&
+    isLegalObjectiveScore(0.667, 1, 1 / 3) && !isLegalObjectiveScore(0.666, 1, 1 / 3));
+  check("规则给出的 2 分与 4 分都是合法分值", isLegalObjectiveScore(2, 6, perSelectedStep) && isLegalObjectiveScore(4, 6, perSelectedStep));
+  check("候选仍包含 0 与满分 6", JSON.stringify(objectiveScoreCandidates(6, perSelectedStep)) === JSON.stringify([0, 2, 4, 6]));
+  check("按选对项数给分同样按规则分值计算", objectiveScoringStep({
+    score: 6, optionCount: 4, scoringRule: { type: "by_correct_count", partialScoresByCorrectCount: { 3: { 1: 2, 2: 4 } } },
+  }) === 2);
+  check("固定部分分规则保持原分值", objectiveScoringStep({
+    score: 5, optionCount: 4, scoringRule: { type: "fixed_partial", partialScore: 3 },
+  }) === 3);
+  // 判分规则还能产出 wrongOrExtraScore（错选/多选扣分）。固定部分分 2 + 错选 1 时
+  // 机改可落 1 分，人工改分步进必须是 1，不能把合法的 1 分判成非法。
+  const wrongOutcomeStep = objectiveScoringStep({
+    score: 6, optionCount: 4, scoringRule: { type: "fixed_partial", partialScore: 2, wrongOrExtraScore: 1 },
+  });
+  check("错选计分参与步进计算（2 与 1 的公约数为 1）", wrongOutcomeStep === 1);
+  check("机改可产生的 1 分可通过人工改分校验", isLegalObjectiveScore(1, 6, wrongOutcomeStep));
+  const negativeWrongStep = objectiveScoringStep({
+    score: 6, optionCount: 4, scoringRule: { type: "per_selected_count", partialScores: { 2: 4 }, wrongOrExtraScore: -2 },
+  });
+  check("负向扣分按绝对值参与步进（4 与 |-2| 的公约数为 2）", negativeWrongStep === 2);
+}
+
+section("18. 版面指纹 —— 普通主观题只改满分不换指纹，分数格增删仍拦截");
+{
+  const plainCard = (score: number) => {
+    const card = createDefaultCard("layout-version-plain");
+    card.bodyBlocks = [{
+      id: "plain-block", type: "subjective", blockKind: "answer", title: "解答",
+      questions: [{ id: "plain-q", number: 1, score, style: "plain_subjective", kind: "plain_box", minHeightMm: 30 }],
+    }];
+    return card;
+  };
+  const plain10 = plainCard(10), plain12 = plainCard(12);
+  check("普通主观题只改满分，版面指纹保持不变", layoutFingerprint(plain10) === layoutFingerprint(plain12));
+  check("普通主观题改满分仍会改变判分版本", gradingVersion(plain10) !== gradingVersion(plain12));
+  const gridCard = (score: number, enabled: boolean) => {
+    const card = createDefaultCard("layout-version-grid");
+    card.bodyBlocks = [{
+      id: "grid-block", type: "subjective", blockKind: "answer", title: "解答",
+      questions: [{ id: "grid-q", number: 1, score, style: "manual_score_grid", kind: "plain_box",
+        scoreGrid: { enabled }, minHeightMm: 30 }],
+    }];
+    return card;
+  };
+  check("真实分数格改变（满分 10 → 12）会触发版式变化",
+    layoutFingerprint(gridCard(10, true)) !== layoutFingerprint(gridCard(12, true)));
+  check("增删分数格会触发版式变化",
+    layoutFingerprint(gridCard(10, true)) !== layoutFingerprint(gridCard(10, false)));
+  const optionCard = (optionCount: number) => {
+    const card = createDefaultCard("layout-version-options");
+    card.bodyBlocks = [{
+      id: "option-block", type: "objective", title: "选择题", questionStart: 1, questionCount: 1,
+      mode: "multiple", optionCount, scorePerQuestion: 5, answerKey: { 1: ["A"] }, density: "normal",
+    }];
+    return card;
+  };
+  check("客观题选项数发生变化会同时触发版式与判分版本变化",
+    layoutFingerprint(optionCard(4)) !== layoutFingerprint(optionCard(6))
+      && gradingVersion(optionCard(4)) !== gradingVersion(optionCard(6)));
 }
 
 async function runValidate(

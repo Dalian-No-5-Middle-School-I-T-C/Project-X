@@ -14,8 +14,8 @@ import { SERVER_URL_KEY, readServerUrl } from "./scannerMode";
 import { assertCredentialTransportAllowed } from "./remoteCredentialTransport";
 import { serverStatus, type ServerStatusKind } from "./remoteServerStatus";
 import { applyScanStudentId, uniqueScanConflictCards } from "../../../../shared/scanPages";
-import { damagedScanUploadRecoverySessionId, forgetScanUploadRecovery, hasCompletedScanUploadRecovery, isGroupQueued, scanUploadRecoveryState, readScanUploadRecovery, rememberQueuedGroup, writeScanUploadRecovery } from "./scannerUploadLedger";
-import type { ScanBatchFailure, ScanConflictCard, ScanBatchResponse } from "../../../../shared/scanPages";
+import { rememberUploadReceipt, readUploadReceipt, damagedScanUploadRecoverySessionId, forgetScanUploadRecovery, hasCompletedScanUploadRecovery, isGroupQueued, scanUploadRecoveryState, readScanUploadRecovery, rememberQueuedGroup, writeScanUploadRecovery } from "./scannerUploadLedger";
+import type { ScanBatchResult, ScanBatchFailure, ScanConflictCard, ScanBatchResponse } from "../../../../shared/scanPages";
 import type { CombinedGradingRow, CombinedRecognitionResult } from "../../../../shared/types";
 
 export type UploadJobKind = "scan" | "import";
@@ -50,6 +50,8 @@ export type GroupUploadBlock = "in-flight" | "partial-pages" | "completion-pendi
 type UploadRecognition = CombinedRecognitionResult & {
   cropImages?: Array<Record<string, unknown> & { dataBase64: string }>;
   cardVersion?: string;
+  layoutFingerprint?: string;
+  gradingVersion?: string;
   correctionRevision?: number;
 };
 
@@ -82,6 +84,9 @@ export interface StartUploadInput {
    * 读不到本机卡就传空串，任务会直接失败而不是不带版本上传。
    */
   cardVersion: string;
+  /** 几何版式与判分版本分别上报；旧混合 cardVersion 继续用于兼容旧服务端。 */
+  layoutFingerprint?: string;
+  gradingVersion?: string;
   name: string;
   dpi?: number;
   paperSize?: string;
@@ -161,6 +166,8 @@ interface JobRecord {
   remoteExamServerUrl?: string;
   /** 安全 R35：随会话创建上报的卡版本指纹，服务端据此拒绝旧版本上传 */
   cardVersion: string;
+  layoutFingerprint?: string;
+  gradingVersion?: string;
   dpi: number;
   paperSize: string;
   identityMode: "strict" | "legacy";
@@ -279,6 +286,19 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
   const pageTimeoutMs = deps.pageTimeoutMs ?? 120_000;
   const genId = deps.genId ?? defaultGenId;
 
+  /** 同时遵守单次请求超时与用户取消；Safari 15 没有 AbortSignal.any。 */
+  function requestSignal(job: JobRecord): AbortSignal {
+    const controller = new AbortController();
+    const timeout = timeoutSignal(pageTimeoutMs);
+    const abort = () => controller.abort();
+    if (timeout.aborted || job.abortController.signal.aborted) controller.abort();
+    else {
+      timeout.addEventListener("abort", abort, { once: true });
+      job.abortController.signal.addEventListener("abort", abort, { once: true });
+    }
+    return controller.signal;
+  }
+
   function linkedRequestSignal(j: JobRecord, upstream?: AbortSignal | null): { signal: AbortSignal; cleanup: () => void } {
     if (!upstream) return { signal: j.abortController.signal, cleanup: () => {} };
     const merged = new AbortController();
@@ -344,12 +364,24 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
   const jobs: JobRecord[] = [];
   // Keep small version receipts after a completed task releases its image data.
   const sessionVersions = new Map<string, string>();
+  const sessionLayouts = new Map<string, string>();
+  const sessionGradingVersions = new Map<string, string>();
   const versionKey = (job: JobRecord, sessionId: string) => JSON.stringify([job.remoteBase, job.cardId, sessionId]);
   function rememberSessionVersion(job: JobRecord, sessionId: string): void {
     const key = versionKey(job, sessionId);
     sessionVersions.set(key, job.cardVersion);
     try { localStorage.setItem(`projectx_scanner_session_version/${key}`, job.cardVersion); }
     catch { /* In-memory receipts still work when browser storage is unavailable. */ }
+    if (job.layoutFingerprint) {
+      sessionLayouts.set(key, job.layoutFingerprint);
+      try { localStorage.setItem(`projectx_scanner_session_layout/${key}`, job.layoutFingerprint); }
+      catch { /* In-memory receipts still work when browser storage is unavailable. */ }
+    }
+    if (job.gradingVersion) {
+      sessionGradingVersions.set(key, job.gradingVersion);
+      try { localStorage.setItem(`projectx_scanner_session_grading/${key}`, job.gradingVersion); }
+      catch { /* In-memory receipts still work when browser storage is unavailable. */ }
+    }
   }
   function rememberedSessionVersion(job: JobRecord, sessionId: string): string | undefined {
     const key = versionKey(job, sessionId);
@@ -357,6 +389,24 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
     if (cached) return cached;
     try {
       const saved = localStorage.getItem(`projectx_scanner_session_version/${key}`);
+      return saved && /^[0-9a-f]{24}$/i.test(saved) ? saved : undefined;
+    } catch { return undefined; }
+  }
+  function rememberedSessionLayout(job: JobRecord, sessionId: string): string | undefined {
+    const key = versionKey(job, sessionId);
+    const cached = sessionLayouts.get(key);
+    if (cached) return cached;
+    try {
+      const saved = localStorage.getItem(`projectx_scanner_session_layout/${key}`);
+      return saved && /^[0-9a-f]{24}$/i.test(saved) ? saved : undefined;
+    } catch { return undefined; }
+  }
+  function rememberedSessionGrading(job: JobRecord, sessionId: string): string | undefined {
+    const key = versionKey(job, sessionId);
+    const cached = sessionGradingVersions.get(key);
+    if (cached) return cached;
+    try {
+      const saved = localStorage.getItem(`projectx_scanner_session_grading/${key}`);
       return saved && /^[0-9a-f]{24}$/i.test(saved) ? saved : undefined;
     } catch { return undefined; }
   }
@@ -533,13 +583,15 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
         cardId: j.cardId,
         ...(explicitExamId !== undefined ? { examId: explicitExamId } : {}),
         cardVersion: j.cardVersion,
+        ...(j.layoutFingerprint ? { layoutFingerprint: j.layoutFingerprint } : {}),
+        ...(j.gradingVersion ? { gradingVersion: j.gradingVersion } : {}),
         name: j.name,
         dpi: j.dpi,
         paperSize: j.paperSize,
         identityMode: j.identityMode,
         pageCount: j.pages.length,
       }),
-      signal: timeoutSignal(pageTimeoutMs),
+      signal: requestSignal(j),
     });
     if (!res.ok) throw await httpError(res);
     const data = (await res.json()) as { sessionId: string; uploadTokens: string[] };
@@ -554,11 +606,12 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
    * 401/403 与版本冲突仍向上抛出，不能静默吞掉。
    */
   async function tryReuseScanUploadPayload(
+    j: JobRecord,
     payloadUrl: string,
     cardVersion: string,
   ): Promise<UploadRecognition | null> {
     try {
-      const cached = await (deps.localFetch ?? authFetch)(payloadUrl, { signal: timeoutSignal(pageTimeoutMs) });
+      const cached = await (deps.localFetch ?? authFetch)(payloadUrl, { signal: requestSignal(j) });
       if (cached.ok) {
         let result: UploadRecognition;
         try {
@@ -566,8 +619,13 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
         } catch {
           return null;
         }
-        if (result.cardVersion && result.cardVersion !== cardVersion) {
-          throw Object.assign(new Error("答题卡版本已变化，请重新识别后上传"), { noRetry: true });
+        // 老师改完答案后会重存订正快照，单页混合哈希变成新值而会话仍是旧值；
+        // 只要识别几何仍属于同一版式就可以复用，不能因答案变化永久拒绝补传。
+        const geometryMismatch = result.layoutFingerprint && j.layoutFingerprint
+          ? result.layoutFingerprint !== j.layoutFingerprint
+          : Boolean(result.cardVersion && result.cardVersion !== cardVersion);
+        if (geometryMismatch) {
+          throw Object.assign(new Error("答题卡版式已变化，请重新识别后上传"), { noRetry: true });
         }
         return result;
       }
@@ -591,7 +649,7 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
     localForm.append("identityMode", j.identityMode);
     localForm.append("cardVersion", j.cardVersion);
     const recognized = await (deps.localFetch ?? authFetch)(`/api/cards/${encodeURIComponent(j.cardId)}/recognition`, {
-      method: "POST", body: localForm, signal: timeoutSignal(pageTimeoutMs),
+      method: "POST", body: localForm, signal: requestSignal(j),
     });
     if (!recognized.ok) {
       const error = await httpError(recognized);
@@ -611,7 +669,7 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
     const recordId = page.input.recordId;
     const payloadUrl = j.kind === "scan" && recordId
       ? `/api/scanner/record/${encodeURIComponent(recordId)}/upload-payload` : page.input.uploadPayloadUrl;
-    const cached = payloadUrl ? await tryReuseScanUploadPayload(payloadUrl, j.cardVersion) : null;
+    const cached = payloadUrl ? await tryReuseScanUploadPayload(j, payloadUrl, j.cardVersion) : null;
     if (j.cancelled) return;
     const recognition = cached ?? await recognizeFreshPage(j, page, blobData);
     if (j.cancelled) return;
@@ -628,7 +686,7 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
     let historicalId: string | undefined;
     if (!cached && !savedCorrection && !page.input.studentId && page.input.fallbackStudentId && recordId) {
       const response = await (deps.localFetch ?? authFetch)(`/api/scanner/record/${encodeURIComponent(recordId)}`, {
-        signal: timeoutSignal(pageTimeoutMs),
+        signal: requestSignal(j),
       });
       if (!response.ok) throw await httpError(response);
       const record = await response.json() as { student_id?: string | null };
@@ -681,7 +739,7 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
     const res = await fetcher(`/api/scanner/upload/sessions/${j.remoteSessionId}/pages`, {
       method: "POST",
       body: form,
-      signal: timeoutSignal(pageTimeoutMs),
+      signal: requestSignal(j),
     });
     if (j.cancelled) return;
     if (!res.ok) throw await httpError(res);
@@ -698,7 +756,7 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
     if (cropForm) {
       const fetcher = jobFetch(j);
       const cropResponse = await fetcher(`/api/scanner/upload/sessions/${j.remoteSessionId}/pages/${page.token}/crops`, {
-        method: "POST", body: cropForm, signal: timeoutSignal(pageTimeoutMs),
+        method: "POST", body: cropForm, signal: requestSignal(j),
       });
       if (j.cancelled) return;
       if (!cropResponse.ok) {
@@ -722,8 +780,11 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
       // 安全 R35：完成时再报一次版本——从扫描到入库可能隔很久，服务器上的卡若已改动，
       // 这一批就不能入库（服务端返回 409 CARD_VERSION_MISMATCH）。
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cardVersion: j.cardVersion }),
-      signal: timeoutSignal(pageTimeoutMs),
+      body: JSON.stringify({
+        cardVersion: j.cardVersion,
+        ...(j.layoutFingerprint ? { layoutFingerprint: j.layoutFingerprint } : {}),
+      }),
+      signal: requestSignal(j),
     });
     if (j.cancelled) return;
     if (!res.ok) {
@@ -793,7 +854,10 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
         continue;
       }
       try {
-        return await fn();
+        const value = await fn();
+        // 取消发生在请求途中时，fn 可能正常返回；不再继续后续阶段。
+        if (j.cancelled) throw cancelledError(j);
+        return value;
       } catch (err) {
         if (j.cancelled) throw cancelledError(j);
         if (isConfigError(err)) throw err;
@@ -855,7 +919,7 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
         await runWithRetry(j, "订正学号", async () => {
           const fetcher = jobFetch(j);
           const response = await fetcher(`/api/scanner/upload/sessions/${j.remoteSessionId}/results`, {
-            signal: timeoutSignal(pageTimeoutMs),
+            signal: requestSignal(j),
           });
           if (!response.ok) throw await httpError(response);
           const batch = await response.json() as ScanBatchResponse;
@@ -874,7 +938,7 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
           for (const groupId of targets.keys()) {
             const corrected = await fetcher(`/api/scanner/upload/sessions/${j.remoteSessionId}/correct`, {
               method: "POST", headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ groupId, studentId: j.pendingStudentId }), signal: timeoutSignal(pageTimeoutMs),
+              body: JSON.stringify({ groupId, studentId: j.pendingStudentId }), signal: requestSignal(j),
             });
             if (j.cancelled) return;
             if (!corrected.ok) throw await httpError(corrected);
@@ -943,6 +1007,13 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
       await runWithRetry(j, "提交会话", () => completeSession(j));
       if (j.cancelled) return;
       persistRecovery(j, true);
+      if (j.kind === "scan" && j.localSessionId && j.remoteSessionId) {
+        for (const page of j.pages) if (page.input.groupId != null) {
+          rememberUploadReceipt(j.cardId, j.localSessionId, page.input.groupId, {
+            remoteBase: j.remoteBase, remoteSessionId: j.remoteSessionId, recordId: page.token,
+          });
+        }
+      }
       const groupId = recoveryGroup(j);
       if (groupId !== null && rememberQueuedGroup(j.cardId, j.localSessionId!, groupId)) {
         forgetScanUploadRecovery(j.cardId, j.localSessionId!, groupId);
@@ -1200,6 +1271,8 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
       remoteExamId: parsedRemoteExamId,
       remoteExamServerUrl: pinnedExamOrigin,
       cardVersion: input.cardVersion,
+      layoutFingerprint: input.layoutFingerprint,
+      gradingVersion: input.gradingVersion,
       dpi: input.dpi ?? 300,
       paperSize: input.paperSize ?? "A4",
       identityMode: input.identityMode ?? "strict",
@@ -1269,11 +1342,24 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
     wakePausedJob(j);
   }
 
-  /** 取消排队任务和已暂停的任务。暂停任务显示取消结果，挂起的上传随即退出。 */
+  /**
+   * 取消任务：排队任务直接移出；已暂停与在途（creating/uploading/completing）
+   * 置取消并中断在途请求与退避等待，runWithRetry 随即退出；终态任务不可取消。
+   */
   function cancelJob(jobId: string): void {
     const job = jobs.find(j => j.id === jobId);
-    if (job && (job.status === "queued" || job.status === "paused")) {
+    if (!job) return;
+    if (job.status === "queued" || job.status === "paused") {
       cancelPendingJob(job);
+      notify();
+      return;
+    }
+    if (job.status === "creating" || job.status === "uploading" || job.status === "completing") {
+      job.cancelled = true;
+      job.abortController.abort();
+      for (const page of job.pages) releasePage(page);
+      job.status = "cancelled";
+      job.message = "任务已取消";
       notify();
     }
   }
@@ -1329,7 +1415,7 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
       && j.remoteSessionId && sessions.has(j.remoteSessionId) && (j.status === "done" || j.status === "error")).map(async job => {
       const revision = job.resultRevision = (job.resultRevision ?? 0) + 1;
       const response = await jobFetch(job)(`/api/scanner/upload/sessions/${job.remoteSessionId}/results`, {
-        signal: timeoutSignal(pageTimeoutMs),
+        signal: requestSignal(job),
       });
       if (!response.ok) throw await httpError(response);
       const body = await response.json() as ScanBatchResponse;
@@ -1357,7 +1443,109 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
     if (failed?.status === "rejected") throw failed.reason;
   }
 
+  const pinnedRemoteFetch = (serverBase: string, path: string, init?: RequestInit) => {
+    if (baseRemoteFetch === remoteScannerFetch && serverBase) {
+      return remoteScannerFetch(`${serverBase}${path.startsWith("/") ? path : `/${path}`}`, init, { serverBase });
+    }
+    return baseRemoteFetch(path, init);
+  };
+
   return {
+    /** Only update freshly loaded preview rows, never the upload payload or persisted recognition. */
+    async refreshUploadedScores(cardId: string, sessionId: string, rows: ScanBatchResult[], examId: number | null) {
+      const bySession = new Map<string, Map<string, ScanBatchResult>>();
+      const server = readRemoteBase();
+      let missing = 0;
+      for (const row of rows) {
+        try {
+          const receipt = readUploadReceipt(cardId, sessionId, row.groupId);
+          if (!receipt) continue;
+          if (receipt.remoteBase !== server) { missing++; continue; }
+          const records = bySession.get(receipt.remoteSessionId) ?? new Map<string, ScanBatchResult>();
+          records.set(receipt.recordId, row);
+          bySession.set(receipt.remoteSessionId, records);
+        } catch { missing++; }
+      }
+      const pending = bySession.entries();
+      async function worker() {
+        for (const [remoteId, records] of pending) {
+          try {
+            if (server !== readRemoteBase()) throw new Error("上传服务器已切换");
+            const response = await pinnedRemoteFetch(
+              server,
+              `/api/scanner/upload/sessions/${encodeURIComponent(remoteId)}/saved-scores`,
+              { signal: timeoutSignal(10000) }
+            );
+            const data = await response.json();
+            if (!response.ok || server !== readRemoteBase() || data.cardId !== cardId
+              || (examId !== null && data.examId !== examId) || !Array.isArray(data.scores)) continue;
+            for (const score of data.scores) {
+              if (!Array.isArray(score?.recordIds) || ![score.totalScore, score.objectiveScore, score.subjectiveScore].every(Number.isFinite)) continue;
+              for (const id of score.recordIds) {
+                const row = records.get(id);
+                if (!row || row.studentId !== score.studentNumber) continue;
+                Object.assign(row, { saved: true, totalScore: score.totalScore,
+                  objectiveScore: score.objectiveScore, subjectiveScore: score.subjectiveScore });
+                records.delete(id);
+              }
+            }
+          } catch { /* 离线时保留本机预览，由调用方统一提示。 */ }
+          finally { missing += records.size; }
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(4, bySession.size) }, worker));
+      return missing;
+    },
+    async regradeUploaded(cardId: string, sessionId: string, groupId: string, studentNumber: string, version: string, examId: number | null = null) {
+      let receipt: ReturnType<typeof readUploadReceipt>;
+      try {
+        receipt = readUploadReceipt(cardId, sessionId, groupId);
+      } catch {
+        throw new Error("本机上传回执已损坏，请到服务端核对成绩");
+      }
+      if (!receipt) {
+        if (isGroupQueued(cardId, sessionId, groupId)) throw new Error("缺少远端原卷回执，请到服务端核对成绩");
+        return null; // 未上传卷随上传按服务器最新规则判分。
+      }
+      const server = readRemoteBase();
+      if (receipt.remoteBase !== server) throw new Error("请切回原上传服务器再重判");
+      let response: Response;
+      let score: { saved?: boolean; totalScore?: number; objectiveScore?: number; subjectiveScore?: number; message?: string };
+      try {
+        response = await pinnedRemoteFetch(
+          server,
+          `/api/scanner/upload/sessions/${encodeURIComponent(receipt.remoteSessionId)}/regrade`,
+          {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ cardId, examId, studentNumber, version, recordId: receipt.recordId }),
+            signal: timeoutSignal(20_000),
+          },
+        );
+        try {
+          score = await response.json();
+        } catch (parseErr) {
+          if ((parseErr instanceof DOMException && parseErr.name === "AbortError")
+            || (parseErr instanceof Error && parseErr.name === "TimeoutError")) {
+            throw new Error("重判请求超时");
+          }
+          throw new Error(response.ok ? "服务器响应异常，未能回读正式成绩" : `服务器返回错误（HTTP ${response.status}）`);
+        }
+      } catch (err) {
+        if ((err instanceof DOMException && err.name === "AbortError")
+          || (err instanceof Error && err.name === "TimeoutError")) {
+          throw new Error("重判请求超时");
+        }
+        throw new Error(friendlyErr(err));
+      }
+      if (!response.ok || !score.saved || ![score.totalScore, score.objectiveScore, score.subjectiveScore].every(Number.isFinite)) {
+        throw new Error(score.message || "未能回读正式成绩");
+      }
+      if (server !== readRemoteBase()) throw new Error("上传服务器已切换");
+      for (const job of scanGroupJobs(cardId, groupId, sessionId)) job.resultRevision = (job.resultRevision ?? 0) + 1;
+      notify();
+      return { saved: true, totalScore: Number(score.totalScore), objectiveScore: Number(score.objectiveScore),
+        subjectiveScore: Number(score.subjectiveScore) };
+    },
     getFailedPageBlobs: async (id: string) => {
       const job = jobs.find(j => j.id === id);
       if (!job) throw new Error("上传任务已关闭");
@@ -1383,11 +1571,16 @@ export function createScannerUploadManager(deps: UploadManagerDeps = {}) {
       const owner = source && jobs.find(j => j.remoteSessionId === sessionId && j.remoteBase === source.remoteBase
         && j.apiKey === source.apiKey && j.cardId === source.cardId);
       const version = owner?.cardVersion ?? (source && rememberedSessionVersion(source, sessionId));
+      const layout = owner?.layoutFingerprint ?? (source && rememberedSessionLayout(source, sessionId));
       if (!source) throw new Error("上传任务已关闭");
       for (const job of jobs) if (job.remoteBase === source.remoteBase && job.cardId === source.cardId) job.resultRevision = (job.resultRevision ?? 0) + 1;
       return jobFetch(owner ?? source)(`/api/scanner/upload/sessions/${encodeURIComponent(sessionId)}/complete`, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...(version ? { cardVersion: version } : {}), ...(groupId !== undefined ? { groupId } : {}) }), signal: timeoutSignal(pageTimeoutMs),
+        body: JSON.stringify({
+          ...(version ? { cardVersion: version } : {}),
+          ...(layout ? { layoutFingerprint: layout } : {}),
+          ...(groupId !== undefined ? { groupId } : {}),
+        }), signal: requestSignal(owner ?? source),
       });
     },
     requestJob: (id: string, url: string, init?: RequestInit) => {

@@ -26,6 +26,7 @@ import bcrypt from "bcryptjs";
 const tmpDir = mkdtempSync(path.join(tmpdir(), "projectx-p1-readgate-"));
 process.env.PROJECTX_DB_PATH = path.join(tmpDir, "verify.db");
 process.env.PROJECTX_TOKEN_DIR = path.join(tmpDir, "tokens");
+process.env.ANSWER_CARD_DATA_DIR = path.join(tmpDir, "data");
 delete process.env.PROJECTX_MARIADB_HOST;
 delete process.env.PROJECTX_MARIADB_PORT;
 delete process.env.PROJECTX_MARIADB_USER;
@@ -212,6 +213,77 @@ async function main() {
     });
     ok(disable.status === 200 && !await markScoreMutated(getMysqlDb(), examId, 1, "score_edit"), "管理员关闭自动撤回后立即恢复保持公布");
     ok((await fetch(`${base}/api/scores/me/exams/${examId}`, { headers: stuHeaders })).status === 200, "关闭后学生持续可见");
+  }
+
+  // 单场学生 AI 必须解析并透传学生自己的可用服务商，不能让个人模型回落公共配置。
+  {
+    const { encryptField } = await import("../src/server/lib/field-crypto");
+    const requests: Array<{
+      providerOverride?: { provider_type?: string; base_url?: string; api_key?: string };
+      model?: string;
+    }> = [];
+    const sidecar = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      if (req.url === "/analysis/run") requests.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve, reject) => {
+      sidecar.once("error", reject);
+      sidecar.listen(0, "127.0.0.1", resolve);
+    });
+    const previousUrl = process.env.LLMCLIENT_URL;
+    const previousKey = process.env.LLMCLIENT_INTERNAL_API_KEY;
+    const previousAutoStart = process.env.LLMCLIENT_AUTOSTART;
+    process.env.LLMCLIENT_URL = `http://127.0.0.1:${(sidecar.address() as { port: number }).port}`;
+    process.env.LLMCLIENT_INTERNAL_API_KEY = "readgate-sidecar-key";
+    process.env.LLMCLIENT_AUTOSTART = "false";
+    const personalKey = "readgate-personal-provider-key";
+    const personalId = Number(db.prepare(
+      `INSERT INTO ai_providers
+       (user_id,name,provider_type,base_url,api_key,models,is_system,is_active)
+       VALUES (?,?,?,?,?,?,0,1)`,
+    ).run(
+      s1, "学生个人服务商", "openai", "https://student.example/v1",
+      encryptField(personalKey), JSON.stringify(["student-private-model"]),
+    ).lastInsertRowid);
+    const foreignId = Number(db.prepare(
+      `INSERT INTO ai_providers
+       (user_id,name,provider_type,base_url,api_key,models,is_system,is_active)
+       VALUES (?,?,?,?,?,?,0,1)`,
+    ).run(s2, "其他学生服务商", "openai", "https://other.example/v1", encryptField("other-key"), "[]").lastInsertRowid);
+    try {
+      const personal = await fetch(`${base}/api/scores/me/exams/${examId}/ai-analysis`, {
+        method: "POST",
+        headers: { ...stuHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ providerId: personalId, model: "student-private-model" }),
+      });
+      const forwarded = requests[0];
+      ok(personal.status === 200 && forwarded?.model === "student-private-model" &&
+        forwarded.providerOverride?.provider_type === "openai" &&
+        forwarded.providerOverride?.base_url === "https://student.example/v1" &&
+        forwarded.providerOverride?.api_key === personalKey,
+      "单场学生 AI 解析并透传个人服务商配置");
+      const beforeForeign = requests.length;
+      const foreign = await fetch(`${base}/api/scores/me/exams/${examId}/ai-analysis`, {
+        method: "POST",
+        headers: { ...stuHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ providerId: foreignId, model: "foreign-model" }),
+      });
+      ok(foreign.status === 409 && requests.length === beforeForeign,
+        "学生不能借用其他账号的 AI 服务商或静默回落公共模型");
+    } finally {
+      db.prepare("DELETE FROM ai_providers WHERE id IN (?,?)").run(personalId, foreignId);
+      sidecar.closeAllConnections();
+      await new Promise<void>((resolve) => sidecar.close(() => resolve()));
+      if (previousUrl === undefined) delete process.env.LLMCLIENT_URL;
+      else process.env.LLMCLIENT_URL = previousUrl;
+      if (previousKey === undefined) delete process.env.LLMCLIENT_INTERNAL_API_KEY;
+      else process.env.LLMCLIENT_INTERNAL_API_KEY = previousKey;
+      if (previousAutoStart === undefined) delete process.env.LLMCLIENT_AUTOSTART;
+      else process.env.LLMCLIENT_AUTOSTART = previousAutoStart;
+    }
   }
 
   // ── G9: 教师/管理员代查仍可见未公布成绩 ──

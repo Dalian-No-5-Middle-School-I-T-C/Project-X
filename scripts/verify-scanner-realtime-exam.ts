@@ -569,6 +569,17 @@ process.stdout.write(JSON.stringify({ status: "ok", page_count: 2, pages: [f, b]
   const duplexPreview = (await duplexPreviewRes.json()) as { results: Array<{ totalScore: number; maxScore: number }> };
   assert.equal(duplexPreview.results[0]?.totalScore, 100);
   assert.equal(duplexPreview.results[0]?.maxScore, 100);
+  const regradedDuplex = await fetch(`${baseApi}/api/scanner/session/${duplexSid}/regrade`, {
+    method: "POST", headers: { "X-Api-Key": info.key, "Content-Type": "application/json" },
+    body: JSON.stringify({ groupIds: ["0"], cacheOnly: true }),
+  });
+  assert.equal(regradedDuplex.status, 200, await regradedDuplex.clone().text());
+  assert.equal((await regradedDuplex.json()).results[0]?.totalScore, 100);
+  const afterRegrade = await (await fetch(`${baseApi}/api/scanner/scan/${duplexSid}`, {
+    headers: { "X-Api-Key": info.key },
+  })).json();
+  assert.deepEqual(afterRegrade.records.map((r: any) => [r.totalScore, r.maxScore]), [[50, 50], [50, 50]],
+    "重判后重连仍应按每面实际题目显示满分");
   console.log(`PASS [7/14] duplex front/back per-page maxScore (50+50), reconnect snapshot parity, and whole-card total (100/100) (${info.dialect})`);
 
   // ── 8. 审查 P1-1 + P2-6：直扫 POST /scan 显式 examId 错配拒绝 409，且题块受限教师 SSE 不泄露越权答案/分数 ──
@@ -1119,22 +1130,31 @@ process.stdout.write(JSON.stringify({ status: "ok", page_count: 1, pages: [p1] }
   console.log(`PASS [14/14] batch_preview isolates local historical receipts and previewOnly /retry + draft correction protect existing local receipts (${info.dialect})`);
   // 在本脚本独占的临时库还原 v72 会话结构，用正式启动入口升级并再次启动。
   const { initializeDatabase, initMariadbSchema } = await import("../src/server/db");
-  await db.run(info.dialect === "sqlite" ? "DROP INDEX idx_twain_sessions_exam"
-    : "DROP INDEX idx_twain_sessions_exam ON twain_scan_sessions");
-  await db.run("ALTER TABLE twain_scan_sessions DROP COLUMN exam_id");
-  await db.run("ALTER TABLE twain_scan_sessions DROP COLUMN exam_origin");
-  await db.run("DELETE FROM schema_migrations WHERE version=73");
-  for (let boot = 0; boot < 2; boot++) {
-    initializeDatabase();
-    await initMariadbSchema();
-    const previous = await db.get("SELECT exam_id, exam_origin FROM twain_scan_sessions WHERE id=?", localUploadSid);
-    assert.deepEqual(previous, { exam_id: null, exam_origin: null });
-    const index = await db.get(info.dialect === "sqlite"
-      ? "SELECT name FROM pragma_index_info('idx_twain_sessions_exam') WHERE name='exam_id'"
-      : "SELECT COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='twain_scan_sessions' AND INDEX_NAME='idx_twain_sessions_exam' AND COLUMN_NAME='exam_id'");
-    assert.ok(index, "升级后应能按 exam_id 索引扫描会话");
+  for (const earlyBranch of [false, true]) {
+    await db.run(info.dialect === "sqlite" ? "DROP INDEX idx_twain_sessions_exam"
+      : "DROP INDEX idx_twain_sessions_exam ON twain_scan_sessions");
+    await db.run("ALTER TABLE twain_scan_sessions DROP COLUMN exam_id");
+    await db.run("ALTER TABLE twain_scan_sessions DROP COLUMN exam_origin");
+    if (earlyBranch) {
+      // 旧重判分支已登记 72/73，主线同号的两项结构都缺失。
+      await db.run("ALTER TABLE subjective_question_images DROP COLUMN placement_json");
+      await db.run("DELETE FROM schema_migrations WHERE version IN (74,75)");
+    } else {
+      await db.run("DELETE FROM schema_migrations WHERE version=73");
+    }
+    for (let boot = 0; boot < 2; boot++) {
+      initializeDatabase();
+      await initMariadbSchema();
+      await db.all("SELECT placement_json FROM subjective_question_images LIMIT 1");
+      const previous = await db.get("SELECT exam_id, exam_origin FROM twain_scan_sessions WHERE id=?", localUploadSid);
+      assert.deepEqual(previous, { exam_id: null, exam_origin: null });
+      const index = await db.get(info.dialect === "sqlite"
+        ? "SELECT name FROM pragma_index_info('idx_twain_sessions_exam') WHERE name='exam_id'"
+        : "SELECT COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='twain_scan_sessions' AND INDEX_NAME='idx_twain_sessions_exam' AND COLUMN_NAME='exam_id'");
+      assert.ok(index, "升级后应能按 exam_id 索引扫描会话");
+    }
+    console.log(`PASS ${earlyBranch ? "early regrade" : "v72"} scanner session upgrade and restart (${info.dialect})`);
   }
-  console.log(`PASS v72 scanner session upgrade and restart (${info.dialect})`);
 } finally {
   for (const sid of activeBridgeSids) {
     try { cancelScanCleanup?.(sid); } catch { /* ignore */ }

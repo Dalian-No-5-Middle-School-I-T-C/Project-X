@@ -24,6 +24,11 @@ try {
     "INSERT INTO scanner_submissions (exam_id,session_id,group_id,student_number,state,previously_saved,pages_json) VALUES (?,?,? ,?,'saved',1,'[]')",
     exam.id, `prior-${index}`, "0", `990${String(index).padStart(3, "0")}`);
   const session = await store.createSession(card.id, "receipt-budget");
+  // 与真实识别路径一致：会话记录本次识别使用的答题卡版本，避免来路不明的会话直接入库。
+  const { cardFingerprint, layoutFingerprint, gradingVersion } = await import("../src/shared/cardVersion");
+  await store.rememberSessionVersions(session.id, {
+    cardVersion: cardFingerprint(card), layoutFingerprint: layoutFingerprint(card), gradingVersion: gradingVersion(card),
+  });
   const record = await store.createScanRecord({ sessionId: session.id, cardId: card.id, pageNum: 1, imagePath: "test-original.png" });
   await db.run("UPDATE twain_scan_records SET identity_json=? WHERE id=?", JSON.stringify({ status: "verified", code: "QR_VERIFIED", cardId: card.id, pageNumber: 1 }), record.id);
   await store.updateScanOcrResult(record.id, "91010", 1, "done");

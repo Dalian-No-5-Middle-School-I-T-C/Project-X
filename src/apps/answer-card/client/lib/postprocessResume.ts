@@ -8,7 +8,7 @@
 const SESSIONS_PREFIX = "projectx-postprocess-sessions/v1";
 const ACTIVE_KEY = "projectx-postprocess-active/v1";
 const VIEW_PREFIX = "projectx-postprocess-view/v1";
-const MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const ROTATION_PREFIX = "projectx-postprocess-rotation/v1";
 
 export interface PostprocessSessionRef { sessionId: string; pageCount: number; }
 export interface PostprocessViewState {
@@ -75,7 +75,7 @@ export function readPostprocessSessions(
   const saved = readJson<{ at?: number; userId?: unknown; sessions?: unknown }>(
     sessionsKey(cardId, userId, examId, examSource, examServerUrl)
   );
-  if (!saved || typeof saved.at !== "number" || Date.now() - saved.at > MAX_AGE_MS || !Array.isArray(saved.sessions)) return [];
+  if (!saved || typeof saved.at !== "number" || !Array.isArray(saved.sessions)) return [];
   if (userId != null && saved.userId !== userId) return [];
   return saved.sessions.filter((item): item is PostprocessSessionRef => Boolean(item)
     && typeof (item as PostprocessSessionRef).sessionId === "string"
@@ -156,8 +156,7 @@ export function readActivePostprocess(userId?: number | null): ActivePostprocess
     userId?: unknown;
     at?: unknown;
   }>(activeKey(userId));
-  if (!saved || typeof saved.cardId !== "string" || typeof saved.at !== "number"
-    || Date.now() - saved.at > MAX_AGE_MS) return null;
+  if (!saved || typeof saved.cardId !== "string" || typeof saved.at !== "number") return null;
   if (userId != null && saved.userId !== userId) return null;
   const parsedExamId = Number(saved.examId);
   const examSource: ExamOriginSource | null =
@@ -208,7 +207,7 @@ export function readPostprocessView(
   examServerUrl?: string,
 ): PostprocessViewState | null {
   const saved = readJson<PostprocessViewState & { at?: number }>(viewKey(cardId, userId, examId, examSource, examServerUrl));
-  if (!saved || typeof saved.at !== "number" || Date.now() - saved.at > MAX_AGE_MS) return null;
+  if (!saved || typeof saved.at !== "number") return null;
   if (saved.view !== "results" && saved.view !== "correction" && saved.view !== "queue") return null;
   if (typeof saved.sessionId !== "string" || typeof saved.groupId !== "string") return null;
   return {
@@ -250,4 +249,22 @@ function viewKey(
 ): string {
   const base = `${VIEW_PREFIX}/${typeof userId === "number" ? userId : "anon"}/${encodeURIComponent(cardId)}`;
   return `${base}${normalizeExamOriginSegment(examId, examSource, examServerUrl)}`;
+}
+
+export type CardImageRotation = 0 | 90 | 180 | 270;
+
+/** 横向扫描件的显示旋转按「账号 + 卡」记住：同一张卡切到下一份不再回到 0°。 */
+export function readPostprocessRotation(cardId: string, userId?: number | null): CardImageRotation {
+  const saved = readJson<{ rotation?: unknown; userId?: unknown }>(rotationKey(cardId, userId));
+  if (!saved || (userId != null && saved.userId !== userId)) return 0;
+  return saved.rotation === 90 || saved.rotation === 180 || saved.rotation === 270 ? saved.rotation : 0;
+}
+
+export function writePostprocessRotation(cardId: string, rotation: CardImageRotation, userId?: number | null): void {
+  if (!cardId) return;
+  writeJson(rotationKey(cardId, userId), { rotation, userId: typeof userId === "number" ? userId : null });
+}
+
+function rotationKey(cardId: string, userId?: number | null): string {
+  return `${ROTATION_PREFIX}/${typeof userId === "number" ? userId : "anon"}/${encodeURIComponent(cardId)}`;
 }
