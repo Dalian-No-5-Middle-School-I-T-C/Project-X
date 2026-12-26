@@ -7,12 +7,11 @@ import XLSX from "xlsx";
 import { competitionRank } from "../../shared/ranking";
 import { AnalysisRepository } from "../repositories/AnalysisRepository";
 import { getAnalysisThresholds } from "../services/analysisConfig";
-import { decryptField } from "../lib/field-crypto";
+import { getActiveSystemAiProvider, systemAiProviderOverride } from "../services/systemAiProviders";
 import { enqueueAiAnalysisJob, getLatestAiAnalysisJob, reserveAiAnalysisJob } from "../services/aiAnalysisJobs";
 import type { AiJobCreateResponse } from "../../shared/types";
 import { EXAM_NOT_SOFT_DELETED_SQL, GROUP_MEMBER_NOT_SOFT_DELETED_SQL, makeGroupViewPermissionGate } from "../../apps/answer-card/server/middleware";
 import {
-  getAiProviderForUser,
   memberMatchesTrack,
   normalizeTrackFilter,
   requireReadableGroup,
@@ -221,20 +220,13 @@ router.post("/ai-analysis", requireReadableGroup, requireGroupViewCharts, async 
       res.status(400).json({ message: "无效的大考 ID" });
       return;
     }
-    const providerId = req.body?.providerId ? Number(req.body.providerId) : undefined;
-    let providerOverride: Record<string, unknown> | undefined;
-    if (providerId && Number.isFinite(providerId)) {
-      const prov = await getAiProviderForUser(providerId, req.user!.id);
-      if (!prov) {
-        // 安全 R24：停用的服务商不得继续执行，也不得静默回落默认服务商
-        res.status(409).json({ message: "AI 服务商不可用（不存在或已被停用），请重新选择" });
-        return;
-      }
-      // api_key 已加密存储（F-7），透传前解密
-      providerOverride = { provider_type: prov.provider_type, base_url: prov.base_url, api_key: decryptField(prov.api_key) ?? "" };
+    const requestedProviderId = req.body?.providerId === undefined ? undefined : Number(req.body.providerId);
+    const provider = await getActiveSystemAiProvider(requestedProviderId);
+    if (requestedProviderId !== undefined && !provider) {
+      res.status(409).json({ message: "管理员配置的 AI 服务商不可用，请刷新后重试" });
+      return;
     }
-    // 安全（R11 + PR #312 CR9）：与单场考试分析同源的配额闸门，判定与任务行写入在同一临界区内；
-    // AiQuotaError 经 next(error) 渲染为 429 + Retry-After，超限时不落任务行。
+    const providerOverride = provider ? systemAiProviderOverride(provider) : undefined;
     const jobId = await reserveAiAnalysisJob({
       groupId,
       model: typeof req.body?.model === "string" ? req.body.model : undefined,

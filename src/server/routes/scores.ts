@@ -15,6 +15,7 @@ import { fetchLlmClient } from "../../apps/answer-card/server/llm-client";
 import { trackAnalysisCall } from "../services/aiTelemetry";
 // 安全（R11）：AI 计费与并发配额（判定与占位原子完成）
 import { AiQuotaError, reserveAiCall } from "../services/aiQuota";
+import { getActiveSystemAiProvider, systemAiProviderOverride } from "../services/systemAiProviders";
 import type { SubjectWeaknessItem, StudentTrendPoint } from "../../shared/types";
 import {
   judgeProgress,
@@ -293,6 +294,13 @@ router.post("/me/exams/:examId/ai-analysis", async (req: Request, res: Response)
     // 复用统一的 llmclient 转发封装（自动拉起 sidecar + 内部鉴权头），
     // 避免与 llm-client.ts 的环境变量命名（LLMCLIENT_URL/LLMCLIENT_INTERNAL_API_KEY）不一致。
     const model = typeof req.body?.model === "string" ? req.body.model : undefined;
+    const requestedProviderId = req.body?.providerId === undefined ? undefined : Number(req.body.providerId);
+    const provider = await getActiveSystemAiProvider(requestedProviderId);
+    if (requestedProviderId !== undefined && !provider) {
+      res.status(409).json({ message: "管理员配置的 AI 服务商不可用，请刷新后重试" });
+      return;
+    }
+    const providerOverride = provider ? systemAiProviderOverride(provider) : undefined;
     const reservedRunId = await reserveAiCall(getMysqlDb(), req.user?.id ?? null, {
       feature: "student_analysis",
       model: model ?? null,
@@ -311,6 +319,7 @@ router.post("/me/exams/:examId/ai-analysis", async (req: Request, res: Response)
           callerRole: "student",
           studentId: req.user!.id,
           model,
+          providerOverride,
           locale: "zh-CN",
         }),
       }, 120_000, { runId, provider: "llmclient", model: model ?? null, stage: "analysis" })
@@ -414,7 +423,7 @@ router.post("/me/ai-analysis", async (req: Request, res: Response) => {
     caveats.push(overall);
   }
   caveats.push(`共参与 ${trends.length} 场考试，涵盖 ${subjectSummaries.length} 个学科。`);
-  caveats.push("本报告为系统基于成绩数据自动生成，仅供参考。若需更深入的分析，请配置个人 AI 服务商 API Key 后使用。");
+  caveats.push("本报告由系统根据成绩数据自动生成，不调用外部 AI 模型；如需逐场 AI 深度分析，请在对应考试中使用 AI 分析功能。");
 
   res.json({
     generatedAt: new Date().toISOString(),
