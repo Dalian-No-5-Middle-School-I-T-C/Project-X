@@ -1,15 +1,7 @@
 import type { DbAdapter } from "../../../server/db/mysql";
-import { decryptField } from "../../../server/lib/field-crypto";
 import { isVisionProvider } from "./llm-capabilities";
 import { llmClientHeaders, llmClientUrl } from "./llm-client";
-
-type AiProviderRow = {
-  id: number;
-  provider_type: string;
-  base_url: string;
-  api_key: string;
-  models: string | null;
-};
+import { listSystemAiProviders, toSystemAiProviderOverride } from "../../../server/services/systemAiProviders";
 
 function configuredModels(models: string | null): string[] {
   try {
@@ -28,7 +20,7 @@ function configuredModels(models: string | null): string[] {
 
 export async function getKnowledgePointProvider(
   db: DbAdapter,
-  userId?: number,
+  _userId?: number,
   { visionOnly = false }: { visionOnly?: boolean } = {},
 ): Promise<{
   providerId: number;
@@ -36,10 +28,7 @@ export async function getKnowledgePointProvider(
   model?: string;
   providerOverride?: Record<string, string>;
 } | null> {
-  const providers = await db.all<AiProviderRow>(
-    "SELECT id, provider_type, base_url, api_key, models FROM ai_providers WHERE is_active = 1 AND (is_system = 1 OR user_id = ?) ORDER BY is_system DESC, sort_order, id",
-    userId ?? null,
-  );
+  const providers = await listSystemAiProviders(db);
 
   for (const provider of providers) {
     const models = configuredModels(provider.models);
@@ -51,11 +40,7 @@ export async function getKnowledgePointProvider(
       providerId: provider.id,
       providerType: provider.provider_type,
       model,
-      providerOverride: {
-        provider_type: provider.provider_type,
-        base_url: provider.base_url || "",
-        api_key: decryptField(provider.api_key) ?? "",
-      },
+      providerOverride: toSystemAiProviderOverride(provider),
     };
   }
 

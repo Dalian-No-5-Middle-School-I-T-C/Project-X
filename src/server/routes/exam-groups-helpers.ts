@@ -6,15 +6,6 @@ import { getVisibleExamIds, GROUP_MEMBER_NOT_SOFT_DELETED_SQL } from "../../apps
 export type TrackType = "common" | "arts" | "science";
 export type TrackFilter = "all" | "arts" | "science";
 
-export interface AiProviderRow {
-  id: number;
-  provider_type: string;
-  base_url: string;
-  api_key: string;
-  user_id: number;
-  is_system: number;
-}
-
 export interface GroupRow {
   id: number; name: string; description: string | null;
   grade_id: number | null; tag: string | null; status: string;
@@ -51,12 +42,6 @@ export function normalizeTrackFilter(value: unknown): TrackFilter {
 export function memberMatchesTrack(trackType: string | null | undefined, track: TrackFilter): boolean {
   const tt = trackType || "common";
   return track === "all" || tt === "common" || tt === track;
-}
-
-/** 按 ID 取「该用户可用且已启用」的服务商（安全 R24：停用即不可执行，与列表口径一致） */
-export async function getAiProviderForUser(providerId: number, userId: number): Promise<AiProviderRow | null> {
-  const db = getMysqlDb();
-  return (await db.get<AiProviderRow>("SELECT * FROM ai_providers WHERE id = ? AND (user_id = ? OR is_system = 1) AND is_active = 1", providerId, userId)) ?? null;
 }
 
 export function requireGroupManager(req: Request, res: Response, next: NextFunction): void {

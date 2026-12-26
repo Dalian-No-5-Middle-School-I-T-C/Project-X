@@ -14,6 +14,7 @@ import {
 } from "../../apps/answer-card/server/middleware";
 import { fetchLlmClient } from "../../apps/answer-card/server/llm-client";
 import { trackAnalysisCall } from "../services/aiTelemetry";
+import { getSystemAiProvider, toSystemAiProviderOverride } from "../services/systemAiProviders";
 // 安全（R11）：AI 计费与并发配额（判定与占位原子完成）
 import { AiQuotaError, reserveAiCall } from "../services/aiQuota";
 import type { SubjectWeaknessItem, StudentTrendPoint } from "../../shared/types";
@@ -296,6 +297,25 @@ router.post("/me/exams/:examId/ai-analysis", async (req: Request, res: Response)
   const classId = await resolveStudentPrimaryClassId(req.user!.id);
 
   try {
+    const hasProviderSelection = req.body && Object.prototype.hasOwnProperty.call(req.body, "providerId");
+    const requestedProviderId = hasProviderSelection ? Number(req.body.providerId) : undefined;
+    if (requestedProviderId !== undefined && (!Number.isInteger(requestedProviderId) || requestedProviderId < 0)) {
+      res.status(409).json({ message: "AI provider is unavailable; choose another provider" });
+      return;
+    }
+    const selectedProvider = requestedProviderId === 0
+      ? null
+      : await getSystemAiProvider(requestedProviderId);
+    if (requestedProviderId !== undefined && requestedProviderId > 0 && !selectedProvider) {
+      res.status(409).json({ message: "AI provider is unavailable or disabled; choose another provider" });
+      return;
+    }
+    const defaultProvider = requestedProviderId === undefined
+      ? await getSystemAiProvider()
+      : selectedProvider;
+    const providerOverride = defaultProvider
+      ? toSystemAiProviderOverride(defaultProvider)
+      : undefined;
     // 安全（R11 + PR #312 CR8/CR9）：学生侧 AI 分析是同步打模型的，它不建任务行，
     // 早先完全绕开了并发维度。现在准入直接把占位行（success IS NULL 的运行记录）
     // 写进同一个临界区：判定与占位原子完成，调用结束时由 trackAnalysisCall 回填即释放。
@@ -320,6 +340,7 @@ router.post("/me/exams/:examId/ai-analysis", async (req: Request, res: Response)
           callerRole: "student",
           studentId: req.user!.id,
           model,
+          providerOverride,
           locale: "zh-CN",
         }),
       }, 120_000, { runId, provider: "llmclient", model: model ?? null, stage: "analysis" })
@@ -423,7 +444,7 @@ router.post("/me/ai-analysis", async (req: Request, res: Response) => {
     caveats.push(overall);
   }
   caveats.push(`共参与 ${trends.length} 场考试，涵盖 ${subjectSummaries.length} 个学科。`);
-  caveats.push("本报告为系统基于成绩数据自动生成，仅供参考。若需更深入的分析，请配置个人 AI 服务商 API Key 后使用。");
+  caveats.push("本报告为系统基于成绩数据自动生成，仅供参考。若需更深入的分析，请联系管理员在全局设置中配置 AI 服务。");
 
   res.json({
     generatedAt: new Date().toISOString(),

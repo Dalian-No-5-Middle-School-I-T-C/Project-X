@@ -1,11 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
-import { AlertCircle, BrainCircuit, KeyRound, RefreshCw, Sparkles, Trash2 } from "lucide-react";
+import { AlertCircle, BrainCircuit, RefreshCw, Sparkles } from "lucide-react";
 import { fetchJson } from "../auth/api";
-import type { AiAnalysisResponse, AiAnalysisStatus, AiProviderConfig } from "../../../../shared/types";
+import type { AiAnalysisResponse, AiAnalysisStatus } from "../../../../shared/types";
 import {
   Badge,
   Button,
-  Input,
   SegmentedControl,
   Select,
   SelectContent,
@@ -14,20 +13,6 @@ import {
   SelectValue,
   type SegmentedItem,
 } from "./ui/v2";
-
-/** 简易的模型描述配置 */
-interface ModelPreset {
-  type: string;
-  label: string;
-  models: string[];
-  defaultBaseUrl: string;
-}
-
-const MODEL_PRESETS: Record<string, ModelPreset> = {
-  deepseek: { type: "deepseek", label: "DeepSeek", models: ["deepseek-chat", "deepseek-reasoner"], defaultBaseUrl: "https://api.deepseek.com" },
-  openai: { type: "openai", label: "OpenAI 兼容", models: [], defaultBaseUrl: "" },
-  gemini: { type: "gemini", label: "Gemini", models: ["gemini-2.0-flash", "gemini-2.5-pro"], defaultBaseUrl: "" },
-};
 
 type AnalysisMode = "single" | "overall";
 
@@ -43,7 +28,6 @@ const NO_MODEL = "__none__";
 
 export function StudentAiPanel() {
   const [status, setStatus] = useState<AiAnalysisStatus | null>(null);
-  const [providers, setProviders] = useState<AiProviderConfig[]>([]);
   const [selectedProviderId, setSelectedProviderId] = useState(0);
   const [selectedModel, setSelectedModel] = useState("");
   const [analysisMode, setAnalysisMode] = useState<AnalysisMode>("single");
@@ -52,23 +36,13 @@ export function StudentAiPanel() {
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState("");
 
-  // Provider creation form
-  const [showCreateForm, setShowCreateForm] = useState(false);
-  const [newProviderType, setNewProviderType] = useState("deepseek");
-  const [newProviderName, setNewProviderName] = useState("");
-  const [newApiKey, setNewApiKey] = useState("");
-  const [newBaseUrl, setNewBaseUrl] = useState("");
-  const [newModels, setNewModels] = useState("");
-  const [saving, setSaving] = useState(false);
-
-  const presets = useMemo(() => [...Object.values(MODEL_PRESETS)], []);
+  const systemProviders = status?.providers ?? [];
 
   const availableModels = useMemo(
     () => status?.models.filter((m) => m.available) ?? [],
     [status]
   );
 
-  const userProviders = providers;
   const hasBuiltin = availableModels.length > 0;
   const aiAvailable = status?.available ?? false;
 
@@ -76,17 +50,12 @@ export function StudentAiPanel() {
     setLoadingStatus(true);
     setError("");
     try {
-      // Fetch both status and user providers
-      const [nextStatus, userProv] = await Promise.all([
-        fetchJson<AiAnalysisStatus>("/api/analysis/ai/status"),
-        fetchJson<AiProviderConfig[]>("/api/ai/providers"),
-      ]);
+      const nextStatus = await fetchJson<AiAnalysisStatus>("/api/analysis/ai/status");
       setStatus(nextStatus);
-      setProviders(Array.isArray(userProv) ? userProv : []);
 
-      if (userProv.length > 0) {
-        setSelectedProviderId(userProv[0].id);
-        setSelectedModel(userProv[0].models?.[0] ?? "");
+      if (nextStatus.providers.length > 0) {
+        setSelectedProviderId(nextStatus.providers[0].id);
+        setSelectedModel(nextStatus.providers[0].models?.[0] ?? "");
       } else {
         setSelectedProviderId(0);
         const preferred = nextStatus.models.find((m) => m.available && m.id === nextStatus.defaultModel)
@@ -139,47 +108,6 @@ export function StudentAiPanel() {
     }
   }
 
-  async function saveProvider() {
-    if (!newProviderName.trim() || !newApiKey.trim()) {
-      setError("请填写服务商名称和 API Key");
-      return;
-    }
-    setSaving(true);
-    setError("");
-    try {
-      await fetchJson("/api/ai/providers", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: newProviderName.trim(),
-          providerType: newProviderType,
-          apiKey: newApiKey.trim(),
-          baseUrl: newBaseUrl.trim() || undefined,
-          models: newModels.trim() ? newModels.split(",").map((m) => m.trim()).filter(Boolean) : undefined,
-        }),
-      });
-      setShowCreateForm(false);
-      setNewProviderName("");
-      setNewApiKey("");
-      setNewBaseUrl("");
-      setNewModels("");
-      void loadStatus();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "保存失败");
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function deleteProvider(id: number) {
-    try {
-      await fetchJson(`/api/ai/providers/${id}`, { method: "DELETE" });
-      void loadStatus();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "删除失败");
-    }
-  }
-
   function handleProviderChange(value: string) {
     const pid = Number(value);
     setSelectedProviderId(pid);
@@ -187,32 +115,22 @@ export function StudentAiPanel() {
       const preferred = availableModels.find((m) => m.id === status?.defaultModel) ?? availableModels[0];
       setSelectedModel(preferred?.id ?? "");
     } else {
-      const prov = userProviders.find((p) => p.id === pid);
+      const prov = systemProviders.find((p) => p.id === pid);
       setSelectedModel(prov?.models?.[0] ?? "");
-    }
-  }
-
-  function handlePresetChange(type: string) {
-    setNewProviderType(type);
-    const preset = MODEL_PRESETS[type];
-    if (preset) {
-      setNewProviderName(preset.label);
-      setNewBaseUrl(preset.defaultBaseUrl);
-      setNewModels(preset.models.join(", "));
     }
   }
 
   const providerModels =
     selectedProviderId === 0
       ? availableModels.map((m) => ({ value: m.id, label: m.label }))
-      : (userProviders.find((p) => p.id === selectedProviderId)?.models ?? []).map(
+      : (systemProviders.find((p) => p.id === selectedProviderId)?.models ?? []).map(
           (m) => ({ value: m, label: m }),
         );
 
   const modelSelectDisabled =
     generating || (selectedProviderId === 0 && availableModels.length === 0);
 
-  const canGenerate = Boolean((aiAvailable || selectedProviderId > 0) && selectedModel && !generating);
+  const canGenerate = Boolean((aiAvailable || selectedProviderId > 0) && (selectedModel || selectedProviderId > 0) && !generating);
 
   return (
     <div className="flex min-w-0 flex-col gap-3 rounded-lg border border-border-subtle bg-card p-4">
@@ -257,12 +175,12 @@ export function StudentAiPanel() {
               {hasBuiltin && (
                 <SelectItem value={BUILTIN_PROVIDER}>内置 LLM 服务</SelectItem>
               )}
-              {userProviders.map((p) => (
+              {systemProviders.map((p) => (
                 <SelectItem key={p.id} value={String(p.id)}>
                   {p.name}（{p.providerType}）
                 </SelectItem>
               ))}
-              {!hasBuiltin && userProviders.length === 0 && (
+              {!hasBuiltin && systemProviders.length === 0 && (
                 <SelectItem value={BUILTIN_PROVIDER}>暂无可用服务商</SelectItem>
               )}
             </SelectContent>
@@ -307,118 +225,15 @@ export function StudentAiPanel() {
           </p>
         )}
 
-        <Button
-          variant="ghost"
-          size="sm"
-          type="button"
-          onClick={() => setShowCreateForm(!showCreateForm)}
-          icon={<KeyRound className="size-4" />}
-          className="self-start"
-        >
-          {showCreateForm ? "收起" : "配置 API Key"}
-        </Button>
-      </div>
-
-      {/* API Key 表单 */}
-      {showCreateForm && (
-        <div className="flex flex-col gap-2 rounded-md border border-border-subtle bg-card p-3">
-          <div className="flex flex-wrap gap-2">
-            <Select value={newProviderType} onValueChange={handlePresetChange}>
-              <SelectTrigger className="w-40" aria-label="服务商类型">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {presets.map((p) => (
-                  <SelectItem key={p.type} value={p.type}>
-                    {p.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            <Input
-              type="text"
-              placeholder="服务商名称"
-              aria-label="服务商名称"
-              value={newProviderName}
-              onChange={(e) => setNewProviderName(e.target.value)}
-              className="min-w-0 flex-1"
-            />
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Input
-              type="password"
-              placeholder="API Key"
-              aria-label="API Key"
-              value={newApiKey}
-              onChange={(e) => setNewApiKey(e.target.value)}
-              className="min-w-0 flex-1"
-            />
-            <Input
-              type="text"
-              placeholder="Base URL（可选）"
-              aria-label="Base URL"
-              value={newBaseUrl}
-              onChange={(e) => setNewBaseUrl(e.target.value)}
-              className="min-w-0 flex-1"
-            />
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Input
-              type="text"
-              placeholder="模型列表，逗号分隔（可选）"
-              aria-label="模型列表"
-              value={newModels}
-              onChange={(e) => setNewModels(e.target.value)}
-              className="min-w-0 flex-1"
-            />
-            <Button
-              variant="primary"
-              onClick={() => void saveProvider()}
-              disabled={saving}
-              loading={saving}
-            >
-              保存
-            </Button>
-          </div>
         </div>
-      )}
 
-      {/* 已配置服务商 */}
-      {userProviders.length > 0 && (
-        <div className="flex flex-col gap-1.5">
-          {userProviders.map((p) => (
-            <div
-              key={p.id}
-              className="flex items-center gap-3 rounded-md border border-border-subtle bg-card px-3 py-2"
-            >
-              <span className="shrink-0 text-sm text-foreground">
-                <strong className="font-medium">{p.name}</strong>（{p.providerType}）
-              </span>
-              <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
-                {p.models?.join(", ") || "自动获取"}
-              </span>
-              <Button
-                variant="ghost"
-                size="sm"
-                type="button"
-                aria-label={`删除服务商 ${p.name}`}
-                className="text-destructive-fg hover:text-destructive-fg"
-                onClick={() => void deleteProvider(p.id)}
-              >
-                <Trash2 className="size-4" />
-              </Button>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {!aiAvailable && userProviders.length === 0 && (
+      {!aiAvailable && systemProviders.length === 0 && (
         <div className="flex items-start gap-2 rounded-md border border-warning-border bg-warning-soft px-3 py-2 text-sm text-warning-foreground">
           <AlertCircle className="mt-0.5 size-4 shrink-0" />
           <span>
             {loadingStatus
               ? "检测中…"
-              : status?.reason || "暂无可用 AI 服务，请配置 API Key"}
+              : status?.reason || "No AI service is available. Ask an administrator to configure it in Global Settings"}
           </span>
         </div>
       )}
