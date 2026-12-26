@@ -71,7 +71,7 @@ function AnalysisAiPanelContent({ examId, groupId, classId = "" }: Props) {
   const [polling, setPolling] = useState(false);
   const [restoring, setRestoring] = useState(true);
 
-  const userProviders = useMemo(
+  const systemProviders = useMemo(
     () => status?.providers ?? [],
     [status]
   );
@@ -84,11 +84,11 @@ function AnalysisAiPanelContent({ examId, groupId, classId = "" }: Props) {
   // Models for current selected provider
   const providerModelOptions = useMemo(() => {
     if (selectedProviderId > 0) {
-      const prov = userProviders.find((p) => p.id === selectedProviderId);
+      const prov = systemProviders.find((p) => p.id === selectedProviderId);
       return prov?.models ?? [];
     }
     return availableModels.map((m) => m.id);
-  }, [selectedProviderId, userProviders, availableModels]);
+  }, [selectedProviderId, systemProviders, availableModels]);
 
   async function loadStatus() {
     setLoadingStatus(true);
@@ -97,7 +97,7 @@ function AnalysisAiPanelContent({ examId, groupId, classId = "" }: Props) {
       const nextStatus = await fetchJson<AiAnalysisStatus>("/api/analysis/ai/status");
       setStatus(nextStatus);
 
-      // Select provider: prefer first user provider, else built-in
+      // Prefer the first enabled administrator-configured provider.
       if (nextStatus.providers && nextStatus.providers.length > 0) {
         setSelectedProviderId(nextStatus.providers[0].id);
         const firstProviderModels = nextStatus.providers[0].models;
@@ -175,9 +175,8 @@ function AnalysisAiPanelContent({ examId, groupId, classId = "" }: Props) {
     setGenerating(true);
     setError("");
     try {
-      const body: Record<string, unknown> = { model: selectedModel || undefined };
+      const body: Record<string, unknown> = { model: selectedModel || undefined, providerId: selectedProviderId };
       if (classId !== "") body.classId = Number(classId);
-      if (selectedProviderId > 0) body.providerId = selectedProviderId;
       const endpoint = groupId
         ? `/api/exam-groups/${groupId}/ai-analysis`
         : `/api/analysis/exams/${examId}/ai-analysis`;
@@ -204,19 +203,19 @@ function AnalysisAiPanelContent({ examId, groupId, classId = "" }: Props) {
         ?? availableModels[0];
       setSelectedModel(preferred?.id ?? "");
     } else {
-      // User provider: pick first configured model or empty
-      const prov = userProviders.find((p) => p.id === pid);
+      // Administrator-configured provider: pick the first configured model or let the service choose.
+      const prov = systemProviders.find((p) => p.id === pid);
       setSelectedModel(prov?.models?.[0] ?? "");
     }
   }
 
   const hasBuiltinModels = availableModels.length > 0;
-  const hasUserProviders = userProviders.length > 0;
-  const noProviders = !hasBuiltinModels && !hasUserProviders;
+  const hasSystemProviders = systemProviders.length > 0;
+  const noProviders = !hasBuiltinModels && !hasSystemProviders;
   const aiAvailable = status?.available ?? false;
   const disabledReason = status?.available ? "" : (status?.reason || "AI service is not available.");
   const busy = generating || polling || restoring;
-  const canGenerate = Boolean(aiAvailable && selectedModel && !busy);
+  const canGenerate = Boolean(aiAvailable && (selectedModel || selectedProviderId > 0) && !busy);
 
   return (
     <div className="flex min-w-0 flex-col gap-3">
@@ -242,10 +241,10 @@ function AnalysisAiPanelContent({ examId, groupId, classId = "" }: Props) {
                   {hasBuiltinModels && (
                     <SelectItem value={BUILTIN_PROVIDER}>内置 LLM 服务</SelectItem>
                   )}
-                  {hasUserProviders && (
+                  {hasSystemProviders && (
                     <SelectGroup>
-                      <SelectLabel>自定义服务商</SelectLabel>
-                      {userProviders.map((p) => (
+                      <SelectLabel>管理员统一配置</SelectLabel>
+                      {systemProviders.map((p) => (
                         <SelectItem key={p.id} value={String(p.id)}>
                           {p.name}（{p.providerType}）
                         </SelectItem>
@@ -257,7 +256,7 @@ function AnalysisAiPanelContent({ examId, groupId, classId = "" }: Props) {
             </SelectContent>
           </Select>
 
-          {/* 模型选择：内置走下拉，自定义服务商走文本 + datalist */}
+          {/* 模型选择：内置和管理员配置的服务商都使用当前可用模型 */}
           {selectedProviderId === 0 ? (
             <Select
               value={selectedModel}

@@ -7,12 +7,11 @@ import XLSX from "xlsx";
 import { competitionRank } from "../../shared/ranking";
 import { AnalysisRepository } from "../repositories/AnalysisRepository";
 import { getAnalysisThresholds } from "../services/analysisConfig";
-import { decryptField } from "../lib/field-crypto";
 import { enqueueAiAnalysisJob, getLatestAiAnalysisJob, reserveAiAnalysisJob } from "../services/aiAnalysisJobs";
+import { resolveAnalysisProvider } from "../services/systemAiProviders";
 import type { AiJobCreateResponse } from "../../shared/types";
 import { EXAM_NOT_SOFT_DELETED_SQL, GROUP_MEMBER_NOT_SOFT_DELETED_SQL, makeGroupViewPermissionGate } from "../../apps/answer-card/server/middleware";
 import {
-  getAiProviderForUser,
   memberMatchesTrack,
   normalizeTrackFilter,
   requireReadableGroup,
@@ -207,43 +206,32 @@ router.get("/class-comparison", requireReadableGroup, requireGroupViewCharts, as
 
 // ── POST /api/exam-groups/:groupId/ai-analysis ── 大考 AI 分析 ──
 
-router.get("/ai-analysis", requireReadableGroup, requireGroupViewCharts, async (req: Request, res: Response, next: NextFunction) => {
+router.get("/ai-analysis", requireReadableGroup, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const job = await getLatestAiAnalysisJob({ groupId: Number(req.params.groupId) }, req.user!.id);
     res.json({ job });
   } catch (error) { next(error); }
 });
 
-router.post("/ai-analysis", requireReadableGroup, requireGroupViewCharts, async (req: Request, res: Response, next: NextFunction) => {
+router.post("/ai-analysis", requireReadableGroup, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const groupId = Number(req.params.groupId);
     if (!Number.isFinite(groupId) || groupId <= 0) {
       res.status(400).json({ message: "无效的大考 ID" });
       return;
     }
-    const providerId = req.body?.providerId ? Number(req.body.providerId) : undefined;
-    let providerOverride: Record<string, unknown> | undefined;
-    if (providerId && Number.isFinite(providerId)) {
-      const prov = await getAiProviderForUser(providerId, req.user!.id);
-      if (!prov) {
-        // 安全 R24：停用的服务商不得继续执行，也不得静默回落默认服务商
-        res.status(409).json({ message: "AI 服务商不可用（不存在或已被停用），请重新选择" });
-        return;
-      }
-      // api_key 已加密存储（F-7），透传前解密
-      providerOverride = { provider_type: prov.provider_type, base_url: prov.base_url, api_key: decryptField(prov.api_key) ?? "" };
-    }
+    const { model, providerOverride } = await resolveAnalysisProvider(req.body);
     // 安全（R11 + PR #312 CR9）：与单场考试分析同源的配额闸门，判定与任务行写入在同一临界区内；
     // AiQuotaError 经 next(error) 渲染为 429 + Retry-After，超限时不落任务行。
     const jobId = await reserveAiAnalysisJob({
       groupId,
-      model: typeof req.body?.model === "string" ? req.body.model : undefined,
+      model,
       providerOverride,
       createdBy: req.user?.id ?? null,
     });
     enqueueAiAnalysisJob(jobId, {
       groupId,
-      model: typeof req.body?.model === "string" ? req.body.model : undefined,
+      model,
       providerOverride,
     }).catch((err) => console.error(`[AiJob] #${jobId} failed:`, err));
     res.status(202).json({ jobId, status: "queued" } satisfies AiJobCreateResponse);

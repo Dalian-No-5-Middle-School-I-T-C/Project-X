@@ -14,6 +14,7 @@ import {
 } from "../../apps/answer-card/server/middleware";
 import { fetchLlmClient } from "../../apps/answer-card/server/llm-client";
 import { trackAnalysisCall } from "../services/aiTelemetry";
+import { AiProviderSelectionError, resolveAnalysisProvider } from "../services/systemAiProviders";
 // 安全（R11）：AI 计费与并发配额（判定与占位原子完成）
 import { AiQuotaError, reserveAiCall } from "../services/aiQuota";
 import type { SubjectWeaknessItem, StudentTrendPoint } from "../../shared/types";
@@ -283,6 +284,10 @@ router.post("/me/exams/:examId/ai-analysis", async (req: Request, res: Response)
     res.status(400).json({ message: "无效的考试 ID" });
     return;
   }
+  if (await isExamSoftDeleted(examId)) {
+    res.status(404).json({ message: "考试不存在或已按数据保留策略清理" });
+    return;
+  }
   if (!(await scoreRepo.hasScore(req.user!.id, examId))) {
     res.status(403).json({ message: "你未参加该考试" });
     return;
@@ -296,12 +301,12 @@ router.post("/me/exams/:examId/ai-analysis", async (req: Request, res: Response)
   const classId = await resolveStudentPrimaryClassId(req.user!.id);
 
   try {
+    const { model, providerOverride } = await resolveAnalysisProvider(req.body);
     // 安全（R11 + PR #312 CR8/CR9）：学生侧 AI 分析是同步打模型的，它不建任务行，
     // 早先完全绕开了并发维度。现在准入直接把占位行（success IS NULL 的运行记录）
     // 写进同一个临界区：判定与占位原子完成，调用结束时由 trackAnalysisCall 回填即释放。
     // 复用统一的 llmclient 转发封装（自动拉起 sidecar + 内部鉴权头），
     // 避免与 llm-client.ts 的环境变量命名（LLMCLIENT_URL/LLMCLIENT_INTERNAL_API_KEY）不一致。
-    const model = typeof req.body?.model === "string" ? req.body.model : undefined;
     const reservedRunId = await reserveAiCall(getMysqlDb(), req.user?.id ?? null, {
       feature: "student_analysis",
       model: model ?? null,
@@ -320,6 +325,7 @@ router.post("/me/exams/:examId/ai-analysis", async (req: Request, res: Response)
           callerRole: "student",
           studentId: req.user!.id,
           model,
+          providerOverride,
           locale: "zh-CN",
         }),
       }, 120_000, { runId, provider: "llmclient", model: model ?? null, stage: "analysis" })
@@ -340,6 +346,10 @@ router.post("/me/exams/:examId/ai-analysis", async (req: Request, res: Response)
 
     res.json(await response.json());
   } catch (error) {
+    if (error instanceof AiProviderSelectionError) {
+      res.status(error.status).json({ code: error.code, message: error.message });
+      return;
+    }
     // 安全（R11）：配额拒绝不是「AI 服务不可用」，必须原样 429 + Retry-After，
     // 否则客户端会把限流当成故障反复重试，反而放大模型开销。
     if (error instanceof AiQuotaError) {
@@ -423,7 +433,7 @@ router.post("/me/ai-analysis", async (req: Request, res: Response) => {
     caveats.push(overall);
   }
   caveats.push(`共参与 ${trends.length} 场考试，涵盖 ${subjectSummaries.length} 个学科。`);
-  caveats.push("本报告为系统基于成绩数据自动生成，仅供参考。若需更深入的分析，请配置个人 AI 服务商 API Key 后使用。");
+  caveats.push("本报告为系统基于成绩数据自动生成，仅供参考。若需更深入的分析，请联系管理员在全局设置中配置 AI 服务。");
 
   res.json({
     generatedAt: new Date().toISOString(),
