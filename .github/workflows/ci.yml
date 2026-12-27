@@ -56,6 +56,9 @@ jobs:
       - name: Score fix page mounted UI regression
         run: npm run verify:score-fix-ui
 
+      - name: Score table sorting regression
+        run: npm run verify:score-table-sort
+
       # 发布链路的依据：构建信息随产物落盘、管理员接口如实返回「服务器更新时间」。
       - name: Build info and server update time regression
         run: npm run verify:build-info
