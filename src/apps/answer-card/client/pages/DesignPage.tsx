@@ -325,7 +325,8 @@ export function DesignPage() {
               </button>
               <button
                 type="button"
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-foreground hover:bg-secondary"
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-foreground hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={!canDesign || isBusy}
                 onClick={() => {
                   const cardId = ctxMenu.cardId;
                   setCtxMenu(null);
@@ -347,7 +348,8 @@ export function DesignPage() {
               </button>
               <button
                 type="button"
-                className="w-full px-3 py-1.5 text-left text-sm text-destructive-fg hover:bg-destructive-soft"
+                className="w-full px-3 py-1.5 text-left text-sm text-destructive-fg hover:bg-destructive-soft disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={!canDesign || isBusy}
                 onClick={() => {
                   const item = cards.find((c) => c.id === ctxMenu.cardId);
                   if (confirm(`确定删除「${item?.title ?? ctxMenu.cardId}」？此操作不可撤销。`)) {

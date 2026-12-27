@@ -267,6 +267,13 @@
   body[data-scroll-locked] {
     overflow: visible !important;
   }
+  /* Radix 会在 head 末尾注入同属性的滚动锁规则；双属性选择器确保报告打印态仍能分页。 */
+  body[data-report-print-active="true"][data-scroll-locked] {
+    overflow: visible !important;
+  }
+  body[data-report-print-active="true"] #root {
+    display: none !important;
+  }
   body[data-report-print-active="true"] * {
     visibility: hidden !important;
   }

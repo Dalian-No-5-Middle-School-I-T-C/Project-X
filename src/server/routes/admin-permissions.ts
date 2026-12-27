@@ -188,8 +188,11 @@ router.get("/options", async (_req, res) => {
          WHERE role_id = 2 AND is_active = 1 AND subject IS NOT NULL AND TRIM(subject) <> ''`,
       ),
       db.all<{ subject: string }>(
-        `SELECT DISTINCT subject FROM exams
-         WHERE subject IS NOT NULL AND TRIM(subject) <> ''`,
+        `SELECT DISTINCT e.subject FROM exams e
+         WHERE e.subject IS NOT NULL AND TRIM(e.subject) <> ''
+           AND NOT EXISTS (
+             SELECT 1 FROM exam_archives ea WHERE ea.exam_id = e.id AND ea.is_deleted = 1
+           )`,
       ),
       db.all<{ id: string; title: string | null; card_id: string; card_title: string | null }>(
         `SELECT b.id, b.title, b.card_id, c.title AS card_title

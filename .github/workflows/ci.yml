@@ -59,6 +59,9 @@ jobs:
       - name: Score table sorting regression
         run: npm run verify:score-table-sort
 
+      - name: Student report print portal regression
+        run: npm run verify:student-report-print
+
       # 发布链路的依据：构建信息随产物落盘、管理员接口如实返回「服务器更新时间」。
       - name: Build info and server update time regression
         run: npm run verify:build-info

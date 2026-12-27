@@ -1000,6 +1000,23 @@ try {
     onUploadAbandoned:()=>{releasedGroups.push("review/0");},
   }))));
   await settle();assert(saveButton()?.disabled,"打开待确认卷不会自动确认");
+  // 编辑主观题分数后按 Escape 只取消输入，不能被同步 blur 当作失焦提交。
+  const reviewScoreInput = reviewHost.querySelector('input[aria-label="第 2 题得分"]') as HTMLInputElement | null;
+  assert.equal(reviewScoreInput?.value, "10", "待确认主观题显示当前识别分");
+  const reviewScoreValueSetter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!;
+  await act(async () => {
+    reviewScoreInput!.focus();
+    reviewScoreValueSetter.call(reviewScoreInput, "15");
+    reviewScoreInput!.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+  await settle();
+  assert.equal(reviewScoreInput?.value, "15", "主观题输入先保留完整草稿");
+  await act(async () => {
+    reviewScoreInput!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  });
+  await settle();
+  assert.equal(reviewScoreInput?.value, "10", "Escape 必须恢复原分数");
+  assert(saveButton()?.disabled, "Escape 取消的草稿不能触发分数提交或变成待保存修改");
   const scoreCell = () => document.querySelector(`[data-cell-id="${ten.id}"]`)!;
   await clickNode(scoreCell());await clickNode(scoreCell());await settle();
   assert(saveButton() && !saveButton()!.disabled,"点回原分数同样可以明确确认");

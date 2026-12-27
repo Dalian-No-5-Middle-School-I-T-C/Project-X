@@ -590,6 +590,9 @@ router.post(
 
   try {
     await db.transactionWithNamedLock(`projectx:exam-scores:${examId}`, 10_000, async (tx) => {
+      // 与扫描入库/重判共用 exams 行锁，并且必须先锁再读：MariaDB 的首个一致性读
+      // 要在等待其它写事务提交之后才建立快照，否则批量送分会用旧题分清空重判新分。
+      await tx.run("UPDATE exams SET id = id WHERE id = ?", examId);
       type PlannedChange = {
         studentId: number;
         questionNumber: number;

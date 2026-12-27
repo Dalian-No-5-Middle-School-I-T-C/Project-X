@@ -449,7 +449,17 @@ async function main(): Promise<void> {
     const { default: express } = await import("express");
     const { default: scoreEditingRouter } = await import("../src/server/routes/score-editing");
     const app = express();
-    app.use((req, _res, next) => { req.user = { id: student.lastInsertRowid, role_name: "admin" } as any; next(); });
+    let resolveBatchArrival!: () => void;
+    const batchArrived = new Promise<void>((resolve) => { resolveBatchArrival = resolve; });
+    app.use(express.json({ limit: "1mb" }));
+    app.use((req, _res, next) => {
+      req.user = { id: student.lastInsertRowid, role_id: 1, role_name: "admin" } as any;
+      next();
+    });
+    app.use((req, _res, next) => {
+      if (req.method === "POST" && req.path.endsWith("/scores/batch")) resolveBatchArrival();
+      next();
+    });
     app.use("/api/exams", scoreEditingRouter);
     const httpServer = app.listen(0, "127.0.0.1");
     await new Promise<void>((resolve) => httpServer.once("listening", resolve));
@@ -460,6 +470,91 @@ async function main(): Promise<void> {
         assert.equal(response.status, 200);
         const matches = await response.json() as Array<{ id: number }>;
         assert.deepEqual(matches.map(row => row.id), [student.lastInsertRowid]);
+      }
+
+      // 批量送分/加分必须先拿 exams 行锁再读成绩。否则 MariaDB 的快照会停在另一个
+      // 重判事务提交前，等它提交后再用旧分写回，形成丢失更新。
+      const lockCardId = "score_batch_lock_ci";
+      const lockBlockId = "score_batch_lock_obj";
+      const lockStudentId = Number(student.lastInsertRowid);
+      await db.run(
+        "INSERT INTO answer_cards (id, title, subject, subject_label) VALUES (?, ?, ?, ?)",
+        lockCardId, "批量送分行锁回归", "shuxue", "数学",
+      );
+      await db.run(
+        `INSERT INTO objective_blocks
+         (id, card_id, sort_order, title, question_start, question_count, option_count, mode, score_per_question)
+         VALUES (?, ?, 0, '客观题', 1, 1, 4, 'single', 5)`,
+        lockBlockId, lockCardId,
+      );
+      await db.run(
+        `INSERT INTO objective_questions
+         (block_id, question_number, sort_order, mode, option_count, score, scoring_rule_json)
+         VALUES (?, 1, 0, 'single', 4, 5, NULL)`,
+        lockBlockId,
+      );
+      await db.run(
+        "INSERT INTO objective_answer_keys (block_id, question_number, correct_options) VALUES (?, 1, ?)",
+        lockBlockId, JSON.stringify(["A"]),
+      );
+      const lockExam = await db.run("INSERT INTO exams (name, card_id) VALUES (?, ?)", "批量送分行锁回归", lockCardId);
+      const lockExamId = Number(lockExam.lastInsertRowid);
+      await db.run(
+        "INSERT INTO student_scores (exam_id, student_id, objective_score, subjective_score, total_score) VALUES (?, ?, 0, 0, 0)",
+        lockExamId, lockStudentId,
+      );
+      await db.run(
+        `INSERT INTO question_scores
+         (exam_id, student_id, question_number, block_id, score, max_score, score_type, selected_options)
+         VALUES (?, ?, 1, ?, 0, 5, 'objective', ?)`,
+        lockExamId, lockStudentId, lockBlockId, JSON.stringify(["A"]),
+      );
+
+      const { createConnection } = await import("mysql2/promise");
+      const holder = await createConnection(getMariadbConfig());
+      let holderCommitted = false;
+      try {
+        await holder.beginTransaction();
+        await holder.query("UPDATE exams SET id = id WHERE id = ?", [lockExamId]);
+        await holder.query(
+          "UPDATE question_scores SET score = 4 WHERE exam_id = ? AND student_id = ? AND question_number = 1 AND score_type = 'objective'",
+          [lockExamId, lockStudentId],
+        );
+        const batchRequest = fetch(`http://127.0.0.1:${address.port}/api/exams/${lockExamId}/scores/batch`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            studentIds: [lockStudentId],
+            scores: [{ questionNumber: 1, scoreType: "objective", operation: "add", amount: 1 }],
+          }),
+        });
+        await batchArrived;
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        await holder.commit();
+        holderCommitted = true;
+        const batchResponse = await batchRequest;
+        const batchBody = await batchResponse.json() as { updatedCount?: number };
+        assert.equal(batchResponse.status, 200, JSON.stringify(batchBody));
+        assert.equal(batchBody.updatedCount, 1, "并发重判提交后，批量加分仍必须写入最新结果");
+        const finalScore = await db.get<{ score: number }>(
+          "SELECT score FROM question_scores WHERE exam_id = ? AND student_id = ? AND question_number = 1 AND score_type = 'objective'",
+          lockExamId, lockStudentId,
+        );
+        const finalTotal = await db.get<{ total_score: number }>(
+          "SELECT total_score FROM student_scores WHERE exam_id = ? AND student_id = ?",
+          lockExamId, lockStudentId,
+        );
+        assert.equal(Number(finalScore?.score), 5, "批量加分应基于重判后的 4 分得到 5 分，而不是用旧快照覆盖成 1 分");
+        assert.equal(Number(finalTotal?.total_score), 5, "总分必须与逐题分数同步为 5");
+      } finally {
+        if (!holderCommitted) await holder.rollback().catch(() => {});
+        await holder.end();
+        await db.run("DELETE FROM answer_overrides WHERE exam_id = ?", lockExamId);
+        await db.run("DELETE FROM exam_publish_events WHERE exam_id = ?", lockExamId);
+        await db.run("DELETE FROM student_scores WHERE exam_id = ?", lockExamId);
+        await db.run("DELETE FROM question_scores WHERE exam_id = ?", lockExamId);
+        await db.run("DELETE FROM exams WHERE id = ?", lockExamId);
+        await db.run("DELETE FROM answer_cards WHERE id = ?", lockCardId);
       }
     } finally { await new Promise<void>((resolve, reject) => httpServer.close(error => error ? reject(error) : resolve())); }
 

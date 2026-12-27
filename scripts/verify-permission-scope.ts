@@ -141,12 +141,25 @@ async function main(): Promise<void> {
   const clearMatrix = (teacherId: number) => db.prepare("DELETE FROM teacher_permissions WHERE teacher_id = ?").run(teacherId);
 
   console.log("\n== 权限管理可视化选项与原子批量删除 ==");
+  const activeSubjectExam = Number(db.prepare(
+    "INSERT INTO exams (name, subject, created_by) VALUES (?, ?, ?)"
+  ).run("权限活跃考试", "权限活跃考试科目", adminId).lastInsertRowid);
+  const deletedSubjectExam = Number(db.prepare(
+    "INSERT INTO exams (name, subject, created_by) VALUES (?, ?, ?)"
+  ).run("权限软删除考试", "权限软删除考试科目", adminId).lastInsertRowid);
+  db.prepare(
+    "INSERT INTO exam_archives (exam_id, is_deleted, deleted_at) VALUES (?, 1, CURRENT_TIMESTAMP)"
+  ).run(deletedSubjectExam);
   const permissionOptions = await get("/api/admin/permissions/options", adminToken);
   ok(permissionOptions.status === 200
     && permissionOptions.body.classes?.some((item: any) => item.id === classA && item.name === "A班" && item.grade_name === "权限年级")
     && permissionOptions.body.subjects?.includes("数学")
+    && permissionOptions.body.subjects?.includes("权限活跃考试科目")
+    && !permissionOptions.body.subjects?.includes("权限软删除考试科目")
     && permissionOptions.body.blocks?.some((item: any) => item.id === "PERM-BLOCK" && item.title === "权限测试题块" && item.cardTitle === "权限卡"),
-  "权限表单直接返回年级、班级、科目、题块的可读名称");
+  "权限表单直接返回年级、班级、科目、题块的可读名称，并排除软删除考试科目");
+  db.prepare("DELETE FROM exam_archives WHERE exam_id = ?").run(deletedSubjectExam);
+  db.prepare("DELETE FROM exams WHERE id IN (?, ?)").run(activeSubjectExam, deletedSubjectExam);
   const firstPermission = Number(db.prepare(
     `INSERT INTO teacher_permissions
      (teacher_id, subject, class_id, block_id, can_view_scores, can_view_charts, can_view_students, can_grade, can_assign)

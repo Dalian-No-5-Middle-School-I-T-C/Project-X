@@ -1,5 +1,5 @@
 import { PendingScanBanner } from "./PendingScanBanner";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity, AlertTriangle, ArrowLeft, BarChart3, CheckCircle2, ClipboardList,
   Download, FileText, Printer, Settings, Star, TrendingDown, TrendingUp, Users, Wrench,
@@ -226,6 +226,8 @@ export function ScoreDetailPage({ examId, examName, subject, onBack }: Props) {
   const [reportPrintTargets, setReportPrintTargets] = useState<StudentReportTarget[] | null>(null);
   const [reportPrintLoading, setReportPrintLoading] = useState(false);
   const [reportPrintError, setReportPrintError] = useState("");
+  const reportPrintRequestRef = useRef(0);
+  const reportPrintAbortRef = useRef<AbortController | null>(null);
   const [selectedStudent, setSelectedStudent] = useState<{ id: number; name: string; number: string } | null>(null);
   const [classId, setClassId] = useState("");
   const [showExport, setShowExport] = useState(false);
@@ -253,6 +255,19 @@ export function ScoreDetailPage({ examId, examName, subject, onBack }: Props) {
       .then((s) => { if (s) setDisplayMode(s.scoreDisplayMode || "zscore"); })
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    reportPrintRequestRef.current += 1;
+    reportPrintAbortRef.current?.abort();
+    reportPrintAbortRef.current = null;
+    setReportPrintTargets(null);
+    setReportPrintLoading(false);
+    setReportPrintError("");
+    return () => {
+      reportPrintRequestRef.current += 1;
+      reportPrintAbortRef.current?.abort();
+    };
+  }, [examId, classId]);
 
   useEffect(() => { loadOverview(); loadQuestions(); loadRanking(); loadProgressRankings(); loadPreviousComparison(); loadMetrics(); }, [examId, classId]);
   useEffect(() => { setScoreTableKey((k) => k + 1); }, [displayMode]);
@@ -299,13 +314,19 @@ export function ScoreDetailPage({ examId, examName, subject, onBack }: Props) {
 
   async function openClassReportPrint() {
     if (!classId || reportPrintLoading) return;
+    reportPrintAbortRef.current?.abort();
+    const controller = new AbortController();
+    reportPrintAbortRef.current = controller;
+    const requestId = ++reportPrintRequestRef.current;
     setReportPrintLoading(true);
     setReportPrintError("");
     try {
       const params = new URLSearchParams({ classId, displayMode });
       const table = await fetchJson<{ rows: ScoreTableRow[] }>(
         `/api/analysis/exams/${examId}/score-table?${params.toString()}`,
+        { signal: controller.signal },
       );
+      if (requestId !== reportPrintRequestRef.current || controller.signal.aborted) return;
       const targets = table.rows.map((row) => ({
         examId,
         examName,
@@ -322,9 +343,13 @@ export function ScoreDetailPage({ examId, examName, subject, onBack }: Props) {
       }
       setReportPrintTargets(targets);
     } catch (err) {
+      if (requestId !== reportPrintRequestRef.current || controller.signal.aborted) return;
       setReportPrintError(err instanceof Error ? err.message : "批量报告单数据加载失败");
     } finally {
-      setReportPrintLoading(false);
+      if (requestId === reportPrintRequestRef.current) {
+        setReportPrintLoading(false);
+        if (reportPrintAbortRef.current === controller) reportPrintAbortRef.current = null;
+      }
     }
   }
 

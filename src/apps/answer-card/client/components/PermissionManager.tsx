@@ -119,6 +119,20 @@ export function PermissionManager({ onBack }: Props) {
 
   useEffect(() => { void loadData(); }, []);
 
+  function resetForm() {
+    setSelectedTeacher(0);
+    setSelectedGrade(null);
+    setSubject("");
+    setClassId("");
+    setBlockId("");
+    setCanScores(true);
+    setCanCharts(true);
+    setCanStudents(true);
+    setCanGrade(true);
+    setCanAssign(true);
+    setEditingId(null);
+  }
+
   async function handleSave() {
     if (!selectedTeacher) return;
     try {
@@ -140,18 +154,7 @@ export function PermissionManager({ onBack }: Props) {
           can_assign: canAssign,
         }),
       });
-      // Reset form
-      setSelectedTeacher(0);
-      setSelectedGrade(null);
-      setSubject("");
-      setClassId("");
-      setBlockId("");
-      setCanScores(true);
-      setCanCharts(true);
-      setCanStudents(true);
-      setCanGrade(true);
-      setCanAssign(true);
-      setEditingId(null);
+      resetForm();
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : "保存失败");
@@ -162,6 +165,7 @@ export function PermissionManager({ onBack }: Props) {
     if (!confirm("确定删除此权限设置？")) return;
     try {
       await fetchJson(`/api/admin/permissions/${id}`, { method: "DELETE" });
+      if (editingId === id) resetForm();
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : "删除失败");
@@ -180,6 +184,7 @@ export function PermissionManager({ onBack }: Props) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ids }),
       });
+      if (editingId != null && ids.includes(editingId)) resetForm();
       setSelectedIds(new Set());
       await loadData();
     } catch (err) {
@@ -352,7 +357,7 @@ export function PermissionManager({ onBack }: Props) {
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => { setEditingId(null); setSelectedTeacher(0); setSelectedGrade(null); setSubject(""); setClassId(""); setBlockId(""); setCanScores(true); setCanCharts(true); setCanStudents(true); setCanGrade(true); setCanAssign(true); }}
+                onClick={resetForm}
               >
                 取消
               </Button>

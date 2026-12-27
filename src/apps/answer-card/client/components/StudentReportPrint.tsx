@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Printer, X } from "lucide-react";
 import { fetchJson } from "../auth/api";
 import { formatScore } from "../util/format";
@@ -155,9 +156,9 @@ function ReportDialog({ targets, onClose }: { targets: StudentReportTarget[]; on
         </DialogContent>
       </Dialog>
 
-      {!loading && reports.length > 0 && (
+      {!loading && reports.length > 0 && typeof document !== "undefined" && createPortal(
         <div
-          className="hidden bg-white print:absolute print:left-0 print:top-0 print:block print:w-full"
+          className="hidden bg-white print:block print:w-full"
           data-report-print-visible
           aria-hidden
         >
@@ -169,7 +170,8 @@ function ReportDialog({ targets, onClose }: { targets: StudentReportTarget[]; on
               <ReportBody {...reportBodyProps(report)} />
             </div>
           ))}
-        </div>
+        </div>,
+        document.body,
       )}
     </>
   );

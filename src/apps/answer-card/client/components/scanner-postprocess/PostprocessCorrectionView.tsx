@@ -114,6 +114,7 @@ function SubjectiveScoreInput({ row, disabled, onCommit }: {
   const [draft, setDraft] = useState(String(row.score));
   const [editing, setEditing] = useState(false);
   const [error, setError] = useState("");
+  const cancelBlurCommitRef = useRef(false);
   useEffect(() => {
     // 未在编辑时跟随判分结果；编辑期间不能被外部重算覆盖正在输入的文本。
     if (!editing) {
@@ -139,6 +140,15 @@ function SubjectiveScoreInput({ row, disabled, onCommit }: {
     if (value !== row.score) onCommit(value);
   }
 
+  function handleBlur() {
+    if (cancelBlurCommitRef.current) {
+      cancelBlurCommitRef.current = false;
+      setEditing(false);
+      return;
+    }
+    commit();
+  }
+
   return (
     <span className="flex flex-col gap-0.5">
       <Input
@@ -146,12 +156,26 @@ function SubjectiveScoreInput({ row, disabled, onCommit }: {
         value={draft}
         disabled={disabled}
         className="h-control-sm w-20 text-sm tabular-nums"
-        onFocus={() => setEditing(true)}
+        onFocus={() => {
+          cancelBlurCommitRef.current = false;
+          setEditing(true);
+        }}
         onChange={event => { setEditing(true); setDraft(event.target.value); setError(""); }}
-        onBlur={commit}
+        onBlur={handleBlur}
         onKeyDown={event => {
-          if (event.key === "Enter") { event.preventDefault(); event.currentTarget.blur(); }
-          if (event.key === "Escape") { setDraft(String(row.score)); setError(""); event.currentTarget.blur(); }
+          if (event.key === "Enter") {
+            event.preventDefault();
+            cancelBlurCommitRef.current = false;
+            event.currentTarget.blur();
+          }
+          if (event.key === "Escape") {
+            event.preventDefault();
+            cancelBlurCommitRef.current = true;
+            setDraft(String(row.score));
+            setError("");
+            setEditing(false);
+            event.currentTarget.blur();
+          }
         }}
         aria-label={`第 ${row.questionNumber} 题得分`}
         aria-invalid={!!error}
