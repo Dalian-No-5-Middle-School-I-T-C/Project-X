@@ -147,6 +147,30 @@ try {
   assert.equal((await request(endpoint, json({ ...regradeBody, examId: 2147483647 }))).status, 409);
   await db.run("UPDATE student_scores SET total_score=0,objective_score=0 WHERE student_id=?", studentA.id);
   await db.run("UPDATE question_scores SET score=0 WHERE student_id=?", studentA.id);
+  // 晨测对所有教师可见，但“可见”不能升级为整卷重判写权限。无关学科教师即使没有
+  // 题块分配和权限矩阵，也必须在这里被整卷授权门拒绝，且不能改动任何正式分。
+  const boundExam = (await db.get<{ exam_id: number }>(
+    "SELECT exam_id FROM scanner_submissions WHERE session_id=? AND group_id='0'",
+    sessionA,
+  ))!;
+  await db.run("UPDATE exams SET exam_mode='quiz' WHERE id=?", boundExam.exam_id);
+  const { UserRepository } = await import("../src/server/repositories/UserRepository");
+  const { authService } = await import("../src/server/services/AuthService");
+  await new UserRepository().createUser({
+    username: "scanner-regrade-unrelated", password: "pass-1234", name: "无关学科教师",
+    role_id: 2, subject: "语文", teacher_role: "subject_teacher",
+  });
+  const unrelatedLogin = await authService.login("scanner-regrade-unrelated", "pass-1234");
+  assert.equal(unrelatedLogin.success, true);
+  const deniedRegrade = await fetch(`${fixture.baseUrl}/api/scanner/upload${endpoint}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${unrelatedLogin.token}` },
+    body: JSON.stringify(regradeBody),
+  });
+  assert.equal(deniedRegrade.status, 403, await deniedRegrade.clone().text());
+  assert.equal(Number((await db.get<{ total_score: number }>(
+    "SELECT total_score FROM student_scores WHERE student_id=?", studentA.id,
+  ))?.total_score), 0, "整卷授权被拒时不得写入正式分");
   const refreshed = await request(endpoint, json(regradeBody));
   assert.equal(refreshed.status, 200, await refreshed.clone().text());
   assert.equal((await refreshed.json()).totalScore, 5);

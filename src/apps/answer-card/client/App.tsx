@@ -20,9 +20,11 @@ import {
   Menu,
   Moon,
   Plus,
+  Redo2,
   Save,
   Search,
   Settings,
+  Undo2,
   UserCog,
   BookOpen,
   Home,
@@ -275,6 +277,8 @@ function asArray<T>(value: unknown): T[] {
 
 
 
+const DESIGN_HISTORY_LIMIT = 80;
+
 function App() {
   const { user, loading, hasPermission, persona, teacherRoleOverride, patchUserLocal, refreshUser, isStudent } = useAuth();
   // 皮肤偏好回写（R49）：成功要更新本地权威快照，失败要以服务端为准。
@@ -310,6 +314,9 @@ function App() {
   const autoSaveTimerRef = useRef<number | null>(null);
   const editRevisionRef = useRef(0);
   const savedRevisionRef = useRef(0);
+  const designHistoryRef = useRef<AnswerCard[]>([]);
+  const designFutureRef = useRef<AnswerCard[]>([]);
+  const [designHistoryVersion, setDesignHistoryVersion] = useState(0);
   const [gradingFiles, setGradingFiles] = useState<File[]>([]);
   const [gradingExamId, setGradingExamId] = useState<string>("");
   const [cardOverride, setCardOverride] = useState(false);  // 阅卷时是否手动覆盖答题卡
@@ -728,11 +735,63 @@ function App() {
   function acceptSavedCard(nextCard: AnswerCard | null, state: AutoSaveState = "idle") {
     clearAutoSaveTimer();
     if (nextCard) autoNameBlocks(nextCard);
+    designHistoryRef.current = [];
+    designFutureRef.current = [];
+    setDesignHistoryVersion((version) => version + 1);
     editRevisionRef.current += 1;
     savedRevisionRef.current = editRevisionRef.current;
     latestCardRef.current = nextCard;
     setCard(nextCard);
     setAutoSaveState(nextCard ? state : "idle");
+  }
+
+  function syncDesignHistory() {
+    setDesignHistoryVersion((version) => version + 1);
+  }
+
+  function recordDesignSnapshot(snapshot: AnswerCard) {
+    designHistoryRef.current = [...designHistoryRef.current.slice(-(DESIGN_HISTORY_LIMIT - 1)), cloneCard(snapshot)];
+    designFutureRef.current = [];
+    syncDesignHistory();
+  }
+
+  function applyDesignSnapshot(snapshot: AnswerCard) {
+    const current = latestCardRef.current ?? card;
+    if (!current || current.id !== snapshot.id) return;
+    const restored = cloneCard(snapshot);
+    // Undo/redo 恢复内容，但保留当前服务器版本；下一次自动保存会带回新 revision。
+    restored.revision = current.revision;
+    autoNameBlocks(restored);
+    editRevisionRef.current += 1;
+    latestCardRef.current = restored;
+    setCard(restored);
+    setSelectedBlockId((selected) =>
+      selected && restored.bodyBlocks.some((block) => block.id === selected)
+        ? selected
+        : restored.bodyBlocks[0]?.id ?? null
+    );
+    setAutoSaveState("dirty");
+    scheduleAutoSave();
+  }
+
+  function undoCard() {
+    if (!card || isBusy || designHistoryRef.current.length === 0) return;
+    const current = cloneCard(latestCardRef.current ?? card);
+    const previous = designHistoryRef.current[designHistoryRef.current.length - 1];
+    designHistoryRef.current = designHistoryRef.current.slice(0, -1);
+    designFutureRef.current = [...designFutureRef.current.slice(-(DESIGN_HISTORY_LIMIT - 1)), current];
+    applyDesignSnapshot(previous);
+    syncDesignHistory();
+  }
+
+  function redoCard() {
+    if (!card || isBusy || designFutureRef.current.length === 0) return;
+    const current = cloneCard(latestCardRef.current ?? card);
+    const next = designFutureRef.current[designFutureRef.current.length - 1];
+    designFutureRef.current = designFutureRef.current.slice(0, -1);
+    designHistoryRef.current = [...designHistoryRef.current.slice(-(DESIGN_HISTORY_LIMIT - 1)), current];
+    applyDesignSnapshot(next);
+    syncDesignHistory();
   }
 
   function scheduleAutoSave() {
@@ -1048,14 +1107,18 @@ function App() {
   }
 
   async function exportCard(cardId: string) {
-    const a = document.createElement("a");
-    // 安全（R30）：下载链接走单次资源票据，不把主会话令牌写进会被历史/日志记录的 URL。
-    a.href = await ticketedMediaUrl(`/api/cards/${cardId}/export`);
-    a.download = `答题卡_${cardId}.projectx-card.json`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setStatus("正在导出答题卡...");
+    try {
+      const a = document.createElement("a");
+      // 安全（R30）：下载链接走单次资源票据，不把主会话令牌写进会被历史/日志记录的 URL。
+      a.href = await ticketedMediaUrl(`/api/cards/${cardId}/export`);
+      a.download = `答题卡_${cardId}.projectx-card.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setStatus("正在导出答题卡...");
+    } catch (err) {
+      setStatus(`导出失败：${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   function openPdf(pdfUrl: string) {
@@ -1189,12 +1252,66 @@ function App() {
     }
   }
 
+  async function copyCard(cardId: string): Promise<string | null> {
+    if (isBusy) return null;
+    setIsBusy(true);
+    setStatus("正在复制答题卡...");
+    try {
+      const exported = await fetchJson<{
+        format: "projectx-card";
+        version: number;
+        card: AnswerCard;
+        layout: unknown;
+        assets?: Record<string, string>;
+      }>(`/api/cards/${encodeURIComponent(cardId)}/export`);
+      const baseTitle = `${exported.card.title || cardId} 副本`;
+      let lastConflict: unknown;
+      for (let sequence = 1; sequence <= 100; sequence += 1) {
+        const title = sequence === 1 ? baseTitle : `${baseTitle} ${sequence}`;
+        try {
+          const copied = await fetchJson<CardSummary>("/api/cards/import", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              format: exported.format,
+              version: exported.version,
+              card: exported.card,
+              layout: exported.layout,
+              assets: exported.assets ?? {},
+              overrideTitle: title,
+              examAction: "none",
+            }),
+          });
+          let refreshed = true;
+          try {
+            await refreshCards();
+          } catch {
+            refreshed = false;
+          }
+          setStatus(`已复制为「${copied.title}」 (${copied.id})${refreshed ? "" : "，列表刷新失败，请手动刷新"}`);
+          return copied.id;
+        } catch (err) {
+          if (Number((err as { status?: number })?.status) !== 409) throw err;
+          lastConflict = err;
+        }
+      }
+      throw lastConflict instanceof Error ? lastConflict : new Error("无法生成唯一的副本名称");
+    } catch (err) {
+      setStatus(`复制失败：${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    } finally {
+      setIsBusy(false);
+    }
+  }
+
   function updateCard(mutator: (draft: AnswerCard) => void) {
     if (!card) return;
-    const draft = cloneCard(latestCardRef.current?.id === card.id ? latestCardRef.current : card);
+    const previous = cloneCard(latestCardRef.current?.id === card.id ? latestCardRef.current : card);
+    const draft = cloneCard(previous);
     mutator(draft);
     // v1.4.7: 自动为题块生成序号标题
     autoNameBlocks(draft);
+    if (JSON.stringify(previous) !== JSON.stringify(draft)) recordDesignSnapshot(previous);
     editRevisionRef.current += 1;
     latestCardRef.current = draft;
     setCard(draft);
@@ -1573,6 +1690,8 @@ function App() {
   }, [canOpenMode, canDesign, canManageExams, canAnalyze, showScoresTab, canManageAccounts, canManageGlobal, loadExams, loadExamGroups]);
 
   const selectedBlock = card?.bodyBlocks.find((block) => block.id === selectedBlockId) ?? null;
+  const canUndoCard = designHistoryVersion >= 0 && designHistoryRef.current.length > 0;
+  const canRedoCard = designHistoryVersion >= 0 && designFutureRef.current.length > 0;
 
   if (loading) {
     // P5：原先用 styles.css 的 .login-shell/.empty-text/.login-beian-footer，
@@ -1615,6 +1734,10 @@ function App() {
     designScreen,
     setDesignScreen,
     updateCard,
+    undoCard,
+    redoCard,
+    canUndoCard,
+    canRedoCard,
     updateBlock,
     moveBlock,
     removeBlock,
@@ -1626,6 +1749,9 @@ function App() {
     subjectiveBlockKindLabel,
     loadCard,
     createCard,
+    copyCard,
+    exportCard,
+    importCard,
     saveCard,
     exportPdfForCurrentCard,
     deleteCard,
@@ -1787,6 +1913,26 @@ function App() {
       <>
         <Button variant="ghost" size="sm" onClick={() => setDesignScreen("select")}>
           <ArrowLeft size={16} /> 卡片列表
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label="撤销"
+          title="撤销（Ctrl/Cmd+Z）"
+          disabled={!canUndoCard || isBusy}
+          onClick={undoCard}
+        >
+          <Undo2 size={16} />
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label="重做"
+          title="重做（Ctrl/Cmd+Shift+Z 或 Ctrl+Y）"
+          disabled={!canRedoCard || isBusy}
+          onClick={redoCard}
+        >
+          <Redo2 size={16} />
         </Button>
         <Button variant="ghost" size="sm" asChild>
           <a href={urlWithToken(`/api/cards/${card.id}/layout`)} target="_blank" rel="noreferrer">

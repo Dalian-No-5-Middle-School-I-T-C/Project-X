@@ -83,6 +83,9 @@ async function main(): Promise<void> {
     `INSERT INTO answer_cards (id, title, subject, subject_label, exam_date, paper_size, orientation, student_fields, student_number_digits, sided, layout_version, created_by)
      VALUES (?, '权限卡', 'math', '数学', '2026-09-01', 'A4', 'portrait', '{}', 4, 'single', 1, ?)`
   ).run(cardId, adminId);
+  db.prepare(
+    "INSERT INTO subjective_blocks (id, card_id, sort_order, block_kind, title) VALUES ('PERM-BLOCK', ?, 1, 'answer', '权限测试题块')"
+  ).run(cardId);
   function makeExam(name: string, opts: { classId: number | null; subject: string; mode?: string; createdBy: number; published?: boolean; card?: string }): number {
     return Number(db.prepare(
       `INSERT INTO exams (name, card_id, grade_id, class_id, subject, start_time, status, score_published, exam_mode, created_by)
@@ -136,6 +139,53 @@ async function main(): Promise<void> {
        VALUES (?, NULL, NULL, ?, ?, ?, 0, ?, ?, 0)`
     ).run(teacherId, extra.class_id ?? null, extra.block_id ?? null, extra.can_view_scores ?? 1, extra.can_view_students ?? 1, extra.can_grade ?? 1);
   const clearMatrix = (teacherId: number) => db.prepare("DELETE FROM teacher_permissions WHERE teacher_id = ?").run(teacherId);
+
+  console.log("\n== 权限管理可视化选项与原子批量删除 ==");
+  const permissionOptions = await get("/api/admin/permissions/options", adminToken);
+  ok(permissionOptions.status === 200
+    && permissionOptions.body.classes?.some((item: any) => item.id === classA && item.name === "A班" && item.grade_name === "权限年级")
+    && permissionOptions.body.subjects?.includes("数学")
+    && permissionOptions.body.blocks?.some((item: any) => item.id === "PERM-BLOCK" && item.title === "权限测试题块" && item.cardTitle === "权限卡"),
+  "权限表单直接返回年级、班级、科目、题块的可读名称");
+  const firstPermission = Number(db.prepare(
+    `INSERT INTO teacher_permissions
+     (teacher_id, subject, class_id, block_id, can_view_scores, can_view_charts, can_view_students, can_grade, can_assign)
+     VALUES (?, '数学', ?, 'PERM-BLOCK', 1, 1, 1, 1, 1)`
+  ).run(teacherA.id, classA).lastInsertRowid);
+  const secondPermission = Number(db.prepare(
+    `INSERT INTO teacher_permissions
+     (teacher_id, subject, block_id, can_view_scores, can_view_charts, can_view_students, can_grade, can_assign)
+     VALUES (?, '语文', 'PERM-DELETED', 1, 1, 1, 0, 1)`
+  ).run(teacherB.id).lastInsertRowid);
+  const permissionList = await get("/api/admin/permissions", adminToken);
+  ok(permissionList.status === 200
+    && permissionList.body.some((item: any) => item.id === firstPermission
+      && item.class_name === "A班" && item.class_grade_name === "权限年级" && item.block_title === "权限测试题块")
+    && permissionList.body.some((item: any) => item.id === secondPermission
+      && item.block_id === "PERM-DELETED" && item.block_title === null),
+  "权限列表展示班级和题块名称，不再只暴露内部 ID");
+  const deniedBulkDelete = await send("/api/admin/permissions/batch", "DELETE", tokenA, { ids: [firstPermission] });
+  ok(deniedBulkDelete.status === 403 && db.prepare("SELECT 1 FROM teacher_permissions WHERE id=?").get(firstPermission),
+    "普通教师不能调用权限批量删除");
+  const invalidTypeBulkDelete = await send(
+    "/api/admin/permissions/batch", "DELETE", adminToken, { ids: [firstPermission, true] },
+  );
+  ok(invalidTypeBulkDelete.status === 400
+    && db.prepare("SELECT 1 FROM teacher_permissions WHERE id=?").get(firstPermission),
+  "批量删除拒绝布尔值等隐式数字类型，不误删权限记录");
+  const invalidBulkDelete = await send(
+    "/api/admin/permissions/batch", "DELETE", adminToken, { ids: [firstPermission, 2147483647] },
+  );
+  ok(invalidBulkDelete.status === 409
+    && db.prepare("SELECT 1 FROM teacher_permissions WHERE id=?").get(firstPermission)
+    && db.prepare("SELECT 1 FROM teacher_permissions WHERE id=?").get(secondPermission),
+  "批量删除包含已消失记录时整批回滚，不删除任何一条");
+  const bulkDelete = await send(
+    "/api/admin/permissions/batch", "DELETE", adminToken, { ids: [firstPermission, secondPermission] },
+  );
+  ok(bulkDelete.status === 200 && bulkDelete.body.deleted === 2
+    && !db.prepare("SELECT 1 FROM teacher_permissions WHERE id IN (?, ?)").get(firstPermission, secondPermission),
+  "管理员批量删除所选权限记录");
 
   console.log("\n== 数据目录上传与备份 / 恢复共享锁 ==");
   const { withAnswerCardDataMutationLock } = await import("../src/server/lib/answerCardDataLock");

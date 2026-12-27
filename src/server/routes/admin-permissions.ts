@@ -12,6 +12,7 @@ import { Router } from "express";
 import { getMysqlDb, type DbAdapter } from "../db";
 import { authMiddleware, requirePermission } from "../middleware/auth";
 import { PERMISSIONS } from "../auth/permissions";
+import { TEACHER_SUBJECTS } from "../../shared/subjects";
 
 const router = Router();
 router.use(authMiddleware);
@@ -167,15 +168,83 @@ export async function updateTeacherPermissionById(
   }
 }
 
+// ── Human-readable form options ─────────────────────────
+// 权限表存的是 class_id / block_id；管理页必须从同一事实源提供名称，避免要求管理员背数据库 ID。
+router.get("/options", async (_req, res) => {
+  try {
+    const db = getMysqlDb();
+    const [grades, classes, teacherSubjects, examSubjects, objectiveBlocks, subjectiveBlocks] = await Promise.all([
+      db.all<{ id: number; name: string }>(
+        "SELECT id, name FROM grades WHERE archived_at IS NULL ORDER BY sort_order, id",
+      ),
+      db.all<{ id: number; name: string; grade_id: number; grade_name: string }>(
+        `SELECT c.id, c.name, c.grade_id, g.name AS grade_name
+         FROM classes c JOIN grades g ON g.id = c.grade_id
+         WHERE c.archived_at IS NULL AND g.archived_at IS NULL
+         ORDER BY g.sort_order, c.sort_order, c.id`,
+      ),
+      db.all<{ subject: string }>(
+        `SELECT DISTINCT subject FROM users
+         WHERE role_id = 2 AND is_active = 1 AND subject IS NOT NULL AND TRIM(subject) <> ''`,
+      ),
+      db.all<{ subject: string }>(
+        `SELECT DISTINCT subject FROM exams
+         WHERE subject IS NOT NULL AND TRIM(subject) <> ''`,
+      ),
+      db.all<{ id: string; title: string | null; card_id: string; card_title: string | null }>(
+        `SELECT b.id, b.title, b.card_id, c.title AS card_title
+         FROM objective_blocks b JOIN answer_cards c ON c.id = b.card_id
+         ORDER BY c.title, b.sort_order, b.id`,
+      ),
+      db.all<{ id: string; title: string | null; card_id: string; card_title: string | null }>(
+        `SELECT b.id, b.title, b.card_id, c.title AS card_title
+         FROM subjective_blocks b JOIN answer_cards c ON c.id = b.card_id
+         ORDER BY c.title, b.sort_order, b.id`,
+      ),
+    ]);
+    const subjects = Array.from(new Set([
+      ...TEACHER_SUBJECTS,
+      ...teacherSubjects.map((row) => row.subject.trim()),
+      ...examSubjects.map((row) => row.subject.trim()),
+    ].filter(Boolean))).sort((left, right) => left.localeCompare(right, "zh-CN"));
+    const blocksById = new Map<string, { id: string; title: string; cardId: string; cardTitle: string }>();
+    for (const block of [...objectiveBlocks, ...subjectiveBlocks]) {
+      if (!blocksById.has(block.id)) {
+        blocksById.set(block.id, {
+          id: block.id,
+          title: block.title?.trim() || block.id,
+          cardId: block.card_id,
+          cardTitle: block.card_title?.trim() || block.card_id,
+        });
+      }
+    }
+    res.json({
+      grades,
+      subjects,
+      classes,
+      blocks: Array.from(blocksById.values()),
+    });
+  } catch (error) {
+    res.status(500).json({ message: error instanceof Error ? error.message : "加载权限选项失败" });
+  }
+});
+
 // ── List ────────────────────────────────────────────────
 router.get("/", async (_req, res) => {
   try {
     const db = getMysqlDb();
     const rows = await db.all(`
-      SELECT tp.*, u.name as teacher_name, u.teacher_role, g.name as grade_name
+      SELECT tp.*, u.name AS teacher_name, u.teacher_role, g.name AS grade_name,
+             c.name AS class_name, cg.name AS class_grade_name,
+             COALESCE(
+               (SELECT ob.title FROM objective_blocks ob WHERE ob.id = tp.block_id LIMIT 1),
+               (SELECT sb.title FROM subjective_blocks sb WHERE sb.id = tp.block_id LIMIT 1)
+             ) AS block_title
       FROM teacher_permissions tp
       JOIN users u ON u.id = tp.teacher_id
       LEFT JOIN grades g ON g.id = tp.grade_id
+      LEFT JOIN classes c ON c.id = tp.class_id
+      LEFT JOIN grades cg ON cg.id = c.grade_id
       ORDER BY u.name, g.sort_order, tp.id
     `);
     res.json(rows);
@@ -248,6 +317,48 @@ router.put("/", async (req, res) => {
 });
 
 // ── Delete ──────────────────────────────────────────────
+router.delete("/batch", async (req, res) => {
+  try {
+    const rawIds = req.body?.ids;
+    if (!Array.isArray(rawIds) || rawIds.length === 0 || rawIds.length > 500) {
+      res.status(400).json({ message: "请提供 1–500 条要删除的权限记录" });
+      return;
+    }
+    const ids: number[] = [];
+    for (const rawId of rawIds) {
+      const parsed = typeof rawId === "number"
+        ? rawId
+        : typeof rawId === "string" && /^\d+$/.test(rawId.trim())
+          ? Number(rawId.trim())
+          : NaN;
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+        res.status(400).json({ message: "权限记录 ID 无效或重复" });
+        return;
+      }
+      ids.push(parsed);
+    }
+    if (new Set(ids).size !== ids.length) {
+      res.status(400).json({ message: "权限记录 ID 无效或重复" });
+      return;
+    }
+    const db = getMysqlDb();
+    await db.transaction(async (tx) => {
+      const placeholders = ids.map(() => "?").join(",");
+      const result = await tx.run(
+        `DELETE FROM teacher_permissions WHERE id IN (${placeholders})`,
+        ...ids,
+      );
+      if (Number(result.changes) !== ids.length) {
+        throw Object.assign(new Error("部分权限记录已变化，请刷新后重试"), { status: 409 });
+      }
+    });
+    res.json({ ok: true, deleted: ids.length });
+  } catch (error: any) {
+    res.status(typeof error?.status === "number" ? error.status : 500)
+      .json({ message: error instanceof Error ? error.message : "批量删除失败" });
+  }
+});
+
 router.delete("/:id", async (req, res) => {
   try {
     const db = getMysqlDb();

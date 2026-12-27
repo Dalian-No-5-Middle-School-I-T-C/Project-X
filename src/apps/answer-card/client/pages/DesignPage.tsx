@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   ArrowDown,
   ArrowUp,
+  Copy,
   FileDown,
   FileUp,
   ListPlus,
@@ -12,6 +13,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  Search,
   Save,
   SquarePen,
   Trash2,
@@ -64,10 +66,15 @@ export function DesignPage() {
     setDesignScreen,
     loadCard,
     createCard,
+    copyCard,
+    exportCard,
+    importCard,
     deleteCard,
     saveCard,
     exportPdfForCurrentCard,
     updateCard,
+    undoCard,
+    redoCard,
     updateBlock,
     moveBlock,
     removeBlock,
@@ -84,14 +91,42 @@ export function DesignPage() {
   } = useWorkspace();
 
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; cardId: string } | null>(null);
+  const [cardQuery, setCardQuery] = useState("");
 
   const selectedBlock = card ? (card.bodyBlocks.find((b) => b.id === selectedBlockId) ?? null) : null;
+  const visibleCards = cards.filter((item) => {
+    const query = cardQuery.trim().toLowerCase();
+    if (!query) return true;
+    return `${item.title} ${item.subjectLabel ?? ""} ${item.subject ?? ""} ${item.examDate ?? ""}`
+      .toLowerCase().includes(query);
+  });
 
   // 右栏检查器：以标签页分离「基本信息」与「选中块设置」，避免同窄栏内堆叠混淆。
   const [inspectorTab, setInspectorTab] = useState<"info" | "block">("info");
   useEffect(() => {
     setInspectorTab(selectedBlock ? "block" : "info");
   }, [selectedBlock?.id]);
+
+  useEffect(() => {
+    if (designScreen !== "editor") return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const target = event.target;
+      if (target instanceof HTMLElement
+        && target.closest("input, textarea, select, [contenteditable='true']")) return;
+      if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+      const key = event.key.toLowerCase();
+      if (key === "z") {
+        event.preventDefault();
+        if (event.shiftKey) redoCard();
+        else undoCard();
+      } else if (key === "y") {
+        event.preventDefault();
+        redoCard();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [designScreen, undoCard, redoCard]);
 
   // 三栏工作台（react-resizable-panels v4）：左右栏可拖拽调宽、左栏可折叠，
   // 布局经 useDefaultLayout 记忆到 localStorage（key 前缀 react-resizable-panels:）。
@@ -171,30 +206,77 @@ export function DesignPage() {
   if (designScreen === "select") {
     return (
       <div className="flex h-full flex-col overflow-auto p-6 pt-8">
+        <div className="mb-4 flex flex-wrap items-center gap-2">
+          <div className="relative w-full max-w-90 min-w-56 flex-1">
+            <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
+            <Input
+              value={cardQuery}
+              onChange={(event) => setCardQuery(event.target.value)}
+              placeholder="搜索答题卡标题、科目或日期"
+              aria-label="搜索答题卡"
+              className="pl-9"
+            />
+          </div>
+          <span className="text-xs tabular-nums text-muted-foreground">
+            显示 {visibleCards.length} / {cards.length} 张
+          </span>
+          <Button variant="outline" size="sm" icon={<FileUp size={15} />} onClick={() => void importCard()} disabled={!canDesign || isBusy}>
+            导入答题卡
+          </Button>
+        </div>
         {cards.length === 0 ? (
           <EmptyState
             icon={<SquarePen />}
             title="暂无答题卡"
             description="创建第一张答题卡，开始设计你的考试。"
             action={
-              <Button variant="primary" size="sm" onClick={createAndEnter} disabled={!canDesign}>
-                <Plus size={16} /> 新建答题卡
-              </Button>
+              <div className="flex flex-wrap justify-center gap-2">
+                <Button variant="primary" size="sm" onClick={createAndEnter} disabled={!canDesign}>
+                  <Plus size={16} /> 新建答题卡
+                </Button>
+                <Button variant="outline" size="sm" onClick={() => void importCard()} disabled={!canDesign || isBusy}>
+                  <FileUp size={16} /> 导入答题卡
+                </Button>
+              </div>
             }
+          />
+        ) : visibleCards.length === 0 ? (
+          <EmptyState
+            icon={<Search />}
+            title="没有匹配的答题卡"
+            description="请调整搜索词，或清空搜索查看全部答题卡。"
+            action={<Button variant="outline" size="sm" onClick={() => setCardQuery("")}>清空搜索</Button>}
           />
         ) : (
           <div className="grid w-full grid-cols-[repeat(auto-fill,minmax(228px,1fr))] items-stretch gap-4">
-            {cards.map((c) => (
+            {visibleCards.map((c) => (
               <Card
                 key={c.id}
                 interactive
-                className="flex h-[248px] cursor-pointer flex-col overflow-hidden"
+                className="relative flex h-[248px] cursor-pointer flex-col overflow-hidden"
                 onClick={() => void enterEditor(c.id)}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   setCtxMenu({ x: e.clientX, y: e.clientY, cardId: c.id });
                 }}
               >
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={`打开「${c.title}」的操作菜单`}
+                  className="absolute top-2 right-2 z-10 border border-border-subtle bg-card/90"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    const rect = event.currentTarget.getBoundingClientRect();
+                    setCtxMenu({
+                      x: Math.max(8, rect.right - 144),
+                      y: rect.bottom + 4,
+                      cardId: c.id,
+                    });
+                  }}
+                >
+                  <MoreHorizontal size={15} />
+                </Button>
                 <CardThumbnail cardId={c.id} />
                 <div className="flex h-[68px] shrink-0 flex-col justify-center gap-1 overflow-hidden px-3 py-2.5">
                   <CardTitle className="truncate text-sm" title={c.title}>{c.title}</CardTitle>
@@ -227,7 +309,7 @@ export function DesignPage() {
               onClick={() => setCtxMenu(null)}
             />
             <div
-              className="fixed z-[calc(var(--px-z-modal)+1)] min-w-[120px] overflow-hidden rounded-md border border-border-subtle bg-popover py-1 shadow-3"
+              className="fixed z-[calc(var(--px-z-modal)+1)] min-w-[144px] overflow-hidden rounded-md border border-border-subtle bg-popover py-1 shadow-3"
               // 动态值：右键菜单出现位置 = 鼠标坐标，无法用工具类表达
               style={{ left: ctxMenu.x, top: ctxMenu.y }}
             >
@@ -240,6 +322,28 @@ export function DesignPage() {
                 }}
               >
                 编辑
+              </button>
+              <button
+                type="button"
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-foreground hover:bg-secondary"
+                onClick={() => {
+                  const cardId = ctxMenu.cardId;
+                  setCtxMenu(null);
+                  void copyCard(cardId);
+                }}
+              >
+                <Copy size={14} aria-hidden /> 复制为新卡
+              </button>
+              <button
+                type="button"
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-foreground hover:bg-secondary"
+                onClick={() => {
+                  const cardId = ctxMenu.cardId;
+                  setCtxMenu(null);
+                  void exportCard(cardId);
+                }}
+              >
+                <FileDown size={14} aria-hidden /> 导出答题卡
               </button>
               <button
                 type="button"

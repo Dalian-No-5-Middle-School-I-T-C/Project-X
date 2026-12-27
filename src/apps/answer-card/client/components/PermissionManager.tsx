@@ -36,7 +36,10 @@ interface Permission {
   grade_name: string | null;
   subject: string | null;
   class_id: number | null;
+  class_name: string | null;
+  class_grade_name: string | null;
   block_id: string | null;
+  block_title: string | null;
   can_view_scores: number;
   can_view_charts: number;
   can_view_students: number;
@@ -56,6 +59,13 @@ interface Grade {
   name: string;
 }
 
+interface PermissionOptions {
+  grades: Grade[];
+  subjects: string[];
+  classes: Array<{ id: number; name: string; grade_id: number; grade_name: string }>;
+  blocks: Array<{ id: string; title: string; cardId: string; cardTitle: string }>;
+}
+
 interface Props {
   onBack: () => void;
 }
@@ -64,6 +74,9 @@ export function PermissionManager({ onBack }: Props) {
   const [permissions, setPermissions] = useState<Permission[]>([]);
   const [teachers, setTeachers] = useState<Teacher[]>([]);
   const [grades, setGrades] = useState<Grade[]>([]);
+  const [options, setOptions] = useState<PermissionOptions>({ grades: [], subjects: [], classes: [], blocks: [] });
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
+  const [bulkDeleting, setBulkDeleting] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -84,16 +97,19 @@ export function PermissionManager({ onBack }: Props) {
     setLoading(true);
     setError("");
     try {
-      const [perms, teacherList, gradeList] = await Promise.all([
+      const [perms, teacherList, gradeList, permissionOptions] = await Promise.all([
         fetchJson<Permission[]>("/api/admin/permissions"),
         // /api/teachers 返回 { teachers, total, page, pageSize }；此前误读 users 导致教师下拉恒为空
         fetchJson<{ teachers: Teacher[] }>("/api/teachers?pageSize=500").then((r) => r.teachers || []),
         fetchJson<Grade[]>("/api/classes/grades"),
+        fetchJson<PermissionOptions>("/api/admin/permissions/options"),
       ]);
       setPermissions(perms);
+      setSelectedIds((current) => new Set([...current].filter((id) => perms.some((permission) => permission.id === id))));
       // 教师权限应覆盖全部教师账号（含班主任/年级主任等角色）
       setTeachers(teacherList);
       setGrades(gradeList);
+      setOptions(permissionOptions);
     } catch (err) {
       setError(err instanceof Error ? err.message : "加载失败");
     } finally {
@@ -152,6 +168,40 @@ export function PermissionManager({ onBack }: Props) {
     }
   }
 
+  async function handleDeleteSelected() {
+    if (bulkDeleting || selectedIds.size === 0) return;
+    const ids = [...selectedIds];
+    if (!confirm(`确定删除选中的 ${ids.length} 条权限设置？此操作不可撤销。`)) return;
+    setBulkDeleting(true);
+    setError("");
+    try {
+      await fetchJson("/api/admin/permissions/batch", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids }),
+      });
+      setSelectedIds(new Set());
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "批量删除失败");
+    } finally {
+      setBulkDeleting(false);
+    }
+  }
+
+  function togglePermission(id: number, checked: boolean) {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      if (checked) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }
+
+  function toggleAllPermissions(checked: boolean) {
+    setSelectedIds(checked ? new Set(permissions.map((permission) => permission.id)) : new Set());
+  }
+
   function editPermission(p: Permission) {
     setSelectedTeacher(p.teacher_id);
     setSelectedGrade(p.grade_id ?? null);
@@ -165,6 +215,18 @@ export function PermissionManager({ onBack }: Props) {
     setCanAssign(p.can_assign === 1);
     setEditingId(p.id);
   }
+
+  const subjectOptions = subject && !options.subjects.includes(subject)
+    ? [subject, ...options.subjects]
+    : options.subjects;
+  const classOptions = classId && !options.classes.some((item) => String(item.id) === classId)
+    ? [{ id: Number(classId), name: `已删除班级 #${classId}`, grade_id: 0, grade_name: "" }, ...options.classes]
+    : options.classes;
+  const blockOptions = blockId && !options.blocks.some((item) => item.id === blockId)
+    ? [{ id: blockId, title: `已删除题块 ${blockId}`, cardId: "", cardTitle: "" }, ...options.blocks]
+    : options.blocks;
+  const allSelected = permissions.length > 0 && permissions.every((permission) => selectedIds.has(permission.id));
+  const someSelected = selectedIds.size > 0 && !allSelected;
 
   return (
     <div className="flex flex-col gap-4 p-6">
@@ -221,30 +283,47 @@ export function PermissionManager({ onBack }: Props) {
             </div>
             <div className="flex flex-col gap-1.5">
               <span className="text-xs text-muted-foreground">科目 (空=不限)</span>
-              <input
-                value={subject}
-                onChange={(e) => setSubject(e.target.value)}
-                placeholder="如：数学"
-                className="h-9 min-w-[110px] rounded-md border border-input bg-card px-2.5 text-sm text-foreground outline-none placeholder:text-muted-foreground focus:border-ring"
-              />
+              <Select value={subject || NONE} onValueChange={(value) => setSubject(value === NONE ? "" : value)}>
+                <SelectTrigger className="min-w-[120px]">
+                  <SelectValue placeholder="不限科目" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={NONE}>不限科目</SelectItem>
+                  {subjectOptions.map((item) => <SelectItem key={item} value={item}>{item}</SelectItem>)}
+                </SelectContent>
+              </Select>
             </div>
             <div className="flex flex-col gap-1.5">
-              <span className="text-xs text-muted-foreground">班级 ID (空=不限)</span>
-              <input
-                value={classId}
-                onChange={(e) => setClassId(e.target.value.replace(/[^\d]/g, ""))}
-                placeholder="如：3"
-                className="h-9 min-w-[110px] rounded-md border border-input bg-card px-2.5 text-sm text-foreground outline-none placeholder:text-muted-foreground focus:border-ring"
-              />
+              <span className="text-xs text-muted-foreground">班级 (空=不限)</span>
+              <Select value={classId || NONE} onValueChange={(value) => setClassId(value === NONE ? "" : value)}>
+                <SelectTrigger className="min-w-[170px]">
+                  <SelectValue placeholder="不限班级" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={NONE}>不限班级</SelectItem>
+                  {classOptions.map((item) => (
+                    <SelectItem key={item.id} value={String(item.id)}>
+                      {item.grade_name ? `${item.grade_name} · ${item.name}` : item.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
             <div className="flex flex-col gap-1.5">
-              <span className="text-xs text-muted-foreground">题块 ID (空=不限)</span>
-              <input
-                value={blockId}
-                onChange={(e) => setBlockId(e.target.value)}
-                placeholder="如：block-a"
-                className="h-9 min-w-[110px] rounded-md border border-input bg-card px-2.5 text-sm text-foreground outline-none placeholder:text-muted-foreground focus:border-ring"
-              />
+              <span className="text-xs text-muted-foreground">题块 (空=不限)</span>
+              <Select value={blockId || NONE} onValueChange={(value) => setBlockId(value === NONE ? "" : value)}>
+                <SelectTrigger className="min-w-[210px]">
+                  <SelectValue placeholder="不限题块" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={NONE}>不限题块</SelectItem>
+                  {blockOptions.map((item) => (
+                    <SelectItem key={item.id} value={item.id}>
+                      {item.cardTitle ? `${item.cardTitle} · ${item.title}` : item.title}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
             <label className="flex items-center gap-2 text-sm text-foreground">
               <Checkbox checked={canScores} onCheckedChange={(c) => setCanScores(c === true)} />
@@ -288,10 +367,33 @@ export function PermissionManager({ onBack }: Props) {
       ) : permissions.length === 0 ? (
         <p className="py-10 text-center text-sm text-muted-foreground">暂无权限设置。默认教师可见所教班级的全部数据。</p>
       ) : (
+        <>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-sm text-muted-foreground">
+            已选 <strong className="tabular-nums text-foreground">{selectedIds.size}</strong> / {permissions.length} 条
+          </span>
+          <Button
+            variant="destructive"
+            size="sm"
+            icon={<Trash2 size={14} />}
+            disabled={selectedIds.size === 0 || bulkDeleting}
+            loading={bulkDeleting}
+            onClick={() => void handleDeleteSelected()}
+          >
+            删除选中（{selectedIds.size}）
+          </Button>
+        </div>
         <TableWrap className="rounded-lg border border-border-subtle">
           <Table>
             <TableHeader>
               <TableRow>
+                <TableHead className="w-10">
+                  <Checkbox
+                    aria-label="全选权限记录"
+                    checked={allSelected ? true : someSelected ? "indeterminate" : false}
+                    onCheckedChange={(checked) => toggleAllPermissions(checked === true)}
+                  />
+                </TableHead>
                 <TableHead>教师</TableHead>
                 <TableHead>角色</TableHead>
                 <TableHead>年级</TableHead>
@@ -308,13 +410,26 @@ export function PermissionManager({ onBack }: Props) {
             </TableHeader>
             <TableBody>
               {permissions.map((p) => (
-                <TableRow key={p.id}>
+                <TableRow key={p.id} data-selected={selectedIds.has(p.id) ? "true" : undefined}>
+                  <TableCell>
+                    <Checkbox
+                      aria-label={`选择 ${p.teacher_name} 的权限记录`}
+                      checked={selectedIds.has(p.id)}
+                      onCheckedChange={(checked) => togglePermission(p.id, checked === true)}
+                    />
+                  </TableCell>
                   <TableCell className="font-medium">{p.teacher_name}</TableCell>
                   <TableCell className="text-muted-foreground">{p.teacher_role || "教师"}</TableCell>
                   <TableCell className="text-muted-foreground">{p.grade_name || "全部"}</TableCell>
                   <TableCell className="text-muted-foreground">{p.subject || "不限"}</TableCell>
-                  <TableCell className="text-muted-foreground">{p.class_id != null ? p.class_id : "不限"}</TableCell>
-                  <TableCell className="max-w-[140px] truncate text-muted-foreground" title={p.block_id ?? undefined}>{p.block_id || "不限"}</TableCell>
+                  <TableCell className="text-muted-foreground">
+                    {p.class_name
+                      ? `${p.class_grade_name ? `${p.class_grade_name} · ` : ""}${p.class_name}`
+                      : p.class_id != null ? `已删除班级 #${p.class_id}` : "不限"}
+                  </TableCell>
+                  <TableCell className="max-w-[180px] truncate text-muted-foreground" title={p.block_title ?? undefined}>
+                    {p.block_title || (p.block_id ? `已删除题块 ${p.block_id}` : "不限")}
+                  </TableCell>
                   <TableCell className="text-center">
                     {p.can_view_scores ? <Check size={14} className="mx-auto text-foreground" /> : <X size={14} className="mx-auto text-muted-foreground" />}
                   </TableCell>
@@ -341,6 +456,7 @@ export function PermissionManager({ onBack }: Props) {
             </TableBody>
           </Table>
         </TableWrap>
+        </>
       )}
     </div>
   );

@@ -33,7 +33,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { rm, unlink } from "node:fs/promises";
 import crypto from "node:crypto";
 import { dualAuth } from "../middleware/scanner-auth";
-import { hasViewPermission } from "../../apps/answer-card/server/middleware";
+import { hasViewPermission, requireWholeExamGradingAccessForExam } from "../../apps/answer-card/server/middleware";
 import { requireScannerExamScope, requireScannerRecordScope, enforceScannerCardScope, parseOptionalPositiveExamId } from "../middleware/scanner-scope";
 import { resolveScannerExam } from "../services/scannerExam";
 import { getMysqlDb } from "../db";
@@ -804,8 +804,21 @@ router.post("/sessions/:sessionId/regrade", async (req, res, next) => {
     if (!card || gradingVersion(card) !== version) { res.status(409).json({ message: "判分规则已更新，请同步后重判" }); return; }
     const expected = parseOptionalPositiveExamId(req.body.examId);
     if (!expected.ok) { res.status(400).json({ message: expected.message }); return; }
-    if (expected.examId !== null && (await resolveScannerExam(cardId, sessionId, db)).exam?.id !== expected.examId) {
+    const resolved = await resolveScannerExam(cardId, sessionId, db);
+    if (expected.examId !== null && resolved.exam?.id !== expected.examId) {
       res.status(409).json({ message: "原卷与所选考试不匹配，请核对上传记录" }); return;
+    }
+    // 机器凭据沿用扫描端上传权限；教师 JWT 重判会改写整卷正式成绩，必须再通过
+    // 与 Web 改分相同的整卷写授权门，不能仅凭“晨测对所有教师可见”放行。
+    if (req.user) {
+      if (!resolved.exam) {
+        res.status(409).json({ message: "无法确定原卷所属考试，不能重判" }); return;
+      }
+      let allowed = false;
+      await requireWholeExamGradingAccessForExam(
+        req, res, () => { allowed = true; }, Number(resolved.exam.id),
+      );
+      if (!allowed) return;
     }
     const receipts = await db.all<{ group_id: string; pages_json: string }>(
       "SELECT group_id, pages_json FROM scanner_submissions WHERE session_id=? AND student_number=? AND state='saved'",

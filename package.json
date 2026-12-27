@@ -104,6 +104,7 @@
     "verify:core-logic": "tsx scripts/verify-core-logic.ts",
     "verify:review-submit": "tsx scripts/verify-review-submit.ts",
     "verify:score-editing": "tsx scripts/verify-score-editing.ts",
+    "verify:score-table-sort": "tsx scripts/score-table-sort-smoke.ts",
     "verify:score-fix-ui": "tsx scripts/score-fix-ui-smoke.ts",
     "migrate:mariadb": "tsx scripts/migrate-to-mariadb.ts",
     "migrate:mariadb:dry": "tsx scripts/migrate-to-mariadb.ts --dry-run",
