@@ -12,7 +12,8 @@ import {
   omitPreviewDiscardedGroups, type PostprocessGroup,
 } from "../../../../shared/scanPostprocess";
 import type { ScanBatchResponse, ScanBatchResult } from "../../../../shared/scanPages";
-import type { AnswerCard, SubjectiveQuestionNumber } from "../../../../shared/types";
+import { normalizeObjectiveAnswerKey, normalizeObjectiveQuestions, objectiveQuestionDefinitions } from "../../../../shared/grading";
+import type { AnswerCard, ObjectiveBlock, SubjectiveQuestionNumber } from "../../../../shared/types";
 import { localChannel, loadSessionMeta, PostprocessHttpError, queueGroupUpload, type PostprocessChannel, type SessionMeta } from "./scanner-postprocess/postprocessChannel";
 import { PostprocessResultsView } from "./scanner-postprocess/PostprocessResultsView";
 import { PostprocessCorrectionView } from "./scanner-postprocess/PostprocessCorrectionView";
@@ -106,6 +107,10 @@ export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examS
   const [queueCurrent, setQueueCurrent] = useState<{ sessionId: string; groupId: string; itemId?: string } | null>(null);
   const [loading, setLoading] = useState(true);
   const [savingAll, setSavingAll] = useState(false);
+  // 本机标准答案编辑：保存到本机答题卡后，教师在结果页全选「按最新答案重判」即按新答案刷新本机预览/正式分。
+  const [answersOpen, setAnswersOpen] = useState(false);
+  const [answerDraft, setAnswerDraft] = useState<Record<number, string[]>>({});
+  const [savingAnswers, setSavingAnswers] = useState(false);
   const [queueRevision, setQueueRevision] = useState(0);
   const [error, setError] = useState("");
   /** 仍在扫描 / 识别、读不到结果的会话：崩溃重载后会走到这里，等它收尾而不是报加载失败。 */
@@ -128,7 +133,12 @@ export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examS
   const deletingGroups = useRef(new Set<string>());
   /** 本页已由用户强制取消上传的组：即使删除请求失败触发二次 reload，也不再自动重新入队。 */
   const suppressedAutoUpload = useRef(new Set<string>());
-  useEffect(() => { suppressedAutoUpload.current.clear(); }, [cardId]);
+  useEffect(() => {
+    suppressedAutoUpload.current.clear();
+    setAnswersOpen(false);
+    setAnswerDraft({});
+    answersSnapshotRef.current = null;
+  }, [cardId]);
   const reloadRevision = useRef(0);
   /** 崩溃重载后只恢复一次上次停留的组，避免用户返回结果页又被弹回去。 */
   const resumeAppliedRef = useRef(false);
@@ -709,6 +719,103 @@ export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examS
     onContinueScan?.();
   }
 
+  const localObjectiveBlocks = useMemo(
+    () => (localCard?.bodyBlocks ?? []).filter((block): block is ObjectiveBlock => block.type === "objective"),
+    [localCard],
+  );
+  const answerRows = useMemo(
+    () => localObjectiveBlocks.flatMap((block) => objectiveQuestionDefinitions(block).map((definition) => ({ blockId: block.id, ...definition }))),
+    [localObjectiveBlocks],
+  );
+
+  // 打开编辑器时的卡结构快照：保存前与最新卡比对，结构或答案被并发修改时拒绝把旧草稿套上去。
+  const answersSnapshotRef = useRef<{ fingerprint: string; signature: string; answeredQuestions: Set<number> } | null>(null);
+  function answerStructureSignature(source: AnswerCard): string {
+    const rows = source.bodyBlocks
+      .filter((block): block is ObjectiveBlock => block.type === "objective")
+      .flatMap((block) => objectiveQuestionDefinitions(block).map((definition) => ({
+        questionNumber: definition.questionNumber, optionCount: definition.optionCount, mode: definition.mode,
+      })))
+      .sort((a, b) => a.questionNumber - b.questionNumber);
+    return JSON.stringify(rows);
+  }
+
+  function openAnswersEditor() {
+    if (!localCard) return;
+    const draft: Record<number, string[]> = {};
+    const answeredQuestions = new Set<number>();
+    for (const block of localCard.bodyBlocks) {
+      if (block.type !== "objective") continue;
+      for (const [questionNumber, options] of Object.entries(normalizeObjectiveAnswerKey(block))) {
+        const num = Number(questionNumber);
+        draft[num] = [...options];
+        if (options.length > 0) answeredQuestions.add(num);
+      }
+    }
+    answersSnapshotRef.current = {
+      fingerprint: cardFingerprint(localCard),
+      signature: answerStructureSignature(localCard),
+      answeredQuestions,
+    };
+    setAnswerDraft(draft);
+    setAnswersOpen(true);
+  }
+
+  function toggleAnswerOption(questionNumber: number, option: string, mode: string) {
+    setAnswerDraft((prev) => {
+      const current = prev[questionNumber] ?? [];
+      if (mode === "single") return { ...prev, [questionNumber]: [option] };
+      const next = current.includes(option) ? current.filter((item) => item !== option) : [...current, option].sort();
+      return { ...prev, [questionNumber]: next };
+    });
+  }
+
+  async function saveLocalAnswers() {
+    if (!localCard || savingAnswers) return;
+    // 只拦截「原本有答案却被清空」的题；原本未设答案的题允许保持未设，避免改一题被其余空题卡死。
+    const previouslyAnswered = answersSnapshotRef.current?.answeredQuestions;
+    const cleared = answerRows.find((row) => previouslyAnswered?.has(row.questionNumber) && !(answerDraft[row.questionNumber]?.length));
+    if (cleared) {
+      notify.error(`第 ${cleared.questionNumber} 题原有答案已被清空，请至少保留一个选项（清空答案请回制卡器处理）`);
+      return;
+    }
+    setSavingAnswers(true);
+    try {
+      // 以服务端当前本机卡为准取 revision 再写，避免用页面打开时的旧副本覆盖并发修改。
+      const freshResponse = await authFetch(`/api/cards/${encodeURIComponent(cardId)}`);
+      if (!freshResponse.ok) throw new Error("读取本机答题卡失败，请重试");
+      const fresh = await freshResponse.json() as AnswerCard;
+      // 打开期间卡结构或既有答案被并发改过（另一窗口/同步导入/页面 reload 换卡）时，
+      // 旧草稿按题号套写会把答案写错题或漏掉新题：直接中止，请重新打开编辑器。
+      const snapshot = answersSnapshotRef.current;
+      if (!snapshot || snapshot.signature !== answerStructureSignature(fresh) || snapshot.fingerprint !== cardFingerprint(fresh)) {
+        throw new Error("答题卡已变化（题号结构或既有答案与打开编辑器时不一致），已停止保存，请重新打开标准答案编辑");
+      }
+      const updated: AnswerCard = JSON.parse(JSON.stringify(fresh));
+      for (const block of updated.bodyBlocks) {
+        if (block.type !== "objective") continue;
+        const questions = normalizeObjectiveQuestions(block);
+        for (const question of questions) question.answerKey = [...(answerDraft[question.questionNumber] ?? [])];
+        block.questions = questions;
+        block.answerKey = normalizeObjectiveAnswerKey(block);
+      }
+      const saveResponse = await authFetch(`/api/cards/${encodeURIComponent(cardId)}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(updated),
+      });
+      const savedBody = await saveResponse.json().catch(() => null);
+      if (!saveResponse.ok) throw new Error(savedBody?.message || "保存标准答案失败");
+      setAnswersOpen(false);
+      await reload();
+      notify.success("标准答案已保存到本机答题卡。本机批次请在结果页全选后点「按最新答案重判」刷新；已上传服务器的正式成绩仍以服务器答案为准，请在网页端成绩修改中改答案后拉取重判。");
+    } catch (error) {
+      notify.error(error instanceof Error ? error.message : "保存标准答案失败");
+    } finally {
+      setSavingAnswers(false);
+    }
+  }
+
   if (sessions.length === 0) return (
     <main className="flex h-[100dvh] flex-col bg-background">
       <header className="flex h-page-header shrink-0 items-center gap-3 border-b border-border-subtle bg-card px-5">
@@ -776,6 +883,17 @@ export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examS
             { value: "queue", label: <span className="flex items-center gap-1.5">异常处理{queue.length > 0 && <Badge tone="danger" className="h-[18px] px-1.5 text-[10.5px] tabular-nums">{queue.length}</Badge>}</span> },
           ]}
         />
+        {localCard && (
+          <Button
+            variant="outline"
+            size="sm"
+            aria-expanded={answersOpen}
+            onClick={() => { if (answersOpen) setAnswersOpen(false); else openAnswersEditor(); }}
+            disabled={savingAnswers}
+          >
+            {answersOpen ? "收起标准答案" : "修改标准答案"}
+          </Button>
+        )}
         {onContinueScan && (
           <Button variant="primary" size="sm" icon={<Play size={15} />} onClick={continueScan}>
             继续扫描
@@ -798,6 +916,42 @@ export function ScannerPostprocessPage({ cardId, cardTitle, examId = null, examS
             </div>
           ))}
         </div>
+      )}
+      {answersOpen && localCard && (
+        <section aria-label="修改标准答案" className="flex max-h-[48dvh] shrink-0 flex-col gap-2 overflow-y-auto border-b border-border-subtle bg-card px-5 py-3">
+          <p className="m-0 text-xs text-muted-foreground">
+            修改本机答题卡的标准答案并保存后，在结果页全选点「按最新答案重判」即可按新答案刷新本机批次。已上传到远端服务器的正式成绩以服务器答案为准，请在网页端「成绩修改」中修改答案，再回扫描端拉取服务端最新答案后重判；待上传卷上传时服务器同样按服务器答案判分。
+          </p>
+          {answerRows.length === 0 && <p className="m-0 text-sm text-muted-foreground">该答题卡没有客观题，无需修改标准答案。</p>}
+          {answerRows.map((row) => (
+            <div key={`${row.blockId}-${row.questionNumber}`} className="flex flex-wrap items-center gap-2">
+              <span className="min-w-24 text-sm text-foreground">第 {row.questionNumber} 题{row.mode === "multiple" ? "（多选）" : row.mode === "indefinite" ? "（不定项）" : ""}</span>
+              {"ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(0, row.optionCount).split("").map((option) => {
+                const selected = (answerDraft[row.questionNumber] ?? []).includes(option);
+                return (
+                  <Button
+                    key={option}
+                    variant={selected ? "primary" : "outline"}
+                    size="sm"
+                    aria-pressed={selected}
+                    aria-label={`第 ${row.questionNumber} 题答案 ${option}`}
+                    onClick={() => toggleAnswerOption(row.questionNumber, option, row.mode)}
+                    disabled={savingAnswers}
+                  >
+                    {option}
+                  </Button>
+                );
+              })}
+              <span className="text-xs tabular-nums text-muted-foreground">当前：{(answerDraft[row.questionNumber] ?? []).join(" ") || "未选"}</span>
+            </div>
+          ))}
+          <div className="flex items-center gap-2">
+            <Button variant="primary" size="sm" onClick={() => void saveLocalAnswers()} disabled={savingAnswers || answerRows.length === 0} loading={savingAnswers}>
+              保存本机标准答案
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => setAnswersOpen(false)} disabled={savingAnswers}>取消</Button>
+          </div>
+        </section>
       )}
       {view === "results" && (
         <PostprocessResultsView

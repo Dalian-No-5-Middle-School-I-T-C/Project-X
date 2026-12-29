@@ -17,7 +17,8 @@ import { databaseTimestamp } from "../db/timestamp";
  */
 import { getMysqlDb } from "../db";
 import type { DbAdapter } from "../db";
-import { createReviewHistoryCheck, type PoolReviewHistory } from "./reviewClaimHistory";
+import { createReviewHistoryCheck, parseBreakdownHistory, type PoolReviewHistory } from "./reviewClaimHistory";
+import { getBlockConfig } from "./BlockGradingConfigService";
 import { listReviewBlockCrops } from "./AnswerBlockCropService";
 import { examClassPredicate } from "./examClassMemberships";
 import { getAssignmentsByBlock } from "./ReviewAssignmentService";
@@ -266,6 +267,8 @@ export async function getPoolSummary(
     blockId
   ) as Array<{ id: string; status: string | null; claimed_by: number | null; score_breakdown: string | null }>;
   const essays = await loadEssayReviews(db, examId, blockId);
+  // 已指定仲裁人的争议卷不经领卷池（只能走仲裁），在池计数中与实际可领量对齐。
+  const blockConfig = await getBlockConfig(examId, blockId, "answer", 0, db);
 
   let totalCount = 0;
   let inPoolCount = 0;
@@ -284,7 +287,14 @@ export async function getPoolSummary(
       reviewedCount += count;
     } else if (status === "disputed") {
       disputedCount += count;
-      if (available) inPoolCount += count;
+      if (
+        available
+        && blockConfig.arbitratorId == null
+        && Number(blockConfig.autoReassignNoArb) === 1
+        && parseBreakdownHistory(row.score_breakdown).length < blockConfig.reviewMode + 2
+      ) {
+        inPoolCount += count;
+      }
     } else if (status === "pending") {
       pendingCount += count;
       if (available) inPoolCount += count;
@@ -397,6 +407,22 @@ export async function claimNextPaper(
   const assignedIds = await getAssignedStudentIdSet(examId, blockId, teacherId, db);
   const cropId = await db.transaction(async (tx) => withClaimReservation(tx, teacherId, privileged, async () => {
     // 安全 R15 + PR #312 CR9：持有量在领取临界区内结算，「先查后写」分离时并发能突破配额
+    // 先锁考试行，再在 MariaDB 下锁定读 block_grading_config，与提交事务同一锁顺序
+    // （exams -> block_grading_config -> answer_block_crops），避免 InnoDB 快照读读到旧仲裁配置。
+    await tx.run("UPDATE exams SET id=id WHERE id=?", examId);
+    let lockedConfig: Awaited<ReturnType<typeof getBlockConfig>> | undefined;
+    if (tx.dialect === "mariadb") {
+      const arbLock = await tx.get<{ arbitrator_id: number | null; auto_reassign_no_arb: number | null; review_mode: number | null }>(
+        "SELECT arbitrator_id, auto_reassign_no_arb, review_mode FROM block_grading_config WHERE exam_id=? AND block_id=? FOR UPDATE",
+        examId, blockId);
+      const baseConfig = await getBlockConfig(examId, blockId, "answer", 0, tx);
+      lockedConfig = arbLock ? {
+        ...baseConfig,
+        arbitratorId: arbLock.arbitrator_id ?? null,
+        autoReassignNoArb: arbLock.auto_reassign_no_arb ?? baseConfig.autoReassignNoArb,
+        reviewMode: (arbLock.review_mode ?? baseConfig.reviewMode) as typeof baseConfig.reviewMode,
+      } : { ...baseConfig, arbitratorId: null };
+    }
     await lockEssayReview(tx, examId, blockId);
     await assertHeldQuota(examId, blockId, teacherId, tx, privileged);
     const classFilter = options.classId
@@ -430,7 +456,7 @@ export async function claimNextPaper(
     let candidate;
     let unavailable: string | undefined;
     const essays = await loadEssayReviews(tx, examId, blockId);
-    const mayClaimAgain = createReviewHistoryCheck(examId, blockId, teacherId, tx);
+    const mayClaimAgain = createReviewHistoryCheck(examId, blockId, teacherId, tx, lockedConfig);
     for (const item of candidates) {
       const essay = essays.get(item.id);
       if (essay && essay.unit.id !== item.id) continue;
@@ -469,6 +495,20 @@ export async function claimSpecificPaper(
   const privileged = options.privileged === true;
   await db.transaction(async (tx) => withClaimReservation(tx, teacherId, privileged, async () => {
     // 安全 R15：持有量上限 + 逐生分配范围（指定 crop 时越权要显式拒绝，而非静默领到别人的卷子）
+    await tx.run("UPDATE exams SET id=id WHERE id=?", examId);
+    let lockedConfig: Awaited<ReturnType<typeof getBlockConfig>> | undefined;
+    if (tx.dialect === "mariadb") {
+      const arbLock = await tx.get<{ arbitrator_id: number | null; auto_reassign_no_arb: number | null; review_mode: number | null }>(
+        "SELECT arbitrator_id, auto_reassign_no_arb, review_mode FROM block_grading_config WHERE exam_id=? AND block_id=? FOR UPDATE",
+        examId, blockId);
+      const baseConfig = await getBlockConfig(examId, blockId, "answer", 0, tx);
+      lockedConfig = arbLock ? {
+        ...baseConfig,
+        arbitratorId: arbLock.arbitrator_id ?? null,
+        autoReassignNoArb: arbLock.auto_reassign_no_arb ?? baseConfig.autoReassignNoArb,
+        reviewMode: (arbLock.review_mode ?? baseConfig.reviewMode) as typeof baseConfig.reviewMode,
+      } : { ...baseConfig, arbitratorId: null };
+    }
     await lockEssayReview(tx, examId, blockId);
     await assertHeldQuota(examId, blockId, teacherId, tx, privileged);
     const assignedIds = await getAssignedStudentIdSet(examId, blockId, teacherId, tx);
@@ -496,9 +536,9 @@ export async function claimSpecificPaper(
       if (issue) throw new ReviewPoolError(issue);
     }
     // 已评过的人不能再领（含自己首评后的复核轮次），复核由题块内的其他人承接
-    const mayClaimAgain = createReviewHistoryCheck(examId, blockId, teacherId, tx);
+    const mayClaimAgain = createReviewHistoryCheck(examId, blockId, teacherId, tx, lockedConfig);
     if (existing && !await mayClaimAgain(existing)) {
-      throw new ReviewPoolError("您已批阅过该试卷，不能重复领取");
+      throw new ReviewPoolError("您已批阅过该试卷，或该卷已进入争议/仲裁程序，不能重复领取");
     }
     // PR #312 CR1：待复核卷子跨切片可领，范围判定与自动领取共用同一谓词，两条路径不会走出两套规则
     if (existing && !isClaimableForAssignedSet(

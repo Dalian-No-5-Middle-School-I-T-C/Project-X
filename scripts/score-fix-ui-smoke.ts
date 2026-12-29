@@ -53,6 +53,8 @@ const hits = [
 const delayed = new Map<number, Promise<void>>();
 const batchRequests: Array<{ studentIds: number[]; scores: unknown[] }> = [];
 let batchWarning: string | undefined;
+let individualWarning: string | undefined;
+let answersWarning: string | undefined;
 
 function studentPayload(id: number) {
   const hit = hits.find((item) => item.id === id)!;
@@ -104,10 +106,23 @@ install("fetch", async (input: unknown, init?: RequestInit) => {
     answerRequests.push(request);
     if (request.previewOnly) return jsonResponse({ affected: [{ id: 1, name: "甲" }, { id: 2, name: "乙" }], revision });
     revision++;
-    return jsonResponse({ ok: true, updatedCount: 4 });
+    return jsonResponse({
+      ok: true, updatedCount: 4,
+      // 只发数组形态（不发拼接字符串），钉住客户端数组组装路径。
+      ...(answersWarning ? { warnings: { assignedScoreErrors: [
+        { examId: 1, error: "赋分公式缺少必要变量" },
+        { examId: 2, error: "分组总分更新失败" },
+      ] } } : {}),
+    });
   }
   if (url.includes("/students/search")) return jsonResponse(hits);
   const scoreMatch = url.match(/\/api\/exams\/\d+\/student\/(\d+)\/scores$/);
+  if (scoreMatch && method === "PUT") {
+    return jsonResponse({
+      ok: true, updatedCount: 1,
+      ...(individualWarning ? { warnings: { assignedScoreError: individualWarning } } : {}),
+    });
+  }
   if (scoreMatch && method === "GET") {
     const id = Number(scoreMatch[1]);
     const wait = delayed.get(id);
@@ -372,6 +387,38 @@ try {
   const selectedDetail = document.body.textContent ?? "";
   ok(selectedDetail.includes("学生乙") && selectedDetail.includes("S002"),
     "较早发出的学生甲明细晚到时不会覆盖已选择的学生乙");
+
+  // ── 5. 个别改分与修改答案的赋分失败警告（与批量同口径，不再静默报成功） ──
+  console.log("\n── 赋分失败警告透传");
+  individualWarning = "赋分公式缺少必要变量";
+  questionState.set(1, { score: 5, maxScore: 5 });
+  await mount("score");
+  await searchStudents("搜索学生");
+  await act(async () => { buttonByText("学生甲").click(); });
+  await settle(40);
+  await chooseOption(document.querySelector('[aria-label="第 1 题得分"]')!, "3");
+  await act(async () => { buttonByText("保存修改").click(); });
+  await settle(40);
+  const individualText = document.body.textContent ?? "";
+  ok(individualText.includes("原始分已保存") && individualText.includes("赋分公式缺少必要变量"),
+    "个别改分赋分重算失败时显示降级警告而非单纯成功");
+  ok(individualText.includes("重新计算赋分"), "个别改分警告说明需重新计算赋分");
+  individualWarning = undefined;
+
+  answersWarning = "考试 #1: 赋分公式缺少必要变量；考试 #2: 分组总分更新失败";
+  await mount();
+  dom.window.confirm = () => true;
+  await act(async () => { buttonByText("修改答案").click(); });
+  await settle();
+  await act(async () => { buttonByText("C").click(); });
+  await act(async () => { buttonByText("保存并重算").click(); });
+  await settle(40);
+  const answersText = document.body.textContent ?? "";
+  ok(answersText.includes("答案已保存") && answersText.includes("赋分重算失败"),
+    "修改答案赋分重算失败时显示降级警告而非单纯成功");
+  ok(answersText.includes("考试 #1") && answersText.includes("考试 #2"),
+    "多场考试共用卡片时警告逐场列明失败考试");
+  answersWarning = undefined;
 } finally {
   if (root) act(() => root!.unmount());
   if (host) host.remove();

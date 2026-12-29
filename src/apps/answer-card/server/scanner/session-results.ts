@@ -176,7 +176,9 @@ export async function collectSessionResults(
   card: AnswerCard,
   records: ScanRecordWithResult[],
   cached: SavedSessionGrade[],
-  save?: (result: CombinedStudentResult) => Promise<void | boolean>,
+  // 保存回调可返回按最新规则重算的结果（可附锁内重读的卡 sourceCard），
+  // 响应总分与逐页 grading 以实际落分口径为准，不再按锁外旧卡展示。
+  save?: (result: CombinedStudentResult) => Promise<void | boolean | (CombinedStudentResult & { sourceCard?: AnswerCard })>,
 ): Promise<ScanBatchResponse> {
   const { pageCount, groups } = groupSessionPages(card, records);
   const response: ScanBatchResponse = { results: [], failures: [] };
@@ -214,13 +216,19 @@ export async function collectSessionResults(
         combined = { ...combined, ...prior.scores };
         saved = true;
       }
+      let gradingCard = card;
       if (save && !saved) {
         stage = "saving";
-        saved = (await save(combined)) !== false;
+        const savedResult = await save(combined);
+        saved = savedResult !== false;
+        if (savedResult && typeof savedResult === "object") {
+          gradingCard = savedResult.sourceCard ?? card;
+          combined = savedResult;
+        }
       }
       response.results.push({
         groupId, studentId, pages: pages.map((page, index) => ({ ...combined.pages[index], ...page,
-          grading: pageGradingRow(gradeCombinedRecognition(card, page.recordId, {
+          grading: pageGradingRow(gradeCombinedRecognition(gradingCard, page.recordId, {
             status: "ok", studentId: { status: "ok", value: studentId },
             questions: JSON.parse(rows[index].record.recognition!.objective_json ?? "[]"),
             subjectiveQuestions: JSON.parse(rows[index].record.recognition!.subjective_json ?? "[]"),

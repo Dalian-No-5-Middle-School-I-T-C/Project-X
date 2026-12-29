@@ -107,6 +107,7 @@
     "verify:score-table-sort": "tsx scripts/score-table-sort-smoke.ts",
     "verify:student-report-print": "tsx scripts/student-report-print-smoke.ts",
     "verify:score-fix-ui": "tsx scripts/score-fix-ui-smoke.ts",
+    "verify:pr386-ui": "tsx scripts/pr386-ui-regressions-smoke.ts",
     "migrate:mariadb": "tsx scripts/migrate-to-mariadb.ts",
     "migrate:mariadb:dry": "tsx scripts/migrate-to-mariadb.ts --dry-run",
     "migrate:mariadb:verify": "tsx scripts/migrate-to-mariadb.ts --verify-only --sample=10",

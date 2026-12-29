@@ -599,6 +599,80 @@ async function main(): Promise<void> {
       db.prepare("SELECT score_published FROM exams WHERE id = ?").get(rollbackExam)?.score_published === 1,
       "任一学生缺逐题成绩时整批回滚，已校验学生的送分也不落库、不撤回");
 
+    section("制卡器保存后的客观题重算闭环（POST /regrade-objective）");
+    createCard("score-regrade-obj-card");
+    const regradeExam = createExam("score-regrade-obj-card", "制卡器改分值重算", 0);
+    seedStudentScore(regradeExam, studentA.id, 10, 0);
+    seedStudentScore(regradeExam, studentB.id, 5, 0);
+    // Q1 选 A（原答案 A，5分）；Q2 人工改分 5 分（后续只重算 Q1，Q2 人工分必须完整保留）
+    seedQuestionScore({ examId: regradeExam, studentId: studentA.id, questionNumber: 1, scoreType: "objective", score: 5, maxScore: 5, selectedOptions: ["A"] });
+    seedQuestionScore({ examId: regradeExam, studentId: studentA.id, questionNumber: 2, scoreType: "objective", score: 5, maxScore: 5, selectedOptions: ["A"] });
+    seedQuestionScore({ examId: regradeExam, studentId: studentB.id, questionNumber: 1, scoreType: "objective", score: 0, maxScore: 5, selectedOptions: ["B"] });
+    seedQuestionScore({ examId: regradeExam, studentId: studentB.id, questionNumber: 2, scoreType: "objective", score: 5, maxScore: 5, selectedOptions: ["A"] });
+    db.prepare("UPDATE question_scores SET manually_modified = 1 WHERE exam_id = ? AND question_number = 2").run(regradeExam);
+    db.prepare("INSERT INTO review_assignments (exam_id, block_id, teacher_id) VALUES (?, ?, ?)")
+      .run(regradeExam, "obj-score-regrade-obj-card", blockTeacher.id);
+    // 走真实 CardRepository.updateCard（即制卡器 PUT /api/cards/:id 持久化路径）把 Q1 答案改为 B、分值改为 8
+    const cardRepo = new CardRepository();
+    const loadedCard = (await cardRepo.findById("score-regrade-obj-card"))!;
+    check(Boolean(loadedCard), "读取待修改答题卡成功");
+    const updatedCardPayload = JSON.parse(JSON.stringify(loadedCard));
+    for (const block of updatedCardPayload.bodyBlocks) {
+      if (block.type !== "objective") continue;
+      block.answerKey = { ...(block.answerKey ?? {}), "1": ["B"] };
+      if (Array.isArray(block.questions)) {
+        for (const q of block.questions) {
+          if (q.questionNumber === 1) { q.answerKey = ["B"]; q.score = 8; }
+        }
+      }
+    }
+    await cardRepo.updateCard(updatedCardPayload);
+    const reloadedCard = (await cardRepo.findById("score-regrade-obj-card"))!;
+    check(typeof reloadedCard.revision === "number" && reloadedCard.revision > (loadedCard.revision ?? 0), "制卡器持久化新答案与分值并递增 revision");
+    const regradeRev = reloadedCard.revision as number;
+
+    const beforeRegradeSnap = snapshotExam(regradeExam);
+    const regradeDenied = await api(blockTeacherToken, `/api/exams/${regradeExam}/regrade-objective`, "POST", {
+      cardId: "score-regrade-obj-card", revision: regradeRev, questionNumbers: [1], confirmedExamIds: [regradeExam],
+    });
+    check(regradeDenied.status === 403 && JSON.stringify(snapshotExam(regradeExam)) === JSON.stringify(beforeRegradeSnap),
+      "题块级教师调用 regrade-objective 返回 403 且不改成绩");
+
+    const regradeStale = await api(adminToken, `/api/exams/${regradeExam}/regrade-objective`, "POST", {
+      cardId: "score-regrade-obj-card", revision: regradeRev - 1, questionNumbers: [1], confirmedExamIds: [regradeExam],
+    });
+    check(regradeStale.status === 409 && JSON.stringify(snapshotExam(regradeExam)) === JSON.stringify(beforeRegradeSnap),
+      "答题卡 revision 过期时 regrade-objective 返回 409 拒绝");
+
+    const regradeOk = await api(adminToken, `/api/exams/${regradeExam}/regrade-objective`, "POST", {
+      cardId: "score-regrade-obj-card", revision: regradeRev, questionNumbers: [1], confirmedExamIds: [regradeExam],
+    });
+    const regradeA = db.prepare("SELECT question_number, score, max_score, manually_modified FROM question_scores WHERE exam_id = ? AND student_id = ? ORDER BY question_number")
+      .all(regradeExam, studentA.id) as any[];
+    const regradeB = db.prepare("SELECT question_number, score, max_score, manually_modified FROM question_scores WHERE exam_id = ? AND student_id = ? ORDER BY question_number")
+      .all(regradeExam, studentB.id) as any[];
+    const regradeTotals = db.prepare("SELECT student_id, total_score, `rank` FROM student_scores WHERE exam_id = ? ORDER BY student_id")
+      .all(regradeExam) as any[];
+    check(regradeOk.status === 200 && regradeOk.body.updatedCount === 2 && regradeOk.body.regradedQuestions === 1
+      && regradeA[0].score === 0 && regradeA[0].max_score === 8
+      && regradeA[1].score === 5 && regradeA[1].manually_modified === 1
+      && regradeB[0].score === 8 && regradeB[0].max_score === 8
+      && regradeB[1].score === 5 && regradeB[1].manually_modified === 1
+      && regradeTotals[0].total_score === 5 && regradeTotals[0].rank === 2
+      && regradeTotals[1].total_score === 13 && regradeTotals[1].rank === 1,
+      `制卡器保存后一键重算仅重算 Q1（B 得 8 分），Q2 人工改分完整保留且排名翻转 (${JSON.stringify({ regradeA, regradeB, regradeTotals })})`);
+
+    // 多考试共享同一张答题卡时，regrade-objective 必须显式传 confirmedExamIds，省略则 409 拒绝
+    const sharedRegradeExam2 = createExam("score-regrade-obj-card", "制卡器改分值共享考2", 0);
+    seedStudentScore(sharedRegradeExam2, studentA.id, 5, 0);
+    seedQuestionScore({ examId: sharedRegradeExam2, studentId: studentA.id, questionNumber: 1, scoreType: "objective", score: 5, maxScore: 5, selectedOptions: ["A"] });
+    const beforeSharedRegrade = snapshotExam(sharedRegradeExam2);
+    const missingConfirmed = await api(adminToken, `/api/exams/${regradeExam}/regrade-objective`, "POST", {
+      cardId: "score-regrade-obj-card", revision: regradeRev, questionNumbers: [1],
+    });
+    check(missingConfirmed.status === 409 && JSON.stringify(snapshotExam(sharedRegradeExam2)) === JSON.stringify(beforeSharedRegrade),
+      "多考试共享卡调用 regrade-objective 省略 confirmedExamIds 返回 409 且不写分");
+
     console.log(`\n${passed} passed, ${failures.length} failed`);
     if (failures.length > 0) {
       for (const failure of failures) console.error(`FAILED: ${failure}`);

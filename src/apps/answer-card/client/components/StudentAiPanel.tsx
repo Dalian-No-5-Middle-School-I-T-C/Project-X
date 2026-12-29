@@ -158,9 +158,18 @@ export function StudentAiPanel({ exams, providerId: selectedProviderId, model: s
   useEffect(() => {
     const currentStillExists = selectedExamId != null && exams.some((exam) => exam.exam_id === selectedExamId);
     if (currentStillExists) return;
-    setAnalysis(null);
+    // 列表刷新把当前考试撤下并自动切换时，在途生成必须一并失效，
+    // 否则旧场次的响应会写进新场次的报告/错误/加载状态（与显式切换同一口径）。
+    // 整体分析不依赖所选考试，不受场次切换影响。
+    if (analysisMode === "single") {
+      generateRequest.current += 1;
+      generateAbort.current?.abort();
+      setGenerating(false);
+      setError("");
+      setAnalysis(null);
+    }
     setSelectedExamId(exams[0]?.exam_id ?? null);
-  }, [exams, selectedExamId]);
+  }, [exams, selectedExamId, analysisMode]);
 
   async function generateAnalysis() {
     if (analysisMode === "single" && selectedExamId == null) {

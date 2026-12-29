@@ -7,6 +7,7 @@ import { cn } from "../lib/utils";
 import { currentStage } from "../util/gradeStage";
 import {
   Button,
+  Checkbox,
   ConfirmDialog,
   Input,
   Field,
@@ -107,7 +108,11 @@ export function ClassManagement() {
   const [grades, setGrades] = useState<GradeRecord[]>([]);
   const [classes, setClasses] = useState<ClassRecord[]>([]);
   const [selectedGradeId, setSelectedGradeId] = useState<number | null>(null);
+  const selectedGradeIdRef = useRef<number | null>(null);
+  selectedGradeIdRef.current = selectedGradeId;
   const [selectedClassId, setSelectedClassId] = useState<number | null>(null);
+  const selectedClassIdRef = useRef<number | null>(null);
+  selectedClassIdRef.current = selectedClassId;
   const [roster, setRoster] = useState<ClassStudent[]>([]);
   const [newGradeName, setNewGradeName] = useState("");
   const [newClassName, setNewClassName] = useState("");
@@ -137,6 +142,17 @@ export function ClassManagement() {
   const [moveClassId, setMoveClassId] = useState<number | null>(null);
   const [allClasses, setAllClasses] = useState<ClassRecord[]>([]);
 
+  // 花名册批量勾选与批量调班/移出（后端为原子批量接口，整批校验失败不部分执行）
+  const [selectedBatchStudentIds, setSelectedBatchStudentIds] = useState<number[]>([]);
+  const [batchMoveOpen, setBatchMoveOpen] = useState(false);
+  const [batchMoveGradeId, setBatchMoveGradeId] = useState<number | null>(null);
+  const [batchMoveClassId, setBatchMoveClassId] = useState<number | null>(null);
+  const [batchMoveError, setBatchMoveError] = useState("");
+  const [batchRemoveConfirmOpen, setBatchRemoveConfirmOpen] = useState(false);
+  useEffect(() => {
+    setSelectedBatchStudentIds((prev) => prev.filter((id) => roster.some((s) => s.student_id === id)));
+  }, [roster]);
+
   // 班级教师配置（班主任 + 分科任课教师）
   const [teachers, setTeachers] = useState<TeacherRecord[]>([]);
   const [classTeachers, setClassTeachers] = useState<ClassTeacherConfig>({ headTeacherId: null, headTeacherName: null, assignments: [] });
@@ -149,9 +165,13 @@ export function ClassManagement() {
     setSelectedGradeId((current) => (current === null && data.length > 0 ? data[0].id : current));
   }, []);
 
+  // 班级列表请求序号：与花名册加载同一守卫，旧年级响应不得把选择翻回旧值。
+  const classesRequestRef = useRef(0);
   const loadClasses = useCallback(async (gradeId: number | null) => {
+    const request = ++classesRequestRef.current;
     const url = gradeId ? `/api/classes?gradeId=${gradeId}` : "/api/classes";
     const data = await fetchJson<ClassRecord[]>(url);
+    if (request !== classesRequestRef.current) return;
     setClasses(data);
     setSelectedClassId((current) => {
       if (data.length === 0) return null;
@@ -161,8 +181,12 @@ export function ClassManagement() {
     if (data.length === 0) setRoster([]);
   }, []);
 
+  // 花名册请求序号：快速切换班级时只有最后一次请求能写状态，旧响应不得覆盖新班级名册。
+  const rosterRequestRef = useRef(0);
   const loadRoster = useCallback(async (classId: number) => {
+    const request = ++rosterRequestRef.current;
     const data = await fetchJson<ClassStudent[]>(`/api/classes/${classId}/students`);
+    if (request !== rosterRequestRef.current) return;
     setRoster(data);
   }, []);
 
@@ -221,6 +245,8 @@ export function ClassManagement() {
   }, [selectedGradeId, loadClasses]);
 
   useEffect(() => {
+    // 切班同步清空批量勾选，不等新花名册返回，避免首帧沿用旧班勾选计数。
+    setSelectedBatchStudentIds([]);
     if (selectedClassId === null) return;
     void (async () => {
       try {
@@ -458,14 +484,18 @@ export function ClassManagement() {
     }
   }
 
+  const [moveClassesError, setMoveClassesError] = useState("");
+
   async function openMoveDialog(student: ClassStudent) {
     setMoveTarget(student);
     setMoveGradeId(selectedGradeId);
     setMoveClassId(null);
+    setMoveClassesError("");
     try {
       setAllClasses(await fetchJson<ClassRecord[]>("/api/classes"));
     } catch {
       setAllClasses(classes);
+      setMoveClassesError("班级列表加载失败，已回退到当前年级班级；切换年级后如无班级，请关闭弹窗重试");
     }
   }
 
@@ -484,6 +514,78 @@ export function ClassManagement() {
       setMoveTarget(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "迁移失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function openBatchMoveDialog() {
+    setBatchMoveGradeId(selectedGradeId);
+    setBatchMoveClassId(null);
+    setBatchMoveError("");
+    setBatchMoveOpen(true);
+    try {
+      setAllClasses(await fetchJson<ClassRecord[]>("/api/classes"));
+    } catch {
+      setAllClasses(classes);
+      setBatchMoveError("班级列表加载失败，已回退到当前年级班级；切换年级后如无班级，请关闭弹窗重试");
+    }
+  }
+
+  async function confirmBatchMove() {
+    if (!selectedClassId || !batchMoveClassId || selectedBatchStudentIds.length === 0) return;
+    const sourceClassId = selectedClassId;
+    const gradeAtStart = selectedGradeId;
+    setBusy(true);
+    setError("");
+    setBatchMoveError("");
+    try {
+      await fetchJson(`/api/users/classes/${sourceClassId}/students/batch-move`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ targetClassId: batchMoveClassId, studentIds: selectedBatchStudentIds })
+      });
+    } catch (err) {
+      // 迁移失败原因写在弹窗内部：页面级错误在模态框打开时不可见。
+      setBatchMoveError(err instanceof Error ? err.message : "批量迁移失败");
+      setBusy(false);
+      return;
+    }
+    setBatchMoveOpen(false);
+    try {
+      if (selectedClassIdRef.current === sourceClassId) {
+        setSelectedBatchStudentIds([]);
+        await loadRoster(sourceClassId);
+      }
+      if (gradeAtStart != null && selectedGradeIdRef.current === gradeAtStart) await loadClasses(gradeAtStart);
+    } catch (err) {
+      // 迁移已落库且弹窗已关闭：刷新失败必须展示在页面级错误区，不能写入已关闭的弹窗而静默丢失。
+      setError(`批量迁移已完成，但列表刷新失败：${err instanceof Error ? err.message : "请手动刷新页面"}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function confirmBatchRemove() {
+    if (!selectedClassId || selectedBatchStudentIds.length === 0) return;
+    const sourceClassId = selectedClassId;
+    const gradeAtStart = selectedGradeId;
+    setBusy(true);
+    setError("");
+    try {
+      await fetchJson(`/api/users/classes/${sourceClassId}/students/batch-remove`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ studentIds: selectedBatchStudentIds })
+      });
+      // 请求期间已切班时不回写旧班名册、不清空新班勾选（名册序号守卫之外再加班级一致性校验）。
+      if (selectedClassIdRef.current === sourceClassId) {
+        setSelectedBatchStudentIds([]);
+        await loadRoster(sourceClassId);
+      }
+      if (gradeAtStart != null && selectedGradeIdRef.current === gradeAtStart) await loadClasses(gradeAtStart);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "批量移出失败");
     } finally {
       setBusy(false);
     }
@@ -859,12 +961,40 @@ export function ClassManagement() {
                   <Plus size={14} />
                 </Button>
               </div>
+              {roster.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <Checkbox
+                    checked={selectedBatchStudentIds.length === roster.length ? true : selectedBatchStudentIds.length > 0 ? "indeterminate" : false}
+                    onCheckedChange={(checked) => setSelectedBatchStudentIds(checked === true ? roster.map((s) => s.student_id) : [])}
+                    disabled={busy}
+                    aria-label="全选花名册学生"
+                  />
+                  <span className="text-xs text-muted-foreground">已选 {selectedBatchStudentIds.length} 人</span>
+                  <Button variant="outline" size="sm" onClick={() => void openBatchMoveDialog()} disabled={busy || selectedBatchStudentIds.length === 0}>
+                    <ArrowRightLeft size={14} /> 批量调班
+                  </Button>
+                  <Button variant="outline" size="sm" onClick={() => setBatchRemoveConfirmOpen(true)} disabled={busy || selectedBatchStudentIds.length === 0}>
+                    <UserMinus size={14} /> 批量移出
+                  </Button>
+                </div>
+              )}
               <div className="flex flex-col gap-1">
                 {roster.map((s) => (
                   <div key={s.student_id} className="flex items-center justify-between gap-2 rounded-md border border-border-subtle px-3 py-2">
-                    <div className="min-w-0">
-                      <div className="text-sm text-foreground">{s.name}</div>
-                      <small className="text-xs text-muted-foreground">{s.student_number ?? s.username}</small>
+                    <div className="flex min-w-0 items-center gap-2">
+                      <Checkbox
+                        checked={selectedBatchStudentIds.includes(s.student_id)}
+                        onCheckedChange={(checked) => setSelectedBatchStudentIds((prev) =>
+                          checked === true
+                            ? (prev.includes(s.student_id) ? prev : [...prev, s.student_id])
+                            : prev.filter((id) => id !== s.student_id))}
+                        disabled={busy}
+                        aria-label={`选择 ${s.name}`}
+                      />
+                      <div className="min-w-0">
+                        <div className="text-sm text-foreground">{s.name}</div>
+                        <small className="text-xs text-muted-foreground">{s.student_number ?? s.username}</small>
+                      </div>
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
                       <Button variant="ghost" size="icon-sm" title="迁移到其他班级" onClick={() => void openMoveDialog(s)} disabled={busy}>
@@ -1039,6 +1169,7 @@ export function ClassManagement() {
             <DialogTitle>迁移学生</DialogTitle>
           </DialogHeader>
           <DialogBody className="flex flex-col gap-3">
+            {moveClassesError && <p role="alert" className="m-0 text-sm text-destructive-fg">{moveClassesError}</p>}
             <p className="text-sm text-muted-foreground">
               将 {moveTarget?.name}（{moveTarget?.student_number ?? moveTarget?.username}）迁移到：
             </p>
@@ -1086,6 +1217,78 @@ export function ClassManagement() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* ── 批量调班弹窗 ────────────────────────────────── */}
+      <Dialog
+        open={batchMoveOpen}
+        onOpenChange={(open) => { if (!open && !busy) setBatchMoveOpen(false); }}
+      >
+        <DialogContent size="sm">
+          <DialogHeader>
+            <DialogTitle>批量调班</DialogTitle>
+          </DialogHeader>
+          <DialogBody className="flex flex-col gap-3">
+            {batchMoveError && <p role="alert" className="m-0 text-sm text-destructive-fg">{batchMoveError}</p>}
+            <p className="text-sm text-muted-foreground">
+              将已选 {selectedBatchStudentIds.length} 名学生迁移到：
+            </p>
+            <p className="text-sm text-muted-foreground">
+              迁移后，其历次考试的班级归属和统计按新班级计算，考号不变。任一学生不属于当前班级时整批拒绝，不会部分迁移。
+            </p>
+            <Field label="年级">
+              <Select
+                value={batchMoveGradeId != null ? String(batchMoveGradeId) : NONE}
+                onValueChange={(v) => { setBatchMoveGradeId(v === NONE ? null : Number(v)); setBatchMoveClassId(null); }}
+                disabled={busy}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="选择年级" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={NONE}>选择年级</SelectItem>
+                  {grades.map((g) => <SelectItem key={g.id} value={String(g.id)}>{g.name}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </Field>
+            <Field label="班级">
+              <Select
+                value={batchMoveClassId != null ? String(batchMoveClassId) : NONE}
+                onValueChange={(v) => setBatchMoveClassId(v === NONE ? null : Number(v))}
+                disabled={busy || batchMoveGradeId == null}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="选择班级" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={NONE}>选择班级</SelectItem>
+                  {allClasses
+                    .filter((c) => c.grade_id === batchMoveGradeId && c.id !== selectedClassId)
+                    .map((c) => <SelectItem key={c.id} value={String(c.id)}>{c.name}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </Field>
+          </DialogBody>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setBatchMoveOpen(false)} disabled={busy}>取消</Button>
+            <Button variant="primary" onClick={() => void confirmBatchMove()} disabled={busy || batchMoveClassId == null || selectedBatchStudentIds.length === 0}>
+              迁移 {selectedBatchStudentIds.length} 人
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <ConfirmDialog
+        open={batchRemoveConfirmOpen}
+        onOpenChange={(open) => { if (!open) setBatchRemoveConfirmOpen(false); }}
+        title="批量移出班级"
+        description={`将已选 ${selectedBatchStudentIds.length} 名学生移出当前班级？如有剩余在读班级，其历次考试改按剩余班级统计。`}
+        confirmLabel="批量移出"
+        tone="danger"
+        onConfirm={() => {
+          setBatchRemoveConfirmOpen(false);
+          void confirmBatchRemove();
+        }}
+      />
 
       {/* ── 解除班主任关联确认（解除任课会连带摘掉按班班主任标记） ── */}
       <ConfirmDialog

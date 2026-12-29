@@ -120,24 +120,44 @@ function QuestionNumberInput({ value, onCommit, validate }: {
 }) {
   const [draft, setDraft] = useState(String(value));
   const [error, setError] = useState<string | null>(null);
+  // Escape 的取消与 Enter 提交都要抑制紧随其后的同步 blur 提交：
+  // setDraft 只是调度一次渲染，blur 会拿上一帧的 draft 提前提交。
+  const blurAction = useRef<null | "cancel" | "skip">(null);
   useEffect(() => { setDraft(String(value)); setError(null); }, [value]);
-  const commit = () => {
+  const commit = (): boolean => {
+    if (blurAction.current === "cancel") {
+      blurAction.current = null;
+      setDraft(String(value));
+      setError(null);
+      return true;
+    }
+    if (blurAction.current === "skip") {
+      blurAction.current = null;
+      return true;
+    }
     const next = Number(draft);
     const message = !/^\d+$/.test(draft.trim()) || !Number.isInteger(next) ? "请输入正整数" : validate(next);
-    if (message) { setError(message); return; }
+    if (message) { setError(message); return false; }
     setError(null);
     setDraft(String(next));
     if (next !== value) onCommit(next);
+    return true;
   };
   return (
     <div className="flex flex-col gap-1">
       <Input
         type="number" min={1} max={200} value={draft}
-        onChange={(event) => setDraft(event.target.value)}
+        onChange={(event) => { blurAction.current = null; setDraft(event.target.value); }}
+        onFocus={() => { blurAction.current = null; }}
         onBlur={commit}
         onKeyDown={(event) => {
-          if (event.key === "Enter") { event.preventDefault(); commit(); event.currentTarget.blur(); }
-          if (event.key === "Escape") { setDraft(String(value)); setError(null); event.currentTarget.blur(); }
+          if (event.key === "Enter") {
+            event.preventDefault();
+            // 校验失败时保持焦点并选中草稿，便于直接改对重提，不把非法文本留在失焦控件里。
+            if (!commit()) { event.currentTarget.focus(); event.currentTarget.select(); return; }
+            blurAction.current = "skip"; event.currentTarget.blur();
+          }
+          if (event.key === "Escape") { blurAction.current = "cancel"; setDraft(String(value)); setError(null); event.currentTarget.blur(); }
         }}
       />
       {error && <span className="text-xs text-destructive-fg" role="alert">{error}</span>}

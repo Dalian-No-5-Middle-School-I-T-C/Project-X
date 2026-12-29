@@ -7,7 +7,7 @@ export async function persistScannerResultToMainDb(
     cardId: string,
     result: CombinedStudentResult,
     requireExam = false,
-    context?: { db: DbAdapter; examId: number; rosterApproval?: boolean; actorId?: number | null; studentId?: number }
+    context?: { db: DbAdapter; examId: number; rosterApproval?: boolean; actorId?: number | null; studentId?: number; allowClosedWithExistingScore?: boolean }
   ): Promise<number> {
     if (!result.studentId || result.studentId === "未识别") { if (requireExam) throw new Error("学号未识别，成绩未入库"); return 0; }
 
@@ -41,12 +41,18 @@ export async function persistScannerResultToMainDb(
 
     // Find exams linked to this card
     // An explicit teacher admission may finish after the last expected score closed the exam.
+    // 显式重判（allowClosedWithExistingScore）只放行「该生已有正式成绩」的关场卷：
+    // 全班扫齐自动关场后、首次公布前改答案重判已有卷要能落分，新卷在关场后仍被挡。
+    const closedWithScore = context?.allowClosedWithExistingScore
+      ? " OR EXISTS (SELECT 1 FROM student_scores ss WHERE ss.exam_id=e.id AND ss.student_id=?)" : "";
     const writableStatus = context?.rosterApproval ? "" :
-      " AND (e.status != 'closed' OR e.score_published=1 OR EXISTS (SELECT 1 FROM exam_publish_events p WHERE p.exam_id=e.id))";
+      ` AND (e.status != 'closed' OR e.score_published=1 OR EXISTS (SELECT 1 FROM exam_publish_events p WHERE p.exam_id=e.id)${closedWithScore})`;
     const exams = await db.all<{ id: number }>(
       "SELECT e.id FROM exams e WHERE e.card_id = ? AND NOT EXISTS (SELECT 1 FROM exam_archives ea WHERE ea.exam_id = e.id AND ea.is_deleted = 1)" +
         writableStatus + (context ? " AND e.id = ?" : ""),
-      cardId, ...(context ? [context.examId] : [])
+      cardId,
+      ...(context?.allowClosedWithExistingScore && !context.rosterApproval ? [user.id] : []),
+      ...(context ? [context.examId] : [])
     );
     if (exams.length === 0) { if (requireExam) throw new Error("答题卡未关联可阅卷的考试，成绩未入库"); return 0; }
 

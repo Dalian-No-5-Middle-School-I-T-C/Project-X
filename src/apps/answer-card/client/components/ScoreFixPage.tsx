@@ -449,10 +449,11 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
     setSaving(true);
     setSaveState(EMPTY_SAVE_STATE);
     try {
-      await fetchJson(`/api/exams/${examId}/student/${targetStudent.student.id}/scores`, {
+      const saved = await fetchJson<{ warnings?: { assignedScoreError?: string } }>(`/api/exams/${examId}/student/${targetStudent.student.id}/scores`, {
         method: "PUT", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ scores: updates })
       });
+      const assignedScoreError = saved.warnings?.assignedScoreError?.trim();
       if (studentRequest !== studentRequestRef.current) return;
       const controller = new AbortController();
       studentAbortRef.current = controller;
@@ -465,7 +466,7 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
         if (studentRequest !== studentRequestRef.current || controller.signal.aborted) return;
         setSaveState({
           status: "error",
-          message: `成绩已保存，但界面刷新失败：${refreshError instanceof Error ? refreshError.message : "请稍后重试"}`
+          message: `成绩已保存，但界面刷新失败：${refreshError instanceof Error ? refreshError.message : "请稍后重试"}${assignedScoreError ? `；另赋分重算失败：${assignedScoreError}，相关赋分和分组总分可能仍是旧值，请联系管理员在考试管理中重新计算赋分` : ""}`
         });
         return;
       }
@@ -473,7 +474,10 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
       data.student = targetStudent.student;
       setStudent(data);
       setScoreEdits({});
-      setSaveState({ status: "success", message: "保存成功，排名与详情已刷新" });
+      setSaveState(assignedScoreError ? {
+        status: "warning",
+        message: `原始分已保存，但赋分重算失败：${assignedScoreError}。相关赋分和分组总分可能仍是旧值，请联系管理员在考试管理中重新计算赋分。`
+      } : { status: "success", message: "保存成功，排名与详情已刷新" });
     } catch (err) {
       if (studentRequest !== studentRequestRef.current) return;
       setSaveState({ status: "error", message: err instanceof Error ? err.message : "保存失败" });
@@ -532,23 +536,32 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
       });
       if (!preview.affected) { setSaveState({ status: "success", message: "答案没有变化" }); return; }
       if (preview.affected.length > 1 && !window.confirm(`以下考试共用这张卡，将一起更新答案并重算成绩，可能撤回已公布的成绩：\n${preview.affected.map(e => e.name + " (#" + e.id + ")").join("\n")}\n确认保存？`)) return;
-      const resp = await fetchJson<{ ok: boolean; updatedCount: number }>(`/api/exams/${examId}/answers`, {
+      const resp = await fetchJson<{
+        ok: boolean; updatedCount: number;
+        warnings?: { assignedScoreError?: string; assignedScoreErrors?: Array<{ examId: number; error: string }> };
+      }>(`/api/exams/${examId}/answers`, {
         method: "PUT", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ answers: changedAnswers, cardId, revision, confirmedExamIds: preview.affected.map(e => e.id) })
       });
+      const assignedScoreError = resp.warnings?.assignedScoreErrors?.length
+        ? resp.warnings.assignedScoreErrors.map(item => `考试 #${item.examId}: ${item.error}`).join("；")
+        : resp.warnings?.assignedScoreError?.trim();
       let refreshed: AnswerSnapshot;
       try {
         refreshed = await fetchJson<AnswerSnapshot>(`/api/exams/${examId}/answers`);
       } catch (refreshError) {
         setSaveState({
           status: "error",
-          message: `答案已保存并重算 ${resp.updatedCount} 名学生，但界面刷新失败：${refreshError instanceof Error ? refreshError.message : "请稍后重试"}`
+          message: `答案已保存并重算 ${resp.updatedCount} 名学生，但界面刷新失败：${refreshError instanceof Error ? refreshError.message : "请稍后重试"}${assignedScoreError ? `；另赋分重算失败：${assignedScoreError}，相关考试的赋分和分组总分可能仍是旧值，请联系管理员在考试管理中重新计算赋分` : ""}`
         });
         return;
       }
       setAnswerSnapshot(refreshed);
       setAnswerEdits({});
-      setSaveState({ status: "success", message: `答案已保存，已重算 ${resp.updatedCount} 名学生并刷新` });
+      setSaveState(assignedScoreError ? {
+        status: "warning",
+        message: `答案已保存，已重算 ${resp.updatedCount} 名学生；但赋分重算失败：${assignedScoreError}。相关考试的赋分和分组总分可能仍是旧值，请联系管理员在考试管理中重新计算赋分。`
+      } : { status: "success", message: `答案已保存，已重算 ${resp.updatedCount} 名学生并刷新` });
     } catch (err) {
       setSaveState({ status: "error", message: err instanceof Error ? err.message : "保存失败" });
     } finally {
@@ -737,7 +750,7 @@ export function ScoreFixPage({ examId, examName, initialStudent, onBack }: Props
       setSaveState({
         status: assignedScoreError ? "warning" : "success",
         message: assignedScoreError
-          ? `原始成绩已保存：${result.updatedStudents} 名学生，${result.updatedCount} 道题已更新；但赋分成绩重算失败：${assignedScoreError}。相关赋分和分组总分可能仍是旧值，请修正后重新计算赋分。`
+          ? `原始成绩已保存：${result.updatedStudents} 名学生，${result.updatedCount} 道题已更新；但赋分成绩重算失败：${assignedScoreError}。相关赋分和分组总分可能仍是旧值，请联系管理员在考试管理中重新计算赋分。`
           : `批量保存成功：${result.updatedStudents} 名学生，${result.updatedCount} 道题已更新`
       });
     } catch (err) {

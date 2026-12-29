@@ -572,8 +572,10 @@ async function persistReviewVote(params: ReviewSubmissionParams, db: DbAdapter):
 
   // P0-2: 争议检测 + 状态更新全部在事务内执行
   await db.transaction(async (tx) => {
+    // 全部题块先锁考试行：MariaDB 下普通一致性读会读到事务开始时的快照配置，
+    // 并发设置的仲裁人必须在锁后以锁定读复核（见下方 txArbitratorId）。
+    await tx.run("UPDATE exams SET id=id WHERE id=?", params.examId);
     if (targetBlock?.type === "subjective" && (targetBlock.blockKind === "essay" || targetBlock.blockKind === "fill_blank")) {
-      await tx.run("UPDATE exams SET id=id WHERE id=?", params.examId);
       const essays = await loadEssayReviews(tx, params.examId, targetBlockId, crop.student_id!);
       const unit = essays.get(params.cropId);
       const issue = unit ? essayReviewIssue(unit, params.cropId) : targetBlock.blockKind === "fill_blank" ? undefined : "作文切图归属已变更，请重新领取";
@@ -601,6 +603,14 @@ async function persistReviewVote(params: ReviewSubmissionParams, db: DbAdapter):
       || JSON.stringify(parseCropQuestionNumbers(freshCrop.question_numbers)) !== normalizedCropQuestionNumbers) {
       throw new ReviewValidationError("试卷题块归属已变更，请刷新后重试");
     }
+    // 仲裁人只存精确题块行（getBlockConfig 无精确行时恒为 null，与此处一致）：
+    // MariaDB 用 FOR UPDATE 锁定读最新已提交值并把配置行写者挡在本事务提交之后。
+    const arbitratorRow = await tx.get<{ arbitrator_id: number | null }>(
+      tx.dialect === "mariadb"
+        ? "SELECT arbitrator_id FROM block_grading_config WHERE exam_id=? AND block_id=? FOR UPDATE"
+        : "SELECT arbitrator_id FROM block_grading_config WHERE exam_id=? AND block_id=?",
+      params.examId, targetBlockId);
+    const txArbitratorId = arbitratorRow?.arbitrator_id ?? null;
     if (amendment) {
       if (!(await canGradeBlock(amendment.user, params.examId, targetBlockId, tx))) {
         throw new ReviewValidationError("权限不足：你当前不可阅此题块");
@@ -636,6 +646,15 @@ async function persistReviewVote(params: ReviewSubmissionParams, db: DbAdapter):
         throw new ReviewValidationError("已超过限时改票窗口，不能再修改此票");
       }
     } else {
+      // 争议卷必须在事务内按最新配置复核：已指定仲裁人时普通追加一票不能结束争议
+      // （仲裁走 /review-arbitration/resolve）；领卷闸门之外有人已持卷时同样在这里拦。
+      // 无仲裁人时（含关闭自动改派的人工/管理员通道）维持既有复评口径，不在此拦截；
+      // 自动改派只约束领卷资格（reviewClaimHistory）。
+      if (freshCrop.status === "disputed" && txArbitratorId != null) {
+        throw new ReviewValidationError(txArbitratorId === params.userId
+          ? "您是该题块的仲裁人，请通过仲裁处理争议卷"
+          : "该卷已产生争议并已指定仲裁人，普通评阅不能追加定分，请等待仲裁人处理");
+      }
       // 争议卷回退给原老师时（含自动回退），允许其追加复评以打破僵局；其余情况禁止重复提交
       if (reviewerIds.has(params.userId) && freshCrop.status !== "disputed") {
         throw new Error("您已对该题块评分，请勿重复提交");
@@ -651,8 +670,8 @@ async function persistReviewVote(params: ReviewSubmissionParams, db: DbAdapter):
         throw new Error("该题块已达到评分上限，请刷新后重试");
       }
     }
-    if (config.arbitratorId != null && config.arbitratorId === params.userId) throw new ReviewValidationError("您是该题块的仲裁人，不能参与初评");
-    if (config.arbitratorId != null && reviewerIds.has(config.arbitratorId)) throw new Error("该题块的仲裁人已参与评分，需要更换仲裁人");
+    if (txArbitratorId != null && txArbitratorId === params.userId) throw new ReviewValidationError("您是该题块的仲裁人，不能参与初评");
+    if (txArbitratorId != null && reviewerIds.has(txArbitratorId)) throw new Error("该题块的仲裁人已参与评分，需要更换仲裁人");
 
     totalScore = submittedScores.reduce((sum, item) => sum + item.score, 0);
     finalReviewRound = currentRound + 1;

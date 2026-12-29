@@ -12,7 +12,7 @@ import { computePageScopedGrade, gradeObjectiveQuestion, gradeSessionStudentResu
 import type { AnswerCard, CombinedRecognitionResult } from "../../shared/types";
 import { listScanRecordsGroupedByStudent } from "../../apps/answer-card/server/database/scan-store";
 import { groupSessionPages, validateSessionGroupStructure } from "../../apps/answer-card/server/scanner/session-results";
-import { enqueueScannerSubmission, processScannerSessionInQueue, savedReceiptOwnerOfPage } from "./scannerSubmissions";
+import { enqueueScannerSubmission, processScannerSessionInQueue, resolveLegacyReceiptStudentId, sameStudentNumberText, savedReceiptOwnerOfPage } from "./scannerSubmissions";
 import { recomputeExamRankings } from "./rankingUpdate";
 import { markScoreMutated } from "./examPublishEvents";
 import { resolveScannerExam } from "./scannerExam";
@@ -63,9 +63,11 @@ export async function sessionCorrection(card: AnswerCard, sessionId: string, gro
   return loadSessionCorrection(card, sessionId, groupId, remote, allowRecovery);
 }
 async function loadSessionCorrection(card: AnswerCard, sessionId: string, groupId: string, remote: boolean, allowRecovery: boolean,
-  savedOwner?: { examId: number; studentNumber: string }): Promise<CorrectionDocument> {
-  const receipt = savedOwner ? await getMysqlDb().get<{pages_json:string}>("SELECT pages_json FROM scanner_submissions WHERE session_id=? AND group_id=? AND exam_id=? AND student_number=? AND state='saved'",
-    sessionId,groupId,savedOwner.examId,savedOwner.studentNumber) : null;
+  savedOwner?: { examId: number; studentId: number }): Promise<CorrectionDocument> {
+  // 已绑定的回执只按账号 ID 认领：学号被复用时按学号查会打开前任持有者的原卷。
+  // 未绑定的旧回执由调用方先做证据/学号过滤后传入，这里仅收「未绑定或正主本人」。
+  const receipt = savedOwner ? await getMysqlDb().get<{pages_json:string}>("SELECT pages_json FROM scanner_submissions WHERE session_id=? AND group_id=? AND exam_id=? AND state='saved' AND (student_id=? OR student_id IS NULL)",
+    sessionId,groupId,savedOwner.examId,savedOwner.studentId) : null;
   if (savedOwner && !receipt) throw new Error("原卷归属已变化，请重新打开成绩修改");
   const session = await getMysqlDb().get<{card_id:string;card_version:string|null;layout_fingerprint:string|null;version_source:string}>("SELECT card_id,card_version,layout_fingerprint,version_source FROM twain_scan_sessions WHERE id=?",sessionId);
   if (!session) throw new Error("扫描会话不存在");
@@ -180,11 +182,33 @@ export async function studentCorrection(card: AnswerCard, examId: number, studen
   const db = getMysqlDb();
   const student = await db.get<{student_number: string}>("SELECT student_number FROM users WHERE id=?",studentId);
   if (!student) throw new Error("学生不存在");
-  const receipts = await db.all<{session_id:string;group_id:string}>(
-    "SELECT session_id,group_id FROM scanner_submissions WHERE exam_id=? AND student_number=? AND state='saved'",examId,student.student_number);
-  if (receipts.length > 1) throw new Error("存在多份已保存原卷，请先处理重复卷");
-  if (receipts.length === 1) return loadSessionCorrection(card,receipts[0].session_id,receipts[0].group_id,false,true,
-    {examId,studentNumber:student.student_number});
+  const receiptRows = await db.all<{session_id:string;group_id:string;student_id:number|null;student_number:string;pages_json:string;result_json:string|null}>(
+    "SELECT session_id,group_id,student_id,student_number,pages_json,result_json FROM scanner_submissions WHERE exam_id=? AND state='saved' AND (student_id=? OR (student_id IS NULL AND student_number=?))",
+    examId,studentId,student.student_number);
+  // 已按账号 ID 明确绑定到本人的回执绝对优先：存在明确绑定回执时，不再混入按现学号
+  // 召回的未绑定旧回执，防止学号复用+同分场景下未绑定旧回执压过本人的真实原卷。
+  const explicitlyBound = receiptRows.filter(row => row.student_id != null && Number(row.student_id) === Number(studentId));
+  const receipts = [...explicitlyBound];
+  let unverifiableLegacyMatch = false;
+  if (explicitlyBound.length === 0) {
+    for (const row of receiptRows) {
+      if (row.student_id != null) continue;
+      const resolved = await resolveLegacyReceiptStudentId(db, { exam_id: examId, ...row });
+      if (resolved !== studentId) {
+        if (resolved == null) unverifiableLegacyMatch = true;
+        continue;
+      }
+      receipts.push(row);
+    }
+  }
+  // 同一学生可有多张历史回执（改号前绑定、学号未跟随）：当前学号唯一命中时以现行卷为准；
+  // 无命中但按 ID 只剩一张时用它；仍多张则拒绝猜。
+  const currentMatches = receipts.filter(row => sameStudentNumberText(row.student_number, student.student_number));
+  const selected = currentMatches.length === 1 ? currentMatches[0]
+    : receipts.length === 1 ? receipts[0] : undefined;
+  if (receipts.length > 1 && !selected) throw new Error("存在多份已保存原卷，请先处理重复卷");
+  if (selected) return loadSessionCorrection(card,selected.session_id,selected.group_id,false,true,
+    {examId,studentId});
   // A regrade creates a new batch but retains historical source records.
   const latest = await db.get<{batch_id:number}>(`SELECT sr.batch_id FROM scan_records sr JOIN scan_batches sb ON sb.id=sr.batch_id
     WHERE sb.exam_id=? AND sr.student_id=? AND sb.status IN ('done','partial') ORDER BY sb.id DESC LIMIT 1`,examId,studentId);
@@ -201,7 +225,9 @@ export async function studentCorrection(card: AnswerCard, examId: number, studen
     }
     pages.push(page);
   }
-  if (!pages.length) throw new Error("未找到可编辑的完整原卷");
+  if (!pages.length) throw new Error(unverifiableLegacyMatch
+    ? "该原卷为旧回执且缺少可核验的学生归属，请人工核对原卷与成绩后处理"
+    : "未找到可编辑的完整原卷");
   if (pages.length !== buildLayout(card).pages.length) throw new Error("答题卡缺页，请补齐原卷后再改分");
   if (new Set(pages.map(p => p.layout.pageNumber)).size !== pages.length) throw new Error("存在重复扫描页，请先处理重复卷");
   return {card,pages,version:cardFingerprint(card),layoutFingerprint:layoutFingerprint(card),gradingVersion:gradingVersion(card)};
@@ -422,7 +448,7 @@ export async function saveStudentCorrection(card: AnswerCard, examId: number, st
         if (page.recovery) {
           const record = await tx.get<{session_id:string}>("SELECT session_id FROM twain_scan_records WHERE id=?",page.sourceId);
           const owner = record && await savedReceiptOwnerOfPage(record.session_id,page.sourceId,false,tx);
-          if (!owner || Number(owner.exam_id)!==examId || owner.student_number!==student?.student_number) throw new Error("原卷归属已变化，请重新打开成绩修改");
+          if (!owner) throw new Error("原卷归属已变化，请重新打开成绩修改");
           recoveredIds.push(page.sourceId);
           continue;
         }
@@ -438,9 +464,53 @@ export async function saveStudentCorrection(card: AnswerCard, examId: number, st
         }
         if (provenance === "valid") recoveredIds.push(page.sourceId);
       }
+      // 写页前按账号 ID 核对原卷回执归属与完整页面集合：学号复用时按旧学号命中的
+      // 他人已绑定回执、或证据指向他人的旧回执，必须在改动任何页面/成绩之前拒绝。
+      const twainPageIds = document.pages.filter(p => p.sourceType === "twain_scan_record").map(p => p.sourceId);
+      let receiptStudentNumber: string | null = null;
+      if (twainPageIds.length) {
+        let ownerReceipt: Awaited<ReturnType<typeof savedReceiptOwnerOfPage>> = null;
+        let ownerSessionId: string | null = null;
+        for (const sourceId of twainPageIds) {
+          const record = await tx.get<{ session_id: string }>("SELECT session_id FROM twain_scan_records WHERE id=?", sourceId);
+          if (!record) throw new Error("原卷归属已变化，请重新打开成绩修改");
+          const owner = await savedReceiptOwnerOfPage(record.session_id, sourceId, false, tx);
+          if (!owner) throw new Error("原卷归属已变化，请重新打开成绩修改");
+          if (ownerReceipt && (owner.exam_id !== ownerReceipt.exam_id || owner.group_id !== ownerReceipt.group_id || record.session_id !== ownerSessionId)) {
+            throw new Error("原卷归属已变化，请重新打开成绩修改");
+          }
+          ownerReceipt = owner;
+          ownerSessionId = record.session_id;
+        }
+        if (!ownerReceipt || Number(ownerReceipt.exam_id) !== examId) throw new Error("原卷归属已变化，请重新打开成绩修改");
+        receiptStudentNumber = ownerReceipt.student_number;
+        if (ownerReceipt.student_id != null) {
+          if (Number(ownerReceipt.student_id) !== studentId) throw new Error("原卷归属已变化，请重新打开成绩修改");
+        } else {
+          const resolved = await resolveLegacyReceiptStudentId(tx, {
+            exam_id: examId, session_id: ownerSessionId!, group_id: ownerReceipt.group_id,
+            student_number: ownerReceipt.student_number, pages_json: ownerReceipt.pages_json, result_json: ownerReceipt.result_json,
+          });
+          // 证据不足（原主改过分/双人同分）与指向他人同样拒绝：此时按学号放行只会把前任的卷
+          // 绑到现学号持有者名下，与打开路径、重判路径保持同一口径。
+          if (resolved !== studentId) {
+            throw new Error("原卷归属已变化或缺少可核验的学生归属，请人工核对后处理");
+          }
+        }
+        let ownedPageIds: string[] = [];
+        try {
+          ownedPageIds = (JSON.parse(ownerReceipt.pages_json) as Array<{ recordId?: unknown }>).map(p => String(p?.recordId ?? ""));
+        } catch { throw new Error("原卷页序或归属已变化，请先处理异常卷"); }
+        const correctedSet = new Set(twainPageIds);
+        if (ownedPageIds.length !== correctedSet.size || new Set(ownedPageIds).size !== correctedSet.size
+          || ownedPageIds.some(pageId => !correctedSet.has(pageId))) {
+          throw new Error("原卷页序或归属已变化，请先处理异常卷");
+        }
+      }
       const results = await writePages(tx,document,edits,userId);
       const number = results.find(r => r.page.layout.studentArea)?.recognition.studentId?.value;
-      if (number && number !== student?.student_number) throw new Error("已入库答卷的学号归属不能直接覆盖，请在异常卷处理中订正归属后保存");
+      // 原卷学号未被改动时允许：学生改号后现学号与原卷学号不同，但回执学号仍是原卷学号。
+      if (number && !sameStudentNumberText(number, student?.student_number) && !sameStudentNumberText(number, receiptStudentNumber)) throw new Error("已入库答卷的学号归属不能直接覆盖，请在异常卷处理中订正归属后保存");
       const reviewCount = gradeSessionStudentResults(current, results.map(({ page, recognition }) => ({
         recordId: page.sourceId,
         pageNum: page.layout.pageNumber,
@@ -454,10 +524,11 @@ export async function saveStudentCorrection(card: AnswerCard, examId: number, st
         exam_id: number;
         session_id: string;
         group_id: string;
+        student_id: number | null;
         pages_json: string;
         result_json: string | null;
       }>(
-        `SELECT exam_id, session_id, group_id, pages_json, result_json FROM scanner_submissions
+        `SELECT exam_id, session_id, group_id, student_id, pages_json, result_json FROM scanner_submissions
          WHERE exam_id = ? AND state = 'saved' AND result_json IS NOT NULL
            AND (student_id = ? OR (student_id IS NULL AND student_number = ?))`,
         examId, studentId, student?.student_number ?? "",
@@ -476,9 +547,11 @@ export async function saveStudentCorrection(card: AnswerCard, examId: number, st
         try { parsed = JSON.parse(receipt.result_json!); } catch { continue; }
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
         await tx.run(
-          "UPDATE scanner_submissions SET result_json = ? WHERE exam_id = ? AND session_id = ? AND group_id = ?",
+          // 订正保存已通过归属与完整页面集合核对：旧回执顺带把账号 ID 补上，
+          // 不再只写 result_json 留下「有分无主」的循环状态。
+          "UPDATE scanner_submissions SET result_json = ?, student_id = ? WHERE exam_id = ? AND session_id = ? AND group_id = ?",
           JSON.stringify({ ...(parsed as Record<string, unknown>), needsReviewCount: reviewCount }),
-          receipt.exam_id, receipt.session_id, receipt.group_id,
+          studentId, receipt.exam_id, receipt.session_id, receipt.group_id,
         );
       }
       let changed = false;

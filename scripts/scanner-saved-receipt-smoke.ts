@@ -258,6 +258,325 @@ try {
     [12, 15, 5, 10],
     "已保存回执回读同时保留正式总分和包含网阅主观题的各级满分",
   );
+  // ── 补充审核回归（基于 a62896a1 的 5 个 P1）──
+  const answerBCard = { ...card, bodyBlocks: card.bodyBlocks.map((block) => block.type === "objective"
+    ? {
+        ...block,
+        answerKey: { ...(block.answerKey ?? {}), "1": ["B"] },
+        questions: block.questions?.map((question) => question.questionNumber === 1
+          ? { ...question, answerKey: ["B"] } : question),
+      } : block) };
+  const scoreOf = async (studentId: number) => Number((await db.get<{ total_score: number }>(
+    "SELECT total_score FROM student_scores WHERE exam_id=? AND student_id=?", reviewExam, studentId))!.total_score);
+
+  // 快照人工分 + 判分规则变化：91004 原卷含人工客观分与仅网阅主观分（question_id 为空，同网上阅卷写入形态），
+  // 重复卷撤分后快照保留人工分；改答案后显式保存原卷应合并保留人工分（含合成禁用分数格主观题条目）。
+  {
+    await db.run("UPDATE question_scores SET question_id=NULL, manually_modified=1 WHERE exam_id=? AND student_id=? AND question_number='2'", reviewExam, reviewStudent.id);
+    await db.run("UPDATE question_scores SET manually_modified=1 WHERE exam_id=? AND student_id=? AND question_number='1'", reviewExam, reviewStudent.id);
+    const dupSession = await upload("91004", ["A"]);
+    assert.equal((await request(`/sessions/${dupSession}/complete`, json({ cardVersion: info.version }))).status, 409, "重复卷完整保存应被冲突拒绝");
+    const snapshot = JSON.parse((await db.get<{ score_snapshot: string }>(
+      "SELECT score_snapshot FROM scanner_submissions WHERE session_id=? AND group_id='0'", reviewSession))!.score_snapshot);
+    assert.equal(Number(snapshot.score.total_score), 12, "撤分快照保留含人工分的原正式成绩");
+    assert.equal(await db.get("SELECT student_id FROM student_scores WHERE exam_id=? AND student_id=?", reviewExam, reviewStudent.id) ?? null, null, "撤分后正式分已移除");
+    // 教师已裁定保留原卷：重复卷回执作废，显式保存原卷走快照合并分支（同号双回执时保存会被重复学号门拒绝）。
+    await db.run("UPDATE scanner_submissions SET state='discarded' WHERE session_id=?", dupSession);
+    await new CardRepository().updateCard(answerBCard as typeof card);
+    const restored = await processScannerSession(card, reviewSession, "save", "0");
+    assert.equal(restored.results[0]?.saved, true, JSON.stringify(restored));
+    assert.equal(await scoreOf(reviewStudent.id), 12, "规则变化时快照人工分合并落分（Q1 人工 5 + 仅网阅主观人工 7）");
+    assert.deepEqual(
+      [restored.results[0]?.totalScore, restored.results[0]?.maxScore, restored.results[0]?.objectiveMaxScore, restored.results[0]?.subjectiveMaxScore],
+      [12, 15, 5, 10],
+      "快照合并禁用分数格主观题后各级满分同步重算，不再出现得分大于满分",
+    );
+    const mergedCache = await db.get<{ total_score: number; max_score: number }>(
+      "SELECT total_score, max_score FROM twain_student_grading_results WHERE session_id=? AND student_id='91004'", reviewSession);
+    assert.deepEqual([Number(mergedCache!.total_score), Number(mergedCache!.max_score)], [12, 15], "twain_student_grading_results 缓存同步记录合并后的满分");
+    const mergedQ1 = await db.get<{ score: number; selected_options: string; manually_modified: number }>(
+      "SELECT score, selected_options, manually_modified FROM question_scores WHERE exam_id=? AND student_id=? AND question_number='1'", reviewExam, reviewStudent.id);
+    assert.deepEqual([Number(mergedQ1!.score), JSON.parse(mergedQ1!.selected_options), Number(mergedQ1!.manually_modified)], [5, ["A"], 1], "人工客观分保留选项、钳制分与人工标记");
+    const mergedQ2 = await db.get<{ score: number; manually_modified: number }>(
+      "SELECT score, manually_modified FROM question_scores WHERE exam_id=? AND student_id=? AND question_number='2'", reviewExam, reviewStudent.id);
+    assert.deepEqual([Number(mergedQ2!.score), Number(mergedQ2!.manually_modified)], [7, 1], "禁用分数格主观题人工分合成回正式分且保留人工标记");
+    // 紧接着再重判一次：因为 manually_modified=1 已保留，人工客观分与网阅主观分都不会被后续重判冲掉。
+    const freshBForCheck = (await new CardRepository().findById(info.cardId))!;
+    const regradeAfterMerge = await regradeScannerGroups(freshBForCheck, reviewSession, ["0"]);
+    assert.equal(regradeAfterMerge.results[0]?.ok, true, JSON.stringify(regradeAfterMerge));
+    assert.equal(await scoreOf(reviewStudent.id), 12, "合并快照后再次重判仍保留人工客观分与网阅主观分");
+    await new CardRepository().updateCard(card);
+  }
+
+  // 非并发「先撤分拍快照（旧答案 A）→ 改答案（新答案 B）→ 用最新卡恢复保存原卷」：
+  // 即使锁外 card 与锁内 currentCard 同为 B，也不能恢复 A 版本的旧快照 5 分再写成 B 版本回执。
+  {
+    const seqStudent = (await db.get<{ id: number }>("SELECT id FROM users WHERE student_number='91006'"))!;
+    const seqSession = await upload("91006", ["A"]);
+    assert.equal((await request(`/sessions/${seqSession}/complete`, json({ cardVersion: info.version }))).status, 200);
+    assert.equal(await scoreOf(seqStudent.id), 5);
+    const seqDup = await upload("91006", ["B"]);
+    assert.equal((await request(`/sessions/${seqDup}/complete`, json({ cardVersion: info.version }))).status, 409);
+    await db.run("UPDATE scanner_submissions SET state='discarded' WHERE session_id=?", seqDup);
+    await new CardRepository().updateCard(answerBCard as typeof card);
+    const freshB = (await new CardRepository().findById(info.cardId))!;
+    const seqRestored = await processScannerSession(freshB, seqSession, "save", "0");
+    assert.equal(seqRestored.results[0]?.saved, true, JSON.stringify(seqRestored));
+    assert.equal(await scoreOf(seqStudent.id), 0, "先撤分后改答案再恢复原卷必须按新答案落 0 分而非恢复旧快照 5 分");
+    const seqReceipt = JSON.parse((await db.get<{ result_json: string }>(
+      "SELECT result_json FROM scanner_submissions WHERE session_id=? AND group_id='0'", seqSession))!.result_json);
+    assert.equal(seqReceipt.gradingVersion, gradingVersion(freshB));
+    assert.equal(seqReceipt.totalScore, 0, "回执总分与正式成绩同为新答案口径 0 分");
+    await new CardRepository().updateCard(card);
+    // 清理 seqSession 回执以便下方 P1-4 复用 91006
+    await db.run("UPDATE scanner_submissions SET state='discarded' WHERE session_id=?", seqSession);
+    await db.run("DELETE FROM question_scores WHERE exam_id=? AND student_id=?", reviewExam, seqStudent.id);
+    await db.run("DELETE FROM student_scores WHERE exam_id=? AND student_id=?", reviewExam, seqStudent.id);
+  }
+
+  // P1-4：全班扫齐自动关场（此处直接置 closed 且从未公布）后，首次公布前改答案显式重判已有卷要落分；关场后新卷仍被挡。
+  {
+    const closedStudent = (await db.get<{ id: number }>("SELECT id FROM users WHERE student_number='91006'"))!;
+    const closedSession = await upload("91006", ["A"]);
+    assert.equal((await request(`/sessions/${closedSession}/complete`, json({ cardVersion: info.version }))).status, 200);
+    assert.equal(await scoreOf(closedStudent.id), 5);
+    // 新卷会话先建好（改答案会变版本指纹），关场断言只测状态过滤本身。
+    const lateSession = await upload("91007", ["A"]);
+    await db.run("UPDATE exams SET status='closed', score_published=0 WHERE id=?", reviewExam);
+    await new CardRepository().updateCard(answerBCard as typeof card);
+    const freshB = (await new CardRepository().findById(info.cardId))!;
+    const closedRegrade = await regradeScannerGroups(freshB, closedSession, ["0"]);
+    assert.equal(closedRegrade.results[0]?.ok, true, JSON.stringify(closedRegrade));
+    assert.equal(closedRegrade.results[0]?.totalScore, 0, "关场未公布时已有卷显式重判按新答案落分");
+    assert.equal(await scoreOf(closedStudent.id), 0);
+    await new CardRepository().updateCard(card);
+    assert.equal((await request(`/sessions/${lateSession}/complete`, json({ cardVersion: info.version }))).status, 409,
+      "关场后新卷入库仍被拒绝");
+    assert.equal(await db.get("SELECT student_id FROM student_scores WHERE exam_id=? AND student_id=(SELECT id FROM users WHERE student_number='91007')", reviewExam), null,
+      "关场后新卷不得写入正式成绩");
+    await db.run("UPDATE exams SET status='grading' WHERE id=?", reviewExam);
+  }
+
+  // P1-5：v75 旧回执（student_id 为 NULL、无 gradingVersion）经正式分证据唯一核验后绑定并重判，不再循环拒绝。
+  {
+    const legacyStudent = (await db.get<{ id: number }>("SELECT id FROM users WHERE student_number='91008'"))!;
+    const legacySession = await upload("91008", ["A"]);
+    assert.equal((await request(`/sessions/${legacySession}/complete`, json({ cardVersion: info.version }))).status, 200);
+    const legacyResult = JSON.parse((await db.get<{ result_json: string }>(
+      "SELECT result_json FROM scanner_submissions WHERE session_id=?", legacySession))!.result_json);
+    delete legacyResult.gradingVersion;
+    await db.run("UPDATE scanner_submissions SET student_id=NULL, result_json=? WHERE session_id=?",
+      JSON.stringify(legacyResult), legacySession);
+    // 91002 同为 5 分 A 卷会使证据不唯一：临时改其正式分后恢复，保证核验唯一指向 91008。
+    await db.run("UPDATE student_scores SET total_score=4, objective_score=4 WHERE student_id=?", studentA.id);
+    await db.run("UPDATE question_scores SET score=4 WHERE student_id=? AND question_number='1'", studentA.id);
+    await new CardRepository().updateCard(answerBCard as typeof card);
+    const freshB = (await new CardRepository().findById(info.cardId))!;
+    const legacyRegrade = await regradeScannerGroups(freshB, legacySession, ["0"]);
+    assert.equal(legacyRegrade.results[0]?.ok, true, JSON.stringify(legacyRegrade));
+    assert.equal(legacyRegrade.results[0]?.totalScore, 0);
+    const bound = await db.get<{ student_id: number }>("SELECT student_id FROM scanner_submissions WHERE session_id=?", legacySession);
+    assert.equal(Number(bound!.student_id), Number(legacyStudent.id), "证据核验通过后旧回执绑定到原学生账号 ID");
+    assert.equal(await scoreOf(legacyStudent.id), 0);
+    await new CardRepository().updateCard(card);
+    await db.run("UPDATE student_scores SET total_score=5, objective_score=5 WHERE student_id=?", studentA.id);
+    await db.run("UPDATE question_scores SET score=5 WHERE student_id=? AND question_number='1'", studentA.id);
+  }
+
+  // P1-5 强物理绑定证据：即使全考场有多名同分同选项学生（分数证据不唯一），
+  // 只要 answer_block_crops 按扫描页 UUID 唯一绑定到原主，旧回执仍可自动核验绑定并重判。
+  {
+    const legacyStudent = (await db.get<{ id: number }>("SELECT id FROM users WHERE student_number='91008'"))!;
+    const legacySession = (await db.get<{ session_id: string }>(
+      "SELECT session_id FROM scanner_submissions WHERE student_number='91008' AND state='saved' LIMIT 1"))!.session_id;
+    const legacyPage = (await db.get<{ id: string }>(
+      "SELECT id FROM twain_scan_records WHERE session_id=? LIMIT 1", legacySession))!.id;
+    // 先把 91008 恢复为 5 分（与 91002 完全同分同选项），清掉 student_id 模拟旧回执，再挂一张切图物理绑定记录。
+    await regradeScannerGroups(card, legacySession, ["0"]);
+    assert.equal(await scoreOf(legacyStudent.id), 5);
+    await db.run("UPDATE scanner_submissions SET student_id=NULL WHERE session_id=?", legacySession);
+    const cropId = `crop-legacy-evidence-${legacyPage}`;
+    await db.run(
+      `INSERT INTO answer_block_crops (id, exam_id, card_id, block_id, block_type, student_id, student_number, source_type, source_record_id, page_number, segment_index, question_numbers, rect_json, image_path, width_px, height_px, dpi, status)
+       VALUES (?, ?, ?, 'sub-1', 'subjective', ?, '91008', 'twain_scan_record', ?, 1, 0, '[2]', '{"x":0,"y":0,"w":100,"h":100}', '/tmp/legacy-crop.png', 100, 100, 200, 'reviewed')`,
+      cropId, reviewExam, info.cardId, legacyStudent.id, legacyPage);
+    await new CardRepository().updateCard(answerBCard as typeof card);
+    const freshB = (await new CardRepository().findById(info.cardId))!;
+    const cropBoundRegrade = await regradeScannerGroups(freshB, legacySession, ["0"]);
+    assert.equal(cropBoundRegrade.results[0]?.ok, true, JSON.stringify(cropBoundRegrade));
+    assert.equal(cropBoundRegrade.results[0]?.totalScore, 0, "同分场景下靠 answer_block_crops 强物理绑定仍可重判");
+    const bound = await db.get<{ student_id: number }>("SELECT student_id FROM scanner_submissions WHERE session_id=?", legacySession);
+    assert.equal(Number(bound!.student_id), Number(legacyStudent.id));
+    await db.run("DELETE FROM answer_block_crops WHERE id=?", cropId);
+    await new CardRepository().updateCard(card);
+  }
+
+  // P1-5 撤分后恢复：未绑定旧回执在重复卷冲突触发 withdraw() 清空现行成绩后，
+  // 教师作废冲突副本并显式保存原卷必须能核验归属并恢复落分，不能永久锁死。
+  {
+    const legacyStudent = (await db.get<{ id: number }>("SELECT id FROM users WHERE student_number='91008'"))!;
+    const legacySession = (await db.get<{ session_id: string }>(
+      "SELECT session_id FROM scanner_submissions WHERE student_number='91008' AND state='saved' LIMIT 1"))!.session_id;
+    // 先把 91008 恢复为 5 分并清掉 student_id 模拟历史未绑定回执（此时 91002 已绑定了自己的回执，分数匹配会自动排除已绑定他人回执的学生）。
+    await regradeScannerGroups(card, legacySession, ["0"]);
+    assert.equal(await scoreOf(legacyStudent.id), 5);
+    await db.run("UPDATE scanner_submissions SET student_id=NULL WHERE session_id=?", legacySession);
+    const dupLegacy = await upload("91008", ["B"]);
+    assert.equal((await request(`/sessions/${dupLegacy}/complete`, json({ cardVersion: info.version }))).status, 409, "未绑定旧回执遇到不同副本触发冲突撤分");
+    await db.run("UPDATE scanner_submissions SET state='discarded' WHERE session_id=?", dupLegacy);
+    // 再人为把 student_id 清回 NULL，同时验证 withdraw 前回填与 score_snapshot 兜底都能恢复保存。
+    await db.run("UPDATE scanner_submissions SET student_id=NULL WHERE session_id=?", legacySession);
+    const recoveredLegacy = await processScannerSession(card, legacySession, "save", "0");
+    assert.equal(recoveredLegacy.results[0]?.saved, true, JSON.stringify(recoveredLegacy));
+    assert.equal(await scoreOf(legacyStudent.id), 5, "撤分后的未绑定旧回执作废冲突副本后可核验快照归属并恢复保存");
+    const boundAfterWithdraw = await db.get<{ student_id: number }>("SELECT student_id FROM scanner_submissions WHERE session_id=?", legacySession);
+    assert.equal(Number(boundAfterWithdraw!.student_id), Number(legacyStudent.id), "恢复保存后补齐旧回执 student_id 绑定");
+    // 恢复为 0 分基线供下方负面用例使用
+    await new CardRepository().updateCard(answerBCard as typeof card);
+    const freshBForBase = (await new CardRepository().findById(info.cardId))!;
+    await regradeScannerGroups(freshBForBase, legacySession, ["0"]);
+    await new CardRepository().updateCard(card);
+  }
+
+  // P1-5 负面：证据指向原主但学号已被复用、以及双人同分证据不唯一时，都拒绝自动绑定且不写分。
+  {
+    const legacyStudent = (await db.get<{ id: number }>("SELECT id FROM users WHERE student_number='91008'"))!;
+    const legacySession = (await db.get<{ session_id: string }>(
+      "SELECT session_id FROM scanner_submissions WHERE student_number='91008' AND state='saved' LIMIT 1"))!.session_id;
+    await db.run("UPDATE scanner_submissions SET student_id=NULL WHERE session_id=?", legacySession);
+    const student91006 = (await db.get<{ id: number }>("SELECT id FROM users WHERE student_number='91006'"))!;
+    // 先把同为 0 分的 91006 改为 2 分，使证据唯一指向原主；再把原主学号改走、由新账号接用 91008。
+    await db.run("UPDATE student_scores SET total_score=2, objective_score=2 WHERE student_id=?", student91006.id);
+    await db.run("UPDATE question_scores SET score=2 WHERE student_id=? AND question_number='1'", student91006.id);
+    await db.run("UPDATE users SET student_number='94008' WHERE id=?", legacyStudent.id);
+    const reuser = await db.run(
+      "INSERT INTO users (username,password_hash,name,role_id,student_number) VALUES ('legacy-reuser','test-only','学号接用者',3,'91008')");
+    const deniedReuse = await regradeScannerGroups(card, legacySession, ["0"]);
+    assert.equal(deniedReuse.results[0]?.ok, false, JSON.stringify(deniedReuse));
+    assert.match(deniedReuse.results[0]?.message ?? "", /人工核对/, "证据指向与当前学号持有者不一致时拒绝自动绑定");
+    assert.equal((await db.get<{ student_id: number | null }>("SELECT student_id FROM scanner_submissions WHERE session_id=?", legacySession))?.student_id ?? null, null,
+      "拒绝时回执仍未绑定");
+    assert.equal(await db.get("SELECT student_id FROM student_scores WHERE student_id=?", reuser.lastInsertRowid) ?? null, null, "接用者不得被写入原卷成绩");
+    assert.equal(await scoreOf(legacyStudent.id), 0, "原主正式分不因误绑重判被改动");
+    // 双人同分（且另一名同分学生同样为未绑定旧回执，无法被排除）：恢复 91006 为 0 分后证据不再唯一，同样拒绝且不绑定。
+    await db.run("UPDATE scanner_submissions SET student_id=NULL WHERE student_number='91006' AND state='saved'");
+    await db.run("UPDATE student_scores SET total_score=0, objective_score=0 WHERE student_id=?", student91006.id);
+    await db.run("UPDATE question_scores SET score=0 WHERE student_id=? AND question_number='1'", student91006.id);
+    const deniedAmbiguous = await regradeScannerGroups(card, legacySession, ["0"]);
+    assert.equal(deniedAmbiguous.results[0]?.ok, false, JSON.stringify(deniedAmbiguous));
+    assert.match(deniedAmbiguous.results[0]?.message ?? "", /缺少可核验/, "双人同分证据不唯一时拒绝自动绑定");
+    assert.equal((await db.get<{ student_id: number | null }>("SELECT student_id FROM scanner_submissions WHERE session_id=?", legacySession))?.student_id ?? null, null,
+      "不唯一时回执仍未绑定");
+    // 清理：删除接用账号、学号归还原主、回执恢复绑定。
+    await db.run("UPDATE scanner_submissions SET student_id=? WHERE student_number='91006' AND state='saved'", student91006.id);
+    await db.run("DELETE FROM users WHERE id=?", reuser.lastInsertRowid);
+    await db.run("UPDATE users SET student_number='91008' WHERE id=?", legacyStudent.id);
+    await db.run("UPDATE scanner_submissions SET student_id=? WHERE session_id=?", legacyStudent.id, legacySession);
+  }
+
+  // P1-1：/complete 在锁外读到旧卡期间并发改答案（updateCard 落库），锁内必须按最新规则重算落分且回执版本一致。
+  {
+    // MariaDB 分支的 correct() 已把一个回执改到 91009 并提交，本用例用未占用的 91010 避撞。
+    const concStudent = (await db.get<{ id: number }>("SELECT id FROM users WHERE student_number='91010'"))!;
+    const concSession = await upload("91010", ["A"]);
+    const findByIdOrig = CardRepository.prototype.findById;
+    const paused = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    let armed = true;
+    CardRepository.prototype.findById = async function (id: string) {
+      const found = await findByIdOrig.call(this, id);
+      if (armed && id === info.cardId) {
+        armed = false;
+        paused.resolve();
+        await gate.promise;
+      }
+      return found;
+    };
+    try {
+      const completePromise = request(`/sessions/${concSession}/complete`, json({ cardVersion: info.version }));
+      let pauseTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        paused.promise,
+        new Promise<never>((_resolve, reject) => { pauseTimer = setTimeout(() => reject(new Error("等待 /complete 锁外读卡暂停超时（路由读卡入口可能已变更）")), 15_000); }),
+      ]);
+      if (pauseTimer) clearTimeout(pauseTimer);
+      await new CardRepository().updateCard(answerBCard as typeof card);
+      gate.resolve();
+      const concResponse = await completePromise;
+      assert.equal(concResponse.status, 200, await concResponse.clone().text());
+    } finally {
+      gate.resolve();
+      CardRepository.prototype.findById = findByIdOrig;
+    }
+    assert.equal(await scoreOf(concStudent.id), 0, "并发改答案后按新答案给分（选 A 不再错得 5 分）");
+    assert.equal(Number((await db.get<{ score: number }>(
+      "SELECT score FROM question_scores WHERE exam_id=? AND student_id=? AND question_number='1'", reviewExam, concStudent.id))!.score), 0);
+    const freshB = (await new CardRepository().findById(info.cardId))!;
+    const concReceipt = JSON.parse((await db.get<{ result_json: string }>(
+      "SELECT result_json FROM scanner_submissions WHERE session_id=?", concSession))!.result_json);
+    assert.equal(concReceipt.gradingVersion, gradingVersion(freshB), "回执判分版本与锁内重算口径一致");
+    // 响应口径与落库一致：预览顶层总分与逐页 grading 都按新答案 0 分（纯识别重算删除时此处变红）。
+    const concPreview = await (await request(`/sessions/${concSession}/results`)).json();
+    assert.equal(concPreview.results[0].totalScore, 0);
+    assert.equal(concPreview.results[0].pages[0].totalScore, 0);
+    assert.equal(concPreview.results[0].pages[0].grading.objectiveScore, 0);
+    // 服务层直调保存响应（旧卡入参）：返回批次的逐页 grading 必须按锁内新卡计算，
+    // 删除 sourceCard 传递时此处变红（预览接口重读卡，测不到这一路）。
+    const lateSessionId = (await db.get<{ session_id: string }>(
+      "SELECT session_id FROM scanner_submissions WHERE student_number='91007' LIMIT 1"))!.session_id;
+    const direct = await processScannerSession(card, lateSessionId, "save");
+    assert.equal(direct.results[0]?.totalScore, 0, JSON.stringify(direct));
+    assert.equal(direct.results[0]?.pages[0]?.grading.objectiveScore, 0, "直调保存响应逐页 grading 按锁内新卡口径");
+    await new CardRepository().updateCard(card);
+  }
+
+  // P1-3：学号复用后从乙打开整卡订正必须拿到乙自己的原卷并只改乙成绩；甲改号后仍能打开自己的已绑定原卷。
+  {
+    const { studentCorrection, saveStudentCorrection } = await import("../src/server/services/scanCorrection");
+    const recordB = (await db.get<{ id: string }>("SELECT id FROM twain_scan_records WHERE session_id=?", sessionB))!.id;
+    await db.run("UPDATE users SET student_number='93002' WHERE id=?", studentA.id);
+    await db.run("UPDATE users SET student_number='91002' WHERE id=?", studentB.id);
+    const docForB = await studentCorrection(card, reviewExam, studentB.id);
+    assert.equal(docForB.pages[0].sourceId, recordB, "乙学号复用甲旧学号时打开的是乙自己的原卷，不是甲的");
+    const docForA = await studentCorrection(card, reviewExam, studentA.id);
+    assert.equal(docForA.pages[0].sourceId, remoteRecord, "甲改号后仍按账号 ID 打开自己的原卷");
+    const page = docForB.pages[0];
+    const cellA = page.layout.elements.find((cell: any) => cell.type === "objective_option" && cell.questionNumber === 1 && cell.option === "A");
+    const cellB = page.layout.elements.find((cell: any) => cell.type === "objective_option" && cell.questionNumber === 1 && cell.option === "B");
+    assert(cellA && cellB, "订正页必须包含第 1 题 A/B 选项格");
+    const aTotalBefore = await scoreOf(studentA.id);
+    const bEdits = [{
+      sourceId: page.sourceId,
+      revision: page.revision,
+      selected: [...page.selected.filter((id: string) => id !== cellB.id), cellA.id],
+      touched: [cellA.id, cellB.id],
+    }];
+    // 打开后回执被改绑他人时保存必须拒绝且两边分数都不变（读取选择与保存预检共同守卫）。
+    await db.run("UPDATE scanner_submissions SET student_id=? WHERE session_id=?", studentA.id, sessionB);
+    await assert.rejects(saveStudentCorrection(card, reviewExam, studentB.id, bEdits, null), /归属|未找到/, "回执改绑他人后订正保存必须拒绝");
+    assert.equal(await scoreOf(studentB.id), 0, "改绑拒绝时乙正式分不变");
+    assert.equal(await scoreOf(studentA.id), aTotalBefore, "改绑拒绝时甲正式分不变");
+    await db.run("UPDATE scanner_submissions SET student_id=? WHERE session_id=?", studentB.id, sessionB);
+    await saveStudentCorrection(card, reviewExam, studentB.id, bEdits, null);
+    assert.equal(await scoreOf(studentB.id), 5, "订正只改写乙的正式成绩（B 卷改选 A 得 5 分）");
+    assert.equal(await scoreOf(studentA.id), aTotalBefore, "订正不触碰甲的正式成绩");
+    const receiptOwner = await db.get<{ student_id: number }>(
+      "SELECT student_id FROM scanner_submissions WHERE session_id=?", sessionB);
+    assert.equal(Number(receiptOwner!.student_id), Number(studentB.id), "乙的回执仍绑定乙账号 ID");
+    // 还原乙卷到改选前状态，避免影响后续学号复用重判用例的分数基线。
+    const restoreDoc = await studentCorrection(card, reviewExam, studentB.id);
+    const restorePage = restoreDoc.pages[0];
+    await saveStudentCorrection(card, reviewExam, studentB.id, [{
+      sourceId: restorePage.sourceId,
+      revision: restorePage.revision,
+      selected: [...restorePage.selected.filter((id: string) => id !== cellA.id), cellB.id],
+      touched: [cellA.id, cellB.id],
+    }], null);
+    assert.equal(await scoreOf(studentB.id), 0, "还原后乙卷恢复选 B 的 0 分基线");
+    await db.run("UPDATE users SET student_number='91003' WHERE id=?", studentB.id);
+    await db.run("UPDATE users SET student_number='91002' WHERE id=?", studentA.id);
+  }
+
   // 版式在扫描完成后发生变化时，即使页数和二维码仍吻合，也不能把旧识别按新卡保存。
   const layoutGuardSession = await upload("91005", ["A"]);
   await db.run("UPDATE twain_scan_sessions SET layout_fingerprint=? WHERE id=?", "0".repeat(24), layoutGuardSession);

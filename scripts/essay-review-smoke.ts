@@ -598,6 +598,9 @@ try {
     await db.run("UPDATE answer_block_crops SET question_numbers=? WHERE id=?", JSON.stringify(piece.numbers), piece.id);
   }
   await upsertBlockConfig(exam, blankId, { reviewMode: 2, disputeThreshold: 1, arbitratorId: arb, scoringMode: "per_question", hasHalfPoint: 0 }, db);
+  // 仲裁人在卷子尚未争议时同样不能经领卷池领初评卷（删除仲裁人特判会使这两条变红）。
+  await assert.rejects(claimNextPaper(exam, blankId, arb, db), /暂无可用试卷/, "仲裁人待评卷时也不能领初评卷");
+  await assert.rejects(claimSpecificPaper(exam, blankId, blankParts[0].id, arb, db), /不能重复领取/, "仲裁人不能指定领取初评卷");
   assert.equal((await getPoolSummary(exam, blankId, a, db)).totalCount, 1);
   await assert.rejects(claimSpecificPaper(exam, blankId, blankParts[1].id, a, db), /不能单独领取/);
   const blank = await claimNextPaper(exam, blankId, a, db);
@@ -609,6 +612,20 @@ try {
   await blankVote(a, 12);
   assert.equal((await claimNextPaper(exam, blankId, b, db)).id, blank.id);
   assert.equal((await blankVote(b, 6)).disputed, true);
+  // 已指定仲裁人的争议卷：仲裁人不能领初评卷、首评教师和未评过的第三人也不能再领卷追加定分。
+  const thirdTeacher = await user("third", 2);
+  await assert.rejects(claimSpecificPaper(exam, blankId, blank.id, arb, db), /不能重复领取/, "仲裁人不能经领卷池领取初评卷");
+  await assert.rejects(claimSpecificPaper(exam, blankId, blank.id, a, db), /不能重复领取/, "已指定仲裁人的争议卷首评教师不能再领");
+  await assert.rejects(claimSpecificPaper(exam, blankId, blank.id, thirdTeacher, db), /不能重复领取/, "已指定仲裁人的争议卷第三人不能领卷追加定分");
+  // 提交事务复核同一口径：即使卷已挂在第三人名下，追加票也拒绝且不写正式分。
+  await db.run("UPDATE answer_block_crops SET claimed_by=? WHERE id=?", thirdTeacher, blank.id);
+  await assert.rejects(submitReviewCropScores({
+    examId: exam, cropId: blank.id, userId: thirdTeacher, status: "reviewed", scores: [{ questionNumber: 11, scoreType: "subjective", score: 10 }],
+  }, db), /仲裁人/, "已指定仲裁人的争议卷普通追加票在提交事务被拒");
+  await db.run("UPDATE answer_block_crops SET claimed_by=NULL WHERE id=?", blank.id);
+  assert.equal((await db.get("SELECT status FROM answer_block_crops WHERE id=?", blank.id) as any).status, "disputed", "拒绝追加票后争议卷状态不变");
+  assert.equal((await db.get("SELECT final_score FROM answer_block_crops WHERE id=?", blank.id) as any).final_score, null, "拒绝追加票后不写 final_score");
+  assert.ok(!(await db.get("SELECT score FROM question_scores WHERE exam_id=? AND student_id=? AND question_number='11'", exam, other)), "拒绝追加票后不写逐题正式分");
   const blankDisputes = await (await request("arbitrator", disputesRoute + "?blockId=" + blankId)).json();
   const [dispute] = blankDisputes.data;
   assert.deepEqual(dispute.questionNumbers, [11]);
