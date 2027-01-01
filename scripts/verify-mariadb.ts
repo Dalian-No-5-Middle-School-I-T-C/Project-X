@@ -579,7 +579,7 @@ async function main(): Promise<void> {
       }
 
       // 批量改分在锁外读到旧答题卡后，若锁等待期间计分规则变化，锁内必须重读并拒绝旧规则结果。
-      const ruleCardId = "score_batch_rule_lock_ci";
+      const ruleCardId = "score_batch_rule_ci";
       const ruleBlockId = "score_batch_rule_obj";
       await db.run(
         "INSERT INTO answer_cards (id, title, subject, subject_label) VALUES (?, ?, ?, ?)",
