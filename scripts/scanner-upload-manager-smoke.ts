@@ -452,6 +452,32 @@ async function main() {
           pages: [{ pageNum: 1, side: "front", groupId: "0", recordId: "rec_1", getBlob: async () => blob() }],
         });
         assert((await waitTerminal(reuseMgr, reuseId)).status === "done", "复用扫描识别结果的上传应完成");
+        const reopened = createScannerUploadManager(deps({
+          remoteFetch: async (url, init) => {
+            if (url === "/api/scanner/upload/sessions/reuse/saved-scores") return jsonRes({
+              cardId: "card_1", examId: 7, scores: [{ studentNumber: "82048", recordIds: ["tok1"],
+                totalScore: 9, objectiveScore: 3, subjectiveScore: 6 }],
+            });
+            assert(url === "/api/scanner/upload/sessions/reuse/regrade", "重判必须使用上传回执中的服务器会话");
+            assert(JSON.parse(String(init?.body)).recordId === "tok1", "使用服务器原卷编号");
+            return jsonRes({ saved: true, totalScore: 8, objectiveScore: 3, subjectiveScore: 5 });
+          },
+        }));
+        const official = await reopened.regradeUploaded("card_1", "scan-reuse", "0", "82048", TEST_CARD_VERSION);
+        assert(official?.totalScore === 8 && official.subjectiveScore === 5, "重启后按上传回执取回服务器正式分数");
+        const preview = { groupId: "0", studentId: "82048", saved: false, totalScore: 0 } as import("../src/shared/scanPages").ScanBatchResult;
+        assert(await reopened.refreshUploadedScores("card_1", "scan-reuse", [preview], 8) === 1 && !preview.saved, "不能串用其他考试的成绩");
+        assert(await reopened.refreshUploadedScores("card_1", "scan-reuse", [preview], 7) === 0
+          && preview.saved && preview.totalScore === 9, "重新打开应读到服务器后续人工改分");
+        // 受损的本机回执必须被转换为可读业务报错，而不是抛出原始 JSON/Zod 异常。
+        globalThis.localStorage.setItem("projectx-upload-receipt/" + JSON.stringify(["card_1", "scan-reuse", "0"]), "{bad-json");
+        let corruptedMsg = "";
+        try {
+          await reopened.regradeUploaded("card_1", "scan-reuse", "0", "82048", TEST_CARD_VERSION);
+        } catch (err) {
+          corruptedMsg = err instanceof Error ? err.message : String(err);
+        }
+        assert(corruptedMsg.includes("回执已损坏"), `损坏回执应给出可读错误，实际=${corruptedMsg}`);
         assert(localCalls.some(u => u.includes("/upload-payload")), "扫描上传应先读取 upload-payload");
         assert(!localCalls.some(u => u.includes("/recognition")), "扫描上传不应再调用 /recognition");
       } finally {
@@ -1708,6 +1734,108 @@ async function main() {
     mgr.retryFailed(id);
     assert((await waitTerminal(mgr, id)).status === "done", "manual retry completes remaining crops");
     assert(Number(reads) === 2 && Number(recognitions) === 2 && Number(images) === 2 && Number(crops) === 5, "stale image retry prepares and binds a new original");
+  }
+  // 改答案后单页 cardVersion 变成新值，只要版面指纹一致就能继续复用识别结果；
+  // 完成/保存也把版面指纹交给服务端；在途任务取消必须真正中断请求。
+  {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const values = new Map<string, string>();
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => { values.set(key, value); },
+      removeItem: (key: string) => { values.delete(key); },
+    } });
+    try {
+    const layoutA = "aaaaaaaaaaaaaaaaaaaaaaaa";
+    let layoutPayload: Record<string, unknown> = {
+      status: "ok", correctionRevision: 1, cardVersion: "ffffffffffffffffffffffff",
+      layoutFingerprint: layoutA, gradingVersion: "bbbbbbbbbbbbbbbbbbbbbbbb",
+      studentId: { status: "ok", value: "82048" }, questions: [], subjectiveQuestions: [],
+      geometry: { imageWidth: 100, imageHeight: 100, imageToLayout: [1, 0, 0, 0, 1, 0, 0, 0, 1], layoutToImage: [1, 0, 0, 0, 1, 0, 0, 0, 1] },
+    };
+    const completeBodies: Array<Record<string, unknown>> = [];
+    const mgr = createScannerUploadManager(deps({
+      localFetch: async (url) => {
+        assert(String(url).includes("/upload-payload"), "复用路径不应再调本机识别: " + url);
+        return jsonRes(layoutPayload);
+      },
+      remoteFetch: async (url, init) => {
+        if (url.endsWith(SESSIONS)) return jsonRes({ sessionId: "layout-reuse", uploadTokens: ["t1"] });
+        if (url.endsWith(COMPLETE)) { completeBodies.push(JSON.parse(String(init?.body))); return jsonRes({ ok: true }); }
+        return jsonRes({ ok: true });
+      },
+    }));
+    const id = mgr.startUpload({
+      kind: "scan", cardId: "card_1", cardVersion: TEST_CARD_VERSION,
+      layoutFingerprint: layoutA, name: "扫描_版面复用", localSessionId: "layout-reuse", identityMode: "strict",
+      pages: [{ pageNum: 1, side: "front", groupId: "0", recordId: "rec_layout", getCorrection: async () => undefined, getBlob: async () => blob() }],
+    });
+    const reuseResult = await waitTerminal(mgr, id);
+    assert(reuseResult.status === "done", `单页混合哈希变化但版面一致时复用识别结果（${reuseResult.status}/${reuseResult.message}）`);
+    assert(completeBodies.at(-1)?.layoutFingerprint === layoutA, "complete 上报版面指纹");
+    assert((await mgr.saveSession(id, "layout-reuse")).ok, "保存会话成功");
+    assert(completeBodies.at(-1)?.layoutFingerprint === layoutA, "saveSession 上报版面指纹");
+
+    layoutPayload = { ...layoutPayload, layoutFingerprint: "cccccccccccccccccccccccc" };
+    const rejected = createScannerUploadManager(deps({
+      localFetch: async (url) => String(url).includes("/upload-payload") ? jsonRes(layoutPayload) : jsonRes({}),
+      remoteFetch: async (url) => url.endsWith(SESSIONS) ? jsonRes({ sessionId: "layout-reject", uploadTokens: ["t1"] }) : jsonRes({ ok: true }),
+    }));
+    const badId = rejected.startUpload({
+      kind: "scan", cardId: "card_1", cardVersion: TEST_CARD_VERSION,
+      layoutFingerprint: layoutA, name: "扫描_版面变化", localSessionId: "layout-reject", identityMode: "strict",
+      pages: [{ pageNum: 1, side: "front", groupId: "0", recordId: "rec_bad", getCorrection: async () => undefined, getBlob: async () => blob() }],
+    });
+    const bad = await waitTerminal(rejected, badId);
+    assert(bad.status === "error" && bad.message.includes("版式已变化"), "版面指纹不一致时拒绝复用缓存");
+    } finally {
+      if (previous) Object.defineProperty(globalThis, "localStorage", previous);
+      else Reflect.deleteProperty(globalThis, "localStorage");
+    }
+  }
+  {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const values = new Map<string, string>();
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => { values.set(key, value); },
+      removeItem: (key: string) => { values.delete(key); },
+    } });
+    try {
+    // 在途任务点「全部取消」必须真正中断请求并进入已取消。
+    let aborted = false;
+    const mgr = createScannerUploadManager(deps({
+      remoteFetch: async (url, init) => {
+        if (url.endsWith(SESSIONS)) return jsonRes({ sessionId: "cancel-live", uploadTokens: ["t1"] });
+        if (url.endsWith(PAGES)) {
+          await new Promise<void>((_, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              aborted = true;
+              reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+            }, { once: true });
+          });
+        }
+        return jsonRes({ ok: true });
+      },
+    }));
+    const id = mgr.startUpload({
+      kind: "scan", cardId: "card_1", cardVersion: TEST_CARD_VERSION, name: "扫描_在途取消",
+      localSessionId: "cancel-live", identityMode: "strict",
+      pages: [{ pageNum: 1, side: "front", groupId: "0", getBlob: async () => blob() }],
+    });
+    const cancelDeadline = Date.now() + 3_000;
+    while (mgr.getState().jobs.find((job) => job.id === id)?.status !== "uploading") {
+      if (Date.now() > cancelDeadline) throw new Error("等待上传中超时");
+      await sleepReal(5);
+    }
+    mgr.cancelJob(id);
+    await sleepReal(20);
+    assert(mgr.getState().jobs.find((job) => job.id === id)?.status === "cancelled", "在途任务取消后保持 cancelled");
+    assert(aborted, "在途请求收到 abort 信号并真正中断");
+    } finally {
+      if (previous) Object.defineProperty(globalThis, "localStorage", previous);
+      else Reflect.deleteProperty(globalThis, "localStorage");
+    }
   }
   console.log("scanner-upload-manager-smoke: 全部通过");
 }

@@ -249,6 +249,7 @@ function ScannerAppInner({ onUploadRegion }: { onUploadRegion: (node: HTMLDivEle
   }
 
   if (page === "postprocess" && selectedCardId) {
+
     return (
       <ScannerPostprocessPage
         onUploadRegion={onUploadRegion}
@@ -259,6 +260,7 @@ function ScannerAppInner({ onUploadRegion }: { onUploadRegion: (node: HTMLDivEle
         examServerUrl={selectedExamServerUrl}
         sessions={postSessions}
         userId={user?.id ?? null}
+        onSessionRemoved={(sessionId) => setPostSessions(prev => prev.filter(item => item.sessionId !== sessionId))}
         onSessionsEmptied={sessionIds => {
           if (
             currentUserIdRef.current !== user.id

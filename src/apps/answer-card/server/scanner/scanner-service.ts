@@ -6,10 +6,10 @@ import {
   createSession, createScanRecordAtomic, getSession, getScanRecord, listScanRecords,
   getNextPendingScanRecord,
   updateScanOcrResult, updateScanQuality, transitionPendingToScanning, failUnfinishedScanRecords,
-  upsertRecognitionResult, rememberSessionCardVersion,
+  upsertRecognitionResult, rememberSessionVersions, recordSessionRecognitionVersions,
   type ScanRecord
 } from "../database/scan-store";
-import { cardFingerprint } from "../../../../shared/cardVersion";
+import { cardFingerprint, gradingVersion, layoutFingerprint } from "../../../../shared/cardVersion";
 import type { LiveObjectiveAnswerSummary, ScanPage, ScanProgressEvent, ScanSessionConfig } from "./scanner-types";
 import { markSessionTerminal } from "./sessionWarnings";
 import { beginScanWorker, endScanWorker } from "./scanWorkers";
@@ -179,7 +179,9 @@ export async function runScanSession(
       if (!preScan || preScan.status !== "pending") {
         return { ok: false as const, session: preScan };
       }
-      await rememberSessionCardVersion(sessionId, initialCardVersion);
+      await rememberSessionVersions(sessionId, {
+        cardVersion: initialCardVersion, layoutFingerprint: layoutFingerprint(card), gradingVersion: gradingVersion(card),
+      });
       const transitioned = await transitionPendingToScanning(sessionId);
       return { ok: transitioned, session: preScan };
     });
@@ -810,7 +812,13 @@ export async function runOcrOnSession(
   }
   const { card, layout, layoutPath: currentLayoutPath } = prepared;
   // 识别用的就是这一版卡。补传若改报「现在库里的卡」，版本守卫会把旧版面识别当成新版放行。
-  await enqueueScannerSubmission(() => rememberSessionCardVersion(sessionId, cardFingerprint(card)));
+  // 只重识别单张失败卷时不改写整批会话的版式与版本来源：改版后重试 1 张纸不能把同批
+  // 其余未重识别的卷子一起标成新版；未重识别的旧页仍由入库前的逐页核验拦截。
+  if (!retry?.recordIds) {
+    await enqueueScannerSubmission(() => recordSessionRecognitionVersions(sessionId, {
+      cardVersion: cardFingerprint(card), layoutFingerprint: layoutFingerprint(card), gradingVersion: gradingVersion(card),
+    }));
+  }
   const session = await getSession(sessionId);
   const studentIdsByGroup = new Map<number, string>();
   // ③（issue #331）：整批一张红笔分数都没读到，说明色彩模式或笔迹出了问题，
@@ -835,7 +843,7 @@ export async function runOcrOnSession(
         const record = await getScanRecord(listedRecord.id);
         if (!record || record.session_id !== sessionId || !record.image_path) continue;
         const currentCard = await findCardForLayout(cardId);
-        if (!currentCard || cardFingerprint(currentCard) !== cardFingerprint(card)) throw new Error("识别期间答题卡版本已变化，请重新识别");
+        if (!currentCard || layoutFingerprint(currentCard) !== layoutFingerprint(card)) throw new Error("识别期间答题卡版式已变化，请重新识别");
         const { groupIndex, layoutPage, unusedSide } = mapScanPageToLayout(
           record.page_num,
           record.side,

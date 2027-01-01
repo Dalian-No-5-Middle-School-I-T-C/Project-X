@@ -61,15 +61,25 @@ export async function recomputeExamRankings(db: DbAdapter, examId: number): Prom
     (row, rank) => ranks.set(row.id, rank)
   );
 
-  for (const student of allStudents) {
-    const rank = ranks.get(student.id) ?? 1;
-    await db.run(
-      "UPDATE student_scores SET `rank` = ?, percentile = ? WHERE id = ?",
-      rank,
-      rankPercentile(rank, n),
-      student.id
-    );
-  }
+  // 每人五个绑定参数。先算全场名次，再在同一事务内分页写回。
+  const batchSize = 500;
+  const writeRanks = async (tx: DbAdapter) => {
+    for (let start = 0; start < n; start += batchSize) {
+      const ids = allStudents.slice(start, start + batchSize).map(row => row.id);
+      const cases = ids.map(() => "WHEN ? THEN ?").join(" ");
+      await tx.run(
+        `UPDATE student_scores
+         SET \`rank\` = CASE id ${cases} ELSE \`rank\` END,
+             percentile = CASE id ${cases} ELSE percentile END
+         WHERE id IN (${ids.map(() => "?").join(",")})`,
+        ...ids.flatMap(id => [id, ranks.get(id)!]),
+        ...ids.flatMap(id => [id, rankPercentile(ranks.get(id)!, n)]),
+        ...ids
+      );
+    }
+  };
+  if (n <= batchSize || db.transactionBound || db.hasOpenTransaction?.()) await writeRanks(db);
+  else await db.transaction(writeRanks);
 
   let assignedScoresRecalculated = true;
   let assignedScoreError: string | undefined;
@@ -83,4 +93,63 @@ export async function recomputeExamRankings(db: DbAdapter, examId: number): Prom
   }
   analysisCache.invalidateExam(examId);
   return { rankingsRecalculated: true, assignedScoresRecalculated, assignedScoreError };
+}
+
+type RankingWaiter = {
+  request: number;
+  resolve: (result: RankingRecalcResult) => void;
+  reject: (error: unknown) => void;
+};
+
+type RankingQueueState = {
+  requested: number;
+  completed: number;
+  running: boolean;
+  waiters: RankingWaiter[];
+};
+
+const rankingQueues = new Map<number, RankingQueueState>();
+
+/**
+ * 按考试合并在途排名重算。请求落在同一次查询期间时只追加一次后续重算，
+ * 每个调用方都等到覆盖自己提交序号的那一轮完成，避免复用旧 Promise 漏掉新分数。
+ */
+export function recomputeExamRankingsCoalesced(db: DbAdapter, examId: number): Promise<RankingRecalcResult> {
+  let state = rankingQueues.get(examId);
+  if (!state) {
+    state = { requested: 0, completed: 0, running: false, waiters: [] };
+    rankingQueues.set(examId, state);
+  }
+  state.requested += 1;
+  const request = state.requested;
+  const result = new Promise<RankingRecalcResult>((resolve, reject) => {
+    state!.waiters.push({ request, resolve, reject });
+  });
+  if (!state.running) {
+    state.running = true;
+    void drainRankingQueue(state, db, examId);
+  }
+  return result;
+}
+
+async function drainRankingQueue(state: RankingQueueState, db: DbAdapter, examId: number): Promise<void> {
+  while (state.requested > state.completed) {
+    const target = state.requested;
+    let result: RankingRecalcResult | undefined;
+    let failure: unknown;
+    try {
+      result = await recomputeExamRankings(db, examId);
+    } catch (error) {
+      failure = error;
+    }
+    state.completed = target;
+    const ready = state.waiters.filter((waiter) => waiter.request <= target);
+    state.waiters = state.waiters.filter((waiter) => waiter.request > target);
+    for (const waiter of ready) {
+      if (result) waiter.resolve(result);
+      else waiter.reject(failure);
+    }
+  }
+  state.running = false;
+  if (state.waiters.length === 0) rankingQueues.delete(examId);
 }

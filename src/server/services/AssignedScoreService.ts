@@ -97,9 +97,9 @@ export class AssignedScoreService {
   /**
    * 对整场考试执行赋分重算。
    * 传入外部 db（如事务适配器）时在调用方事务内执行；未传时使用自身连接。
-   * 赋分批量更新使用单条 CASE WHEN 语句（语句级原子性）：
-   * 任一学生失败则整条语句回滚，不会残留“部分新口径、部分旧口径”的混合状态；
-   * 天然兼容 SQLite 与 MariaDB（不依赖 SAVEPOINT 的预处理差异）。
+   * 按 500 人分批以 CASE WHEN 写入，避免触发 SQLite 变量上限；
+   * 超过单批时，独立调用走事务、外层事务内走 SAVEPOINT（兼容 SQLite 与 MariaDB），
+   * 确保任一批次失败时全体学生保持原赋分，不残留半新半旧状态。
    */
   async recalculateAll(examId: number, db: DbAdapter = this.db): Promise<{ updated: number; skipped: number }> {
     const formula = await this.getFormula(examId, db);
@@ -144,21 +144,45 @@ export class AssignedScoreService {
     const skipped = students.length - pending.length;
 
     if (pending.length > 0) {
-      // 单条 UPDATE 内以 CASE WHEN 逐学生赋值：任一学生（触发器/约束）失败，
-      // 数据库回滚整条语句，所有学生保持原赋分。
-      // 参数数量 = 2n + 1 + n；SQLite 默认变量上限 32766、MariaDB 预编译上限更高，
-      // 单场考试数千学生以内均安全（学校场景远低于此）。
-      const cases = pending.map(() => "WHEN student_id = ? THEN ?").join(" ");
-      const ids = pending.map((p) => p.studentId);
-      const params: unknown[] = [];
-      for (const p of pending) params.push(p.studentId, p.assigned);
-      params.push(examId, ...ids);
-      await db.run(
-        `UPDATE student_scores
-         SET assigned_score = CASE ${cases} ELSE assigned_score END
-         WHERE exam_id = ? AND student_id IN (${ids.map(() => "?").join(",")})`,
-        ...params
-      );
+      // 按 500 人分批写入（每批 3n+1 = 1501 参数，远低于 SQLite 32766 变量上限），
+      // 并在同一事务内执行，保证任一批次失败时全体学生保持原赋分。
+      const batchSize = 500;
+      const writeAssigned = async (tx: DbAdapter) => {
+        for (let start = 0; start < pending.length; start += batchSize) {
+          const batch = pending.slice(start, start + batchSize);
+          const cases = batch.map(() => "WHEN student_id = ? THEN ?").join(" ");
+          const ids = batch.map((p) => p.studentId);
+          const params: unknown[] = [];
+          for (const p of batch) params.push(p.studentId, p.assigned);
+          params.push(examId, ...ids);
+          await tx.run(
+            `UPDATE student_scores
+             SET assigned_score = CASE ${cases} ELSE assigned_score END
+             WHERE exam_id = ? AND student_id IN (${ids.map(() => "?").join(",")})`,
+            ...params
+          );
+        }
+      };
+      if (pending.length <= batchSize) {
+        await writeAssigned(db);
+      } else if (db.transactionBound || db.hasOpenTransaction?.()) {
+        // 复用外层事务时，调用方可能捕获赋分异常并继续提交外层事务（如 score-editing.ts）；
+        // 用 SAVEPOINT 保证多批写入整体原子，避免前批已写、后批失败导致半新半旧。
+        const savepoint = "px_assigned_recalc";
+        await db.exec(`SAVEPOINT ${savepoint}`);
+        try {
+          await writeAssigned(db);
+          await db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+        } catch (err) {
+          try {
+            await db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+            await db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+          } catch { /* ignore cleanup error; rethrow original */ }
+          throw err;
+        }
+      } else {
+        await db.transaction(writeAssigned);
+      }
     }
 
     return { updated: pending.length, skipped };

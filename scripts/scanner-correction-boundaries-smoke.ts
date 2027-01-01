@@ -31,7 +31,7 @@ try {
   const changed = await sharp({ create: { width: 2100, height: 2970, channels: 3, background: "red" } }).png().toBuffer();
   async function createSession(name: string) {
     const session = await store.createSession(card.id, name);
-    await db.run("UPDATE twain_scan_sessions SET card_version=?,version_source='native',status='completed' WHERE id=?", info.version, session.id);
+    await db.run("UPDATE twain_scan_sessions SET card_version=?,version_source='upload',status='completed' WHERE id=?", info.version, session.id);
     return session;
   }
   async function addPage(sessionId: string, number: string, index = 1, confidence = 1) {
@@ -122,6 +122,42 @@ try {
   assert.equal(JSON.parse(admittedReceipt!.result_json!).needsReviewCount, 1, "入库的回执仍带复核计数");
   assert.equal((await db.get<{ state: string }>("SELECT state FROM scanner_submissions WHERE session_id=?", low.id))!.state, "saved", "存疑卷点名保存即入库");
   assert.equal(Number((await score("91002"))!.total_score), 5, "存疑卷照常写正式成绩");
+  const lowStudent = (await db.get<{ id: number }>("SELECT id FROM users WHERE student_number='91002'"))!;
+  await db.run(
+    `INSERT INTO scanner_submissions
+     (exam_id, session_id, group_id, student_number, student_id, state, pages_json, result_json)
+     VALUES (?, ?, ?, ?, ?, 'saved', ?, ?)`,
+    exam.id, "historical-review-receipt", "0", "90002-old", lowStudent.id,
+    JSON.stringify([{ recordId: "historical-page" }]), JSON.stringify({ needsReviewCount: 1 }),
+  );
+  const reviewDoc = await correction.studentCorrection(card, exam.id, lowStudent.id);
+  const lowCell = reviewDoc.pages[0];
+  const lowOption = lowCell.layout.elements.find((cell) =>
+    cell.type === "objective_option" && cell.questionNumber === 1 && cell.option === "A"
+  );
+  assert(lowOption, "低置信度验证卷必须包含选项 A");
+  await correction.saveStudentCorrection(card, exam.id, lowStudent.id, [{
+    sourceId: lowCell.sourceId,
+    revision: lowCell.revision,
+    selected: lowCell.selected,
+    touched: [lowOption.id],
+  }], null);
+  const confirmedReceipt = await db.get<{ result_json: string }>(
+    "SELECT result_json FROM scanner_submissions WHERE session_id = ?",
+    low.id,
+  );
+  assert.equal(JSON.parse(confirmedReceipt!.result_json).needsReviewCount, 0,
+    "Web 确认低置信度答案后同步清零保存回执的复核计数");
+  const historicalReceipt = await db.get<{ result_json: string }>(
+    "SELECT result_json FROM scanner_submissions WHERE session_id = 'historical-review-receipt'",
+  );
+  assert.equal(JSON.parse(historicalReceipt!.result_json).needsReviewCount, 1,
+    "确认当前卷时不能改写同一学生的历史原卷回执");
+  await db.run("DELETE FROM scanner_submissions WHERE session_id = 'historical-review-receipt'");
+  const { AnalysisRepository } = await import("../src/server/repositories/AnalysisRepository");
+  const scoreTable = await new AnalysisRepository().getScoreTableData(exam.id);
+  assert.equal(scoreTable.rows.find((row: any) => row.studentNumber === "91002")?.needsReview, false,
+    "确认后的成绩表需要复核标记随当前订正状态刷新");
   // 入库之后本机订正让位给成绩修改侧，不能再改出两份不一致的成绩。
   const lowDoc = await correction.sessionCorrection(card, low.id, "0", true);
   const late = await request(low.id, "groups/0/correction", { pages: edits(lowDoc).map(page => ({ ...page, touched: page.selected })) }, "PUT");
@@ -166,5 +202,38 @@ try {
       assert.equal(reads, refresh, "one whole-session read per refresh");
     }
   } finally { db.all = all; }
-  console.log(`PASS scanner correction boundaries (${db.dialect}): current-version provenance, lock-time source change, re-verification, selected-save rejection/recovery, sibling isolation and concurrent evidence cache`);
+  // 判分规则（答案/分值）变化不改版面指纹：打开订正后规则被改，保存必须按 gradingVersion 拦下。
+  const gradingGuard = await createSession("grading version guard");
+  const guardRecord = await addPage(gradingGuard.id, "91008");
+  await processScannerSession(card, gradingGuard.id, "validate");
+  await correction.storeCorrectionPage(card, "twain_scan_record", guardRecord.id, recognition("91008"));
+  const guardDoc = await correction.sessionCorrection(card, gradingGuard.id, "0", false);
+  const changedCard = (await new CardRepository().findById(card.id))!;
+  const objectiveIndex = changedCard.bodyBlocks.findIndex(block => block.type === "objective");
+  assert(objectiveIndex >= 0, "夹具必须有客观题块");
+  const originalBlockJson = JSON.stringify(changedCard.bodyBlocks[objectiveIndex]);
+  const mutableBlock = changedCard.bodyBlocks[objectiveIndex] as {
+    answerKey?: Record<string, string[]>;
+    questions?: Array<{ questionNumber: number; answerKey?: string[] }>;
+  };
+  const flippedKey = mutableBlock.answerKey?.["1"]?.[0] === "B" ? ["A"] : ["B"];
+  mutableBlock.answerKey = { ...(mutableBlock.answerKey ?? {}), "1": flippedKey };
+  for (const question of mutableBlock.questions ?? []) {
+    if (question.questionNumber === 1) question.answerKey = [...flippedKey];
+  }
+  await new CardRepository().updateCard(changedCard);
+  try {
+    await assert.rejects(
+      correction.saveSessionCorrection(card, gradingGuard.id, "0", edits(guardDoc), null, false),
+      /判分规则已变化/,
+    );
+  } finally {
+    const restoredCard = (await new CardRepository().findById(card.id))!;
+    const restoredIndex = restoredCard.bodyBlocks.findIndex(block => block.type === "objective");
+    if (restoredIndex >= 0) {
+      restoredCard.bodyBlocks[restoredIndex] = JSON.parse(originalBlockJson);
+      await new CardRepository().updateCard(restoredCard);
+    }
+  }
+  console.log(`PASS scanner correction boundaries (${db.dialect}): current-version provenance, lock-time source change, re-verification, selected-save rejection/recovery, sibling isolation, concurrent evidence cache and grading-version guard`);
 } finally { await fixture.close(); }

@@ -81,6 +81,20 @@ async function main(): Promise<void> {
     assert.deepEqual(await db.all("SELECT version, name FROM schema_migrations ORDER BY version"), migrations);
     console.log("PASS: fresh schema, migrations, repeated initialization");
 
+    {
+      await db.exec("ALTER TABLE twain_scan_sessions DROP COLUMN layout_fingerprint, DROP COLUMN grading_version");
+      await db.exec("DROP TABLE scan_correction_pages");
+      await db.run("DELETE FROM schema_migrations WHERE version IN (62, 64, 74)");
+      const migrationConnection = await (await import("mysql2/promise")).createConnection(getMariadbConfig());
+      try { await runMariadbMigrations(migrationConnection); } finally { await migrationConnection.end(); }
+      assert.ok(await db.get("SHOW COLUMNS FROM twain_scan_sessions LIKE 'layout_fingerprint'"));
+      assert.ok(await db.get("SHOW COLUMNS FROM twain_scan_sessions LIKE 'grading_version'"));
+      assert.ok(await db.get("SHOW COLUMNS FROM scan_correction_pages LIKE 'layout_fingerprint'"));
+      assert.ok(await db.get("SHOW COLUMNS FROM scan_correction_pages LIKE 'grading_version'"));
+      assert.ok(await db.get("SELECT version FROM schema_migrations WHERE version = 74"));
+      console.log("PASS: v61 upgrade adds independent layout and grading versions exactly once");
+    }
+
     // v69 backfill must not join text identifiers across mixed collations (PR #373 P1).
     {
       const recordId = "v69-mixed-collation-record";
@@ -403,22 +417,36 @@ async function main(): Promise<void> {
     await db.run("INSERT INTO student_scores (exam_id, student_id, total_score) VALUES (?, ?, 50)", publicationExam.id, student.lastInsertRowid);
     console.log("PASS: partial publication (no scope, missing participant retained, empty-score rejection)");
     await db.run("INSERT INTO scanner_submissions (exam_id, session_id, group_id, student_number, state, pages_json) VALUES (?, 'session_ci', 'group_ci', '09210001', 'saved', '[]')", exam.lastInsertRowid);
-    assert.deepEqual(await findSavedScannerOwners(db, "session_ci", "group_ci", "09210001", "receipt_ci"),
+    assert.deepEqual(await findSavedScannerOwners(db, "session_ci", "group_ci", "09210001", "receipt_ci"), [],
+      "未绑定 student_id 的旧回执不得仅按当前学号推断归属");
+    await db.run("UPDATE scanner_submissions SET student_id = ? WHERE exam_id = ? AND session_id = 'session_ci' AND group_id = 'group_ci'",
+      student.lastInsertRowid, exam.lastInsertRowid);
+    assert.deepEqual(await findSavedScannerOwners(db, "session_ci", "group_ci", "09210001", "receipt_ci", Number(student.lastInsertRowid)),
       [{ exam_id: exam.lastInsertRowid, student_id: student.lastInsertRowid }]);
-    assert.equal((await findSavedScannerOwners(db, "session_ci", "group_ci", "09210002", "receipt_ci")).length, 0);
-    assert.equal((await findSavedScannerOwners(db, "session_ci", "group_ci", "09210001", "other_card")).length, 0);
+    assert.equal((await findSavedScannerOwners(db, "session_ci", "group_ci", "09210002", "receipt_ci", Number(student.lastInsertRowid))).length, 0);
+    assert.equal((await findSavedScannerOwners(db, "session_ci", "group_ci", "09210001", "other_card", Number(student.lastInsertRowid))).length, 0);
     // 复核 CR2/CR4：「按回执判定页面归属」与「归档考试不算未绑定」两条新谓词必须在真库可执行。
     const { savedReceiptOwnerOfPage } = await import("../src/server/services/scannerSubmissions");
     await db.run("UPDATE scanner_submissions SET pages_json = ? WHERE session_id = 'session_ci' AND group_id = 'group_ci'",
       JSON.stringify([{ recordId: "page_ci", pageNum: 1, side: "front", layoutPage: 1 }]));
     assert.deepEqual(await savedReceiptOwnerOfPage("session_ci", "page_ci"),
-      { exam_id: Number(exam.lastInsertRowid), group_id: "group_ci", student_number: "09210001", state: "saved" });
+      {
+        exam_id: Number(exam.lastInsertRowid), group_id: "group_ci", student_number: "09210001",
+        student_id: Number(student.lastInsertRowid),
+        pages_json: JSON.stringify([{ recordId: "page_ci", pageNum: 1, side: "front", layoutPage: 1 }]),
+        result_json: null, state: "saved",
+      });
     assert.equal(await savedReceiptOwnerOfPage("session_ci", "other_page"), null);
     // 已归档的相同重传不再作为已入库卷，但上传入口仍须保护其页面，避免重试把它重新激活。
     await db.run("UPDATE scanner_submissions SET state = 'discarded' WHERE session_id = 'session_ci' AND group_id = 'group_ci'");
     assert.equal(await savedReceiptOwnerOfPage("session_ci", "page_ci"), null);
     assert.deepEqual(await savedReceiptOwnerOfPage("session_ci", "page_ci", true),
-      { exam_id: Number(exam.lastInsertRowid), group_id: "group_ci", student_number: "09210001", state: "discarded" });
+      {
+        exam_id: Number(exam.lastInsertRowid), group_id: "group_ci", student_number: "09210001",
+        student_id: Number(student.lastInsertRowid),
+        pages_json: JSON.stringify([{ recordId: "page_ci", pageNum: 1, side: "front", layoutPage: 1 }]),
+        result_json: null, state: "discarded",
+      });
     assert.equal(await savedReceiptOwnerOfPage("session_ci", "other_page", true), null);
     await db.run("UPDATE scanner_submissions SET state = 'saved' WHERE session_id = 'session_ci' AND group_id = 'group_ci'");
     const { resolveScannerExam } = await import("../src/server/services/scannerExam");
@@ -435,7 +463,24 @@ async function main(): Promise<void> {
     const { default: express } = await import("express");
     const { default: scoreEditingRouter } = await import("../src/server/routes/score-editing");
     const app = express();
-    app.use((req, _res, next) => { req.user = { id: student.lastInsertRowid, role_name: "admin" } as any; next(); });
+    let resolveBatchArrival!: () => void;
+    const batchArrived = new Promise<void>((resolve) => { resolveBatchArrival = resolve; });
+    let resolveSecondBatchArrival!: () => void;
+    const secondBatchArrived = new Promise<void>((resolve) => { resolveSecondBatchArrival = resolve; });
+    let batchRequestCount = 0;
+    app.use(express.json({ limit: "1mb" }));
+    app.use((req, _res, next) => {
+      req.user = { id: student.lastInsertRowid, role_id: 1, role_name: "admin" } as any;
+      next();
+    });
+    app.use((req, _res, next) => {
+      if (req.method === "POST" && req.path.endsWith("/scores/batch")) {
+        batchRequestCount += 1;
+        if (batchRequestCount === 1) resolveBatchArrival();
+        if (batchRequestCount === 2) resolveSecondBatchArrival();
+      }
+      next();
+    });
     app.use("/api/exams", scoreEditingRouter);
     const httpServer = app.listen(0, "127.0.0.1");
     await new Promise<void>((resolve) => httpServer.once("listening", resolve));
@@ -446,6 +491,164 @@ async function main(): Promise<void> {
         assert.equal(response.status, 200);
         const matches = await response.json() as Array<{ id: number }>;
         assert.deepEqual(matches.map(row => row.id), [student.lastInsertRowid]);
+      }
+
+      // 批量送分/加分必须先拿 exams 行锁再读成绩。否则 MariaDB 的快照会停在另一个
+      // 重判事务提交前，等它提交后再用旧分写回，形成丢失更新。
+      const lockCardId = "score_batch_lock_ci";
+      const lockBlockId = "score_batch_lock_obj";
+      const lockStudentId = Number(student.lastInsertRowid);
+      await db.run(
+        "INSERT INTO answer_cards (id, title, subject, subject_label) VALUES (?, ?, ?, ?)",
+        lockCardId, "批量送分行锁回归", "shuxue", "数学",
+      );
+      await db.run(
+        `INSERT INTO objective_blocks
+         (id, card_id, sort_order, title, question_start, question_count, option_count, mode, score_per_question)
+         VALUES (?, ?, 0, '客观题', 1, 1, 4, 'single', 5)`,
+        lockBlockId, lockCardId,
+      );
+      await db.run(
+        `INSERT INTO objective_questions
+         (block_id, question_number, sort_order, mode, option_count, score, scoring_rule_json)
+         VALUES (?, 1, 0, 'single', 4, 5, NULL)`,
+        lockBlockId,
+      );
+      await db.run(
+        "INSERT INTO objective_answer_keys (block_id, question_number, correct_options) VALUES (?, 1, ?)",
+        lockBlockId, JSON.stringify(["A"]),
+      );
+      const lockExam = await db.run("INSERT INTO exams (name, card_id) VALUES (?, ?)", "批量送分行锁回归", lockCardId);
+      const lockExamId = Number(lockExam.lastInsertRowid);
+      await db.run(
+        "INSERT INTO student_scores (exam_id, student_id, objective_score, subjective_score, total_score) VALUES (?, ?, 0, 0, 0)",
+        lockExamId, lockStudentId,
+      );
+      await db.run(
+        `INSERT INTO question_scores
+         (exam_id, student_id, question_number, block_id, score, max_score, score_type, selected_options)
+         VALUES (?, ?, 1, ?, 0, 5, 'objective', ?)`,
+        lockExamId, lockStudentId, lockBlockId, JSON.stringify(["A"]),
+      );
+
+      const { createConnection } = await import("mysql2/promise");
+      const holder = await createConnection(getMariadbConfig());
+      let holderCommitted = false;
+      try {
+        await holder.beginTransaction();
+        await holder.query("UPDATE exams SET id = id WHERE id = ?", [lockExamId]);
+        await holder.query(
+          "UPDATE question_scores SET score = 4 WHERE exam_id = ? AND student_id = ? AND question_number = 1 AND score_type = 'objective'",
+          [lockExamId, lockStudentId],
+        );
+        const batchRequest = fetch(`http://127.0.0.1:${address.port}/api/exams/${lockExamId}/scores/batch`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            studentIds: [lockStudentId],
+            scores: [{ questionNumber: 1, scoreType: "objective", operation: "add", amount: 1 }],
+          }),
+        });
+        await batchArrived;
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        await holder.commit();
+        holderCommitted = true;
+        const batchResponse = await batchRequest;
+        const batchBody = await batchResponse.json() as { updatedCount?: number };
+        assert.equal(batchResponse.status, 200, JSON.stringify(batchBody));
+        assert.equal(batchBody.updatedCount, 1, "并发重判提交后，批量加分仍必须写入最新结果");
+        const finalScore = await db.get<{ score: number }>(
+          "SELECT score FROM question_scores WHERE exam_id = ? AND student_id = ? AND question_number = 1 AND score_type = 'objective'",
+          lockExamId, lockStudentId,
+        );
+        const finalTotal = await db.get<{ total_score: number }>(
+          "SELECT total_score FROM student_scores WHERE exam_id = ? AND student_id = ?",
+          lockExamId, lockStudentId,
+        );
+        assert.equal(Number(finalScore?.score), 5, "批量加分应基于重判后的 4 分得到 5 分，而不是用旧快照覆盖成 1 分");
+        assert.equal(Number(finalTotal?.total_score), 5, "总分必须与逐题分数同步为 5");
+      } finally {
+        if (!holderCommitted) await holder.rollback().catch(() => {});
+        await holder.end();
+        await db.run("DELETE FROM answer_overrides WHERE exam_id = ?", lockExamId);
+        await db.run("DELETE FROM exam_publish_events WHERE exam_id = ?", lockExamId);
+        await db.run("DELETE FROM student_scores WHERE exam_id = ?", lockExamId);
+        await db.run("DELETE FROM question_scores WHERE exam_id = ?", lockExamId);
+        await db.run("DELETE FROM exams WHERE id = ?", lockExamId);
+        await db.run("DELETE FROM answer_cards WHERE id = ?", lockCardId);
+      }
+
+      // 批量改分在锁外读到旧答题卡后，若锁等待期间计分规则变化，锁内必须重读并拒绝旧规则结果。
+      const ruleCardId = "score_batch_rule_ci";
+      const ruleBlockId = "score_batch_rule_obj";
+      await db.run(
+        "INSERT INTO answer_cards (id, title, subject, subject_label) VALUES (?, ?, ?, ?)",
+        ruleCardId, "批量改分规则锁回归", "shuxue", "数学",
+      );
+      const ruleExam = await db.run("INSERT INTO exams (name, card_id) VALUES (?, ?)", "批量改分规则锁回归", ruleCardId);
+      const ruleExamId = Number(ruleExam.lastInsertRowid);
+      await db.run(
+        `INSERT INTO objective_blocks
+         (id, card_id, sort_order, title, question_start, question_count, option_count, mode, score_per_question)
+         VALUES (?, ?, 0, '客观题', 1, 1, 4, 'multiple', 4)`,
+        ruleBlockId, ruleCardId,
+      );
+      await db.run(
+        `INSERT INTO objective_questions
+         (block_id, question_number, sort_order, mode, option_count, score, scoring_rule_json)
+         VALUES (?, 1, 0, 'multiple', 4, 4, ?)`,
+        ruleBlockId, JSON.stringify({ type: "fixed_partial", partialScore: 1 }),
+      );
+      await db.run(
+        "INSERT INTO student_scores (exam_id, student_id, objective_score, subjective_score, total_score) VALUES (?, ?, 2, 0, 2)",
+        ruleExamId, lockStudentId,
+      );
+      await db.run(
+        `INSERT INTO question_scores
+         (exam_id, student_id, question_number, block_id, score, max_score, score_type, selected_options)
+         VALUES (?, ?, 1, ?, 2, 4, 'objective', ?)`,
+        ruleExamId, lockStudentId, ruleBlockId, JSON.stringify(["A", "B"]),
+      );
+      const ruleHolder = await createConnection(getMariadbConfig());
+      let ruleHolderCommitted = false;
+      try {
+        await ruleHolder.beginTransaction();
+        await ruleHolder.query("UPDATE exams SET id = id WHERE id = ?", [ruleExamId]);
+        const ruleBatchRequest = fetch(`http://127.0.0.1:${address.port}/api/exams/${ruleExamId}/scores/batch`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            studentIds: [lockStudentId],
+            scores: [{ questionNumber: 1, scoreType: "objective", operation: "add", amount: 1 }],
+          }),
+        });
+        await secondBatchArrived;
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        // 持锁期间把合法步进从 1 分改为 2 分；旧规则会错误允许 3 分。
+        await db.run(
+          "UPDATE objective_questions SET scoring_rule_json = ? WHERE block_id = ? AND question_number = 1",
+          JSON.stringify({ type: "fixed_partial", partialScore: 2 }), ruleBlockId,
+        );
+        await ruleHolder.commit();
+        ruleHolderCommitted = true;
+        const ruleBatchResponse = await ruleBatchRequest;
+        const ruleBatchBody = await ruleBatchResponse.json() as { message?: string };
+        assert.equal(ruleBatchResponse.status, 409, JSON.stringify(ruleBatchBody));
+        assert.match(ruleBatchBody.message ?? "", /判分规则已变化/);
+        const unchangedRuleScore = await db.get<{ score: number }>(
+          "SELECT score FROM question_scores WHERE exam_id = ? AND student_id = ? AND question_number = 1 AND score_type = 'objective'",
+          ruleExamId, lockStudentId,
+        );
+        assert.equal(Number(unchangedRuleScore?.score), 2, "锁内重载发现规则变化后不得按旧步长写入非法 3 分");
+      } finally {
+        if (!ruleHolderCommitted) await ruleHolder.rollback().catch(() => {});
+        await ruleHolder.end();
+        await db.run("DELETE FROM answer_overrides WHERE exam_id = ?", ruleExamId);
+        await db.run("DELETE FROM exam_publish_events WHERE exam_id = ?", ruleExamId);
+        await db.run("DELETE FROM student_scores WHERE exam_id = ?", ruleExamId);
+        await db.run("DELETE FROM question_scores WHERE exam_id = ?", ruleExamId);
+        await db.run("DELETE FROM exams WHERE id = ?", ruleExamId);
+        await db.run("DELETE FROM answer_cards WHERE id = ?", ruleCardId);
       }
     } finally { await new Promise<void>((resolve, reject) => httpServer.close(error => error ? reject(error) : resolve())); }
 

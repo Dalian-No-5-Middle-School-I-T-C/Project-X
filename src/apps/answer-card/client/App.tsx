@@ -20,9 +20,11 @@ import {
   Menu,
   Moon,
   Plus,
+  Redo2,
   Save,
   Search,
   Settings,
+  Undo2,
   UserCog,
   BookOpen,
   Home,
@@ -143,6 +145,7 @@ import {
   validateCardScores
 } from "../../../shared/cardScoreValidation";
 import { buildLayout } from "../../../shared/layout";
+import { gradingVersion } from "../../../shared/cardVersion";
 import { createBlockId } from "../../../shared/defaultCard";
 import { formatBlankLabel } from "../../../shared/blankLabels";
 import {
@@ -275,6 +278,8 @@ function asArray<T>(value: unknown): T[] {
 
 
 
+const DESIGN_HISTORY_LIMIT = 80;
+
 function App() {
   const { user, loading, hasPermission, persona, teacherRoleOverride, patchUserLocal, refreshUser, isStudent } = useAuth();
   // 皮肤偏好回写（R49）：成功要更新本地权威快照，失败要以服务端为准。
@@ -310,6 +315,58 @@ function App() {
   const autoSaveTimerRef = useRef<number | null>(null);
   const editRevisionRef = useRef(0);
   const savedRevisionRef = useRef(0);
+  type GradingBaseline = {
+    version: string;
+    objectiveSignatures: Map<number, string>;
+    subjectiveSignature: string;
+  };
+  // 上一次落库的判分基线（按卡隔离）：答题卡答案/分值变化落库时识别受影响题号并提示重算（见 persistCardSnapshot）
+  const savedGradingBaselineRef = useRef<Map<string, GradingBaseline>>(new Map());
+  // 待确认状态由基线不推进表达即可（变化在后续手动保存时仍可测出），无需另设标记集合。
+  const [saveImpact, setSaveImpact] = useState<{
+    cardId: string;
+    revision: number;
+    exams: ExamRecord[];
+    allLinkedExamIds: number[];
+    changedObjectiveQuestions: number[];
+    removedObjectiveQuestions: number[];
+    subjectiveChanged: boolean;
+    nextBaseline: GradingBaseline;
+  } | null>(null);
+  const saveImpactOpenRef = useRef(false);
+  saveImpactOpenRef.current = saveImpact !== null;
+  const [regradingImpact, setRegradingImpact] = useState(false);
+  const [saveImpactResult, setSaveImpactResult] = useState<{ tone: "success" | "warning" | "error"; message: string } | null>(null);
+
+  function buildGradingBaseline(source: AnswerCard) {
+    const objectiveSignatures = new Map<number, string>();
+    const subjectiveEntries: Array<{ id: string; number: unknown; score: number }> = [];
+    for (const block of source.bodyBlocks) {
+      if (block.type === "objective") {
+        for (const def of objectiveQuestionDefinitions(block)) {
+          objectiveSignatures.set(def.questionNumber, JSON.stringify({
+            mode: def.mode,
+            optionCount: def.optionCount,
+            score: def.score,
+            answerKey: def.answerKey ?? [],
+            scoringRule: def.scoringRule ?? null,
+          }));
+        }
+      } else if (block.type === "subjective") {
+        for (const q of block.questions) {
+          subjectiveEntries.push({ id: q.id, number: q.number, score: q.score });
+        }
+      }
+    }
+    return {
+      version: gradingVersion(source),
+      objectiveSignatures,
+      subjectiveSignature: JSON.stringify(subjectiveEntries),
+    };
+  }
+  const designHistoryRef = useRef<AnswerCard[]>([]);
+  const designFutureRef = useRef<AnswerCard[]>([]);
+  const [designHistoryVersion, setDesignHistoryVersion] = useState(0);
   const [gradingFiles, setGradingFiles] = useState<File[]>([]);
   const [gradingExamId, setGradingExamId] = useState<string>("");
   const [cardOverride, setCardOverride] = useState(false);  // 阅卷时是否手动覆盖答题卡
@@ -704,6 +761,20 @@ function App() {
     }
   }, [mode, exams.length]);
 
+  // 制卡器内直接新建/导入答题卡时也要有考试列表可选，不能只在考试管理页加载。
+  // loadExams 每次渲染都是新引用，且失败时会持续更新 state；不设一次性标记就会在
+  // 暂无考试或请求失败时无限重发 GET /api/exams。
+  const cardModalExamLoadRef = useRef(false);
+  useEffect(() => {
+    if (!showNewCardModal && !showImportCardModal) {
+      cardModalExamLoadRef.current = false;
+      return;
+    }
+    if (exams.length > 0 || cardModalExamLoadRef.current) return;
+    cardModalExamLoadRef.current = true;
+    void loadExams();
+  }, [showNewCardModal, showImportCardModal, exams.length]);
+
   function clearAutoSaveTimer() {
     if (autoSaveTimerRef.current !== null) {
       window.clearTimeout(autoSaveTimerRef.current);
@@ -714,16 +785,71 @@ function App() {
   function acceptSavedCard(nextCard: AnswerCard | null, state: AutoSaveState = "idle") {
     clearAutoSaveTimer();
     if (nextCard) autoNameBlocks(nextCard);
+    designHistoryRef.current = [];
+    designFutureRef.current = [];
+    setDesignHistoryVersion((version) => version + 1);
     editRevisionRef.current += 1;
     savedRevisionRef.current = editRevisionRef.current;
+    if (nextCard) savedGradingBaselineRef.current.set(nextCard.id, buildGradingBaseline(nextCard));
     latestCardRef.current = nextCard;
     setCard(nextCard);
     setAutoSaveState(nextCard ? state : "idle");
   }
 
+  function syncDesignHistory() {
+    setDesignHistoryVersion((version) => version + 1);
+  }
+
+  function recordDesignSnapshot(snapshot: AnswerCard) {
+    designHistoryRef.current = [...designHistoryRef.current.slice(-(DESIGN_HISTORY_LIMIT - 1)), cloneCard(snapshot)];
+    designFutureRef.current = [];
+    syncDesignHistory();
+  }
+
+  function applyDesignSnapshot(snapshot: AnswerCard) {
+    const current = latestCardRef.current ?? card;
+    if (!current || current.id !== snapshot.id) return;
+    const restored = cloneCard(snapshot);
+    // Undo/redo 恢复内容，但保留当前服务器版本；下一次自动保存会带回新 revision。
+    restored.revision = current.revision;
+    autoNameBlocks(restored);
+    editRevisionRef.current += 1;
+    latestCardRef.current = restored;
+    setCard(restored);
+    setSelectedBlockId((selected) =>
+      selected && restored.bodyBlocks.some((block) => block.id === selected)
+        ? selected
+        : restored.bodyBlocks[0]?.id ?? null
+    );
+    setAutoSaveState("dirty");
+    scheduleAutoSave();
+  }
+
+  function undoCard() {
+    if (!card || isBusy || designHistoryRef.current.length === 0) return;
+    const current = cloneCard(latestCardRef.current ?? card);
+    const previous = designHistoryRef.current[designHistoryRef.current.length - 1];
+    designHistoryRef.current = designHistoryRef.current.slice(0, -1);
+    designFutureRef.current = [...designFutureRef.current.slice(-(DESIGN_HISTORY_LIMIT - 1)), current];
+    applyDesignSnapshot(previous);
+    syncDesignHistory();
+  }
+
+  function redoCard() {
+    if (!card || isBusy || designFutureRef.current.length === 0) return;
+    const current = cloneCard(latestCardRef.current ?? card);
+    const next = designFutureRef.current[designFutureRef.current.length - 1];
+    designFutureRef.current = designFutureRef.current.slice(0, -1);
+    designHistoryRef.current = [...designHistoryRef.current.slice(-(DESIGN_HISTORY_LIMIT - 1)), current];
+    applyDesignSnapshot(next);
+    syncDesignHistory();
+  }
+
   function scheduleAutoSave() {
     clearAutoSaveTimer();
+    if (saveImpactOpenRef.current) return;
     autoSaveTimerRef.current = window.setTimeout(() => {
+      if (saveImpactOpenRef.current) return;
       void flushPendingCardSave("auto");
     }, 1200);
   }
@@ -733,6 +859,7 @@ function App() {
     revision: number,
     source: "auto" | "manual" | "switch" | "pdf" = "manual"
   ): Promise<AnswerCard> {
+    const previousBaseline = savedGradingBaselineRef.current.get(snapshot.id) ?? null;
     setAutoSaveState("saving");
     if (source !== "auto") {
       setIsBusy(true);
@@ -763,7 +890,68 @@ function App() {
         // Saving succeeded; a stale sidebar timestamp is less important than preserving edits.
       }
 
-      if (source === "auto") setStatus("已自动保存");
+      // 答案/分值（判分规则）变化已落库、且本卡有关联的已有成绩/阅卷期考试时，明确提示
+      // 全部关联考试并引导一键重算变动的客观题（保留未改动题目与无关人工改分）。
+      const nextBaseline = buildGradingBaseline(saved);
+      const gradingChanged = previousBaseline !== null && previousBaseline.version !== nextBaseline.version;
+      // 仅当本次手动保存落库时没有更新的未保存编辑才弹窗；否则保留旧基线，待后续最新草稿落库后再完整检测，
+      // 防止自动保存提前推进服务端 revision 导致弹窗一键重算 409 并永久丢失本次改动题号。
+      let impactFetchFailed = false;
+      if (gradingChanged && source === "manual" && stillCurrent && noNewerEdits) {
+        try {
+          const allExams = asArray<ExamRecord>(await fetchJson<ExamRecord[]>("/api/exams"));
+          setExams(allExams);
+          // 异步拉取期间用户若已切卡或继续编辑，则不推进基线也不弹出过期 revision 的确认窗。
+          if (latestCardRef.current?.id === saved.id && editRevisionRef.current === revision) {
+            const allLinked = allExams
+              .filter((exam) => exam.card_id === saved.id)
+              .sort((a, b) => Number(a.id) - Number(b.id));
+            const hasActiveOrGraded = allLinked.some((exam) =>
+              exam.status === "grading"
+              || exam.status === "closed"
+              || exam.status === "active"
+              || Number((exam as { graded_count?: number }).graded_count ?? 0) > 0
+            );
+            if (hasActiveOrGraded && previousBaseline) {
+              const changedObjectiveQuestions: number[] = [];
+              for (const [qNum, sig] of nextBaseline.objectiveSignatures.entries()) {
+                if (previousBaseline.objectiveSignatures.get(qNum) !== sig) changedObjectiveQuestions.push(qNum);
+              }
+              changedObjectiveQuestions.sort((a, b) => a - b);
+              const removedObjectiveQuestions: number[] = [];
+              for (const qNum of previousBaseline.objectiveSignatures.keys()) {
+                if (!nextBaseline.objectiveSignatures.has(qNum)) removedObjectiveQuestions.push(qNum);
+              }
+              removedObjectiveQuestions.sort((a, b) => a - b);
+              const subjectiveChanged = previousBaseline.subjectiveSignature !== nextBaseline.subjectiveSignature;
+              clearAutoSaveTimer();
+              setSaveImpactResult(null);
+              setSaveImpact({
+                cardId: saved.id,
+                revision: saved.revision ?? 0,
+                // 展示与确认提交保持完全一致：覆盖本次 confirmedExamIds 全部关联考试。
+                exams: allLinked,
+                allLinkedExamIds: allLinked.map((exam) => Number(exam.id)),
+                changedObjectiveQuestions,
+                removedObjectiveQuestions,
+                subjectiveChanged,
+                nextBaseline,
+              });
+            } else {
+              savedGradingBaselineRef.current.set(saved.id, nextBaseline);
+            }
+          }
+        } catch {
+          impactFetchFailed = true;
+        }
+      } else if (!gradingChanged) {
+        savedGradingBaselineRef.current.set(saved.id, nextBaseline);
+      }
+
+      if (impactFetchFailed) setStatus("已保存，但受影响考试列表获取失败，请再次手动保存查看影响提示");
+      else if (source === "auto") setStatus(gradingChanged
+        ? "已自动保存。注意：本次修改涉及标准答案或分值，关联已有成绩的考试需在成绩修改中重算，请手动保存时确认受影响考试"
+        : "已自动保存");
       else if (source === "pdf") setStatus("已保存，正在检查分值");
       else if (source === "switch") setStatus("已保存当前答题卡");
       else setStatus("已保存，并生成坐标布局数据");
@@ -1034,14 +1222,18 @@ function App() {
   }
 
   async function exportCard(cardId: string) {
-    const a = document.createElement("a");
-    // 安全（R30）：下载链接走单次资源票据，不把主会话令牌写进会被历史/日志记录的 URL。
-    a.href = await ticketedMediaUrl(`/api/cards/${cardId}/export`);
-    a.download = `答题卡_${cardId}.projectx-card.json`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setStatus("正在导出答题卡...");
+    try {
+      const a = document.createElement("a");
+      // 安全（R30）：下载链接走单次资源票据，不把主会话令牌写进会被历史/日志记录的 URL。
+      a.href = await ticketedMediaUrl(`/api/cards/${cardId}/export`);
+      a.download = `答题卡_${cardId}.projectx-card.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setStatus("正在导出答题卡...");
+    } catch (err) {
+      setStatus(`导出失败：${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   function openPdf(pdfUrl: string) {
@@ -1175,12 +1367,66 @@ function App() {
     }
   }
 
+  async function copyCard(cardId: string): Promise<string | null> {
+    if (isBusy) return null;
+    setIsBusy(true);
+    setStatus("正在复制答题卡...");
+    try {
+      const exported = await fetchJson<{
+        format: "projectx-card";
+        version: number;
+        card: AnswerCard;
+        layout: unknown;
+        assets?: Record<string, string>;
+      }>(`/api/cards/${encodeURIComponent(cardId)}/export`);
+      const baseTitle = `${exported.card.title || cardId} 副本`;
+      let lastConflict: unknown;
+      for (let sequence = 1; sequence <= 100; sequence += 1) {
+        const title = sequence === 1 ? baseTitle : `${baseTitle} ${sequence}`;
+        try {
+          const copied = await fetchJson<CardSummary>("/api/cards/import", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              format: exported.format,
+              version: exported.version,
+              card: exported.card,
+              layout: exported.layout,
+              assets: exported.assets ?? {},
+              overrideTitle: title,
+              examAction: "none",
+            }),
+          });
+          let refreshed = true;
+          try {
+            await refreshCards();
+          } catch {
+            refreshed = false;
+          }
+          setStatus(`已复制为「${copied.title}」 (${copied.id})${refreshed ? "" : "，列表刷新失败，请手动刷新"}`);
+          return copied.id;
+        } catch (err) {
+          if (Number((err as { status?: number })?.status) !== 409) throw err;
+          lastConflict = err;
+        }
+      }
+      throw lastConflict instanceof Error ? lastConflict : new Error("无法生成唯一的副本名称");
+    } catch (err) {
+      setStatus(`复制失败：${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    } finally {
+      setIsBusy(false);
+    }
+  }
+
   function updateCard(mutator: (draft: AnswerCard) => void) {
     if (!card) return;
-    const draft = cloneCard(latestCardRef.current?.id === card.id ? latestCardRef.current : card);
+    const previous = cloneCard(latestCardRef.current?.id === card.id ? latestCardRef.current : card);
+    const draft = cloneCard(previous);
     mutator(draft);
     // v1.4.7: 自动为题块生成序号标题
     autoNameBlocks(draft);
+    if (JSON.stringify(previous) !== JSON.stringify(draft)) recordDesignSnapshot(previous);
     editRevisionRef.current += 1;
     latestCardRef.current = draft;
     setCard(draft);
@@ -1559,6 +1805,8 @@ function App() {
   }, [canOpenMode, canDesign, canManageExams, canAnalyze, showScoresTab, canManageAccounts, canManageGlobal, loadExams, loadExamGroups]);
 
   const selectedBlock = card?.bodyBlocks.find((block) => block.id === selectedBlockId) ?? null;
+  const canUndoCard = designHistoryVersion >= 0 && designHistoryRef.current.length > 0;
+  const canRedoCard = designHistoryVersion >= 0 && designFutureRef.current.length > 0;
 
   if (loading) {
     // P5：原先用 styles.css 的 .login-shell/.empty-text/.login-beian-footer，
@@ -1601,6 +1849,10 @@ function App() {
     designScreen,
     setDesignScreen,
     updateCard,
+    undoCard,
+    redoCard,
+    canUndoCard,
+    canRedoCard,
     updateBlock,
     moveBlock,
     removeBlock,
@@ -1612,6 +1864,9 @@ function App() {
     subjectiveBlockKindLabel,
     loadCard,
     createCard,
+    copyCard,
+    exportCard,
+    importCard,
     saveCard,
     exportPdfForCurrentCard,
     deleteCard,
@@ -1773,6 +2028,26 @@ function App() {
       <>
         <Button variant="ghost" size="sm" onClick={() => setDesignScreen("select")}>
           <ArrowLeft size={16} /> 卡片列表
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label="撤销"
+          title="撤销（Ctrl/Cmd+Z）"
+          disabled={!canUndoCard || isBusy}
+          onClick={undoCard}
+        >
+          <Undo2 size={16} />
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label="重做"
+          title="重做（Ctrl/Cmd+Shift+Z 或 Ctrl+Y）"
+          disabled={!canRedoCard || isBusy}
+          onClick={redoCard}
+        >
+          <Redo2 size={16} />
         </Button>
         <Button variant="ghost" size="sm" asChild>
           <a href={urlWithToken(`/api/cards/${card.id}/layout`)} target="_blank" rel="noreferrer">
@@ -2104,6 +2379,126 @@ function App() {
           </DialogContent>
         </Dialog>
       )}
+      {saveImpact && (() => {
+        const regradeDone = saveImpactResult?.tone === "success" || saveImpactResult?.tone === "warning";
+        const hasObjectiveRecalc = saveImpact.changedObjectiveQuestions.length > 0;
+        const closeImpactDialog = () => {
+          savedGradingBaselineRef.current.set(saveImpact.cardId, saveImpact.nextBaseline);
+          setSaveImpact(null);
+          setSaveImpactResult(null);
+        };
+        const statusLabel = (st: string) =>
+          st === "grading" ? "阅卷中" : st === "closed" ? "已结考" : st === "active" ? "进行中" : st === "draft" ? "草稿" : st;
+        return (
+        <Dialog open onOpenChange={(next) => { if (!next && !regradingImpact) closeImpactDialog(); }}>
+          <DialogContent size="sm" className="max-w-[540px]">
+            <DialogHeader>
+              <DialogTitle>本次保存影响已有成绩的考试</DialogTitle>
+            </DialogHeader>
+            <DialogBody className="flex flex-col gap-2">
+              <p className="m-0 text-sm text-muted-foreground">
+                本次修改了标准答案或分值（判分规则已变化），以下关联考试将受影响（卡片保存本身不会自动改写已有正式成绩）：
+              </p>
+              <ul className="m-0 flex flex-col gap-1 pl-4">
+                {saveImpact.exams.map((exam) => (
+                  <li key={exam.id} className="text-sm text-foreground">
+                    {exam.name}{exam.subject ? `（${exam.subject}）` : ""} · {statusLabel(exam.status)}
+                  </li>
+                ))}
+              </ul>
+              {hasObjectiveRecalc && (
+                <p className="m-0 text-sm text-muted-foreground">
+                  变动客观题：第 {saveImpact.changedObjectiveQuestions.join("、")} 题。点击下方按钮将对上述全部关联考试按最新规则重算这些客观题，未变动题目及无关人工改分会保留。
+                </p>
+              )}
+              {saveImpact.removedObjectiveQuestions.length > 0 && (
+                <p className="m-0 text-sm text-muted-foreground">
+                  本次删除了客观题（第 {saveImpact.removedObjectiveQuestions.join("、")} 题）：已有成绩中对应题目的历史得分不会自动清除，请在成绩修改中核对或重新导入扫描结果。
+                </p>
+              )}
+              {saveImpact.subjectiveChanged && (
+                <p className="m-0 text-sm text-muted-foreground">
+                  本次还调整了主观题满分：已有主观题成绩不会自动缩放，请在扫描端按最新卡重判或进入「成绩修改 / 网上阅卷」核对主观题分数。
+                </p>
+              )}
+              {saveImpactResult && (
+                <p
+                  role={saveImpactResult.tone === "error" ? "alert" : "status"}
+                  className={saveImpactResult.tone === "error"
+                    ? "m-0 text-sm text-destructive-fg"
+                    : saveImpactResult.tone === "warning"
+                      ? "m-0 text-sm text-warning-foreground"
+                      : "m-0 text-sm text-foreground"}
+                >
+                  {saveImpactResult.message}
+                </p>
+              )}
+            </DialogBody>
+            <DialogFooter>
+              {hasObjectiveRecalc && !regradeDone && (
+                <Button
+                  variant="primary"
+                  loading={regradingImpact}
+                  disabled={regradingImpact}
+                  onClick={async () => {
+                    const targetExam = saveImpact.exams[0];
+                    if (!targetExam || regradingImpact) return;
+                    setRegradingImpact(true);
+                    setSaveImpactResult(null);
+                    try {
+                      const resp = await fetchJson<{
+                        ok: boolean;
+                        updatedCount: number;
+                        regradedQuestions: number;
+                        warnings?: { assignedScoreError?: string; assignedScoreErrors?: Array<{ examId: number; error: string }> };
+                      }>(`/api/exams/${targetExam.id}/regrade-objective`, {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                          cardId: saveImpact.cardId,
+                          revision: saveImpact.revision,
+                          questionNumbers: saveImpact.changedObjectiveQuestions,
+                          confirmedExamIds: saveImpact.allLinkedExamIds,
+                        }),
+                      });
+                      savedGradingBaselineRef.current.set(saveImpact.cardId, saveImpact.nextBaseline);
+                      const assignedErr = resp.warnings?.assignedScoreErrors?.length
+                        ? resp.warnings.assignedScoreErrors.map((item) => `考试 #${item.examId}: ${item.error}`).join("；")
+                        : resp.warnings?.assignedScoreError?.trim();
+                      setSaveImpactResult(assignedErr
+                        ? {
+                            tone: "warning",
+                            message: `已按新规则重算 ${resp.regradedQuestions} 道客观题（更新 ${resp.updatedCount} 人次），无关题目与人工改分已保留；但赋分重算失败：${assignedErr}，请在考试管理中重新计算赋分。`,
+                          }
+                        : {
+                            tone: "success",
+                            message: `已按新规则重算 ${resp.regradedQuestions} 道客观题（更新 ${resp.updatedCount} 人次），无关题目与人工改分已保留。`,
+                          });
+                    } catch (err) {
+                      setSaveImpactResult({
+                        tone: "error",
+                        message: err instanceof Error ? err.message : "重算失败，请确认您拥有全部关联考试的整卷改分权限后重试",
+                      });
+                    } finally {
+                      setRegradingImpact(false);
+                    }
+                  }}
+                >
+                  立即重算受影响客观题
+                </Button>
+              )}
+              <Button
+                variant={hasObjectiveRecalc && !regradeDone ? "outline" : "primary"}
+                disabled={regradingImpact}
+                onClick={closeImpactDialog}
+              >
+                {regradeDone ? "完成" : hasObjectiveRecalc ? "暂不重算" : "知道了"}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+        );
+      })()}
       {cardDeleteConflict && (
         <Dialog open onOpenChange={(next) => { if (!next) setCardDeleteConflict(null); }}>
           <DialogContent size="sm" role="alertdialog" className="max-w-[460px]">

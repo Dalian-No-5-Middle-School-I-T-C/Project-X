@@ -24,6 +24,7 @@ const db = getMysqlDb();
 assert.equal(db.dialect, "mariadb", "Run production repair against the explicit MariaDB configuration");
 type Receipt = {
   exam_id: number; session_id: string; group_id: string; student_number: string;
+  student_id: number | null;
   state: string; previously_saved: number; pages_json: string;
   result_json: string | null; score_snapshot: string | null;
 };
@@ -39,8 +40,9 @@ async function plan(tx: DbAdapter) {
   const seen = new Set<string>();
   for (const receipt of receipts) {
     assert(receipt.result_json, "Saved receipt must retain its recognition evidence");
-    const user = await tx.get<{ id: number }>("SELECT id FROM users WHERE student_number=?", receipt.student_number);
-    assert(user);
+    assert(receipt.student_id != null, "Saved receipt lacks stable student_id; run explicit ownership verification first");
+    const user = await tx.get<{ id: number }>("SELECT id FROM users WHERE id=? AND role_id=3", receipt.student_id);
+    assert(user, "Receipt student_id is not an active student account");
     assert(await tx.get("SELECT id FROM student_scores WHERE exam_id=? AND student_id=?", examId, user.id));
     const pages = JSON.parse(receipt.pages_json) as ScanBatchPage[];
     assert(pages.length > 0);

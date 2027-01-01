@@ -66,7 +66,6 @@ export function AnalysisRoutePage() {
               examName={selectedExam?.name ?? ""}
               subject={selectedExam?.subject ?? null}
               onBack={() => {
-                setSelectedAnalysisExamId(null);
                 setAnalysisTab("select");
               }}
             />

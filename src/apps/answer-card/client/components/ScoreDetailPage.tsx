@@ -1,8 +1,8 @@
 import { PendingScanBanner } from "./PendingScanBanner";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity, AlertTriangle, ArrowLeft, BarChart3, CheckCircle2, ClipboardList,
-  Download, FileText, Settings, Star, TrendingDown, TrendingUp, Users, Wrench,
+  Download, FileText, Printer, Settings, Star, TrendingDown, TrendingUp, Users, Wrench,
 } from "lucide-react";
 import { useAuth } from "../auth/AuthContext";
 import { fetchJson } from "../auth/api";
@@ -22,6 +22,7 @@ import { ScoreTable } from "./ScoreTable";
 import { ExportModal } from "./ExportModal";
 import { ScoreFixPage } from "./ScoreFixPage";
 import { StudentScoreDetail } from "./StudentScoreDetail";
+import { StudentReportPrintBatch, type StudentReportTarget } from "./StudentReportPrint";
 import { AnalysisTrend } from "./AnalysisTrend";
 import { DistributionBar, ClassDistributionBar, ClassStackBar, ClassRadar, KnowledgeRadar } from "./AnalysisCharts";
 import { BorderlineDialog } from "./BorderlineDialog";
@@ -221,6 +222,12 @@ export function ScoreDetailPage({ examId, examName, subject, onBack }: Props) {
   const bands = useBands();
   const [subTab, setSubTab] = useState<SubTab>("overview");
   const [showFixPage, setShowFixPage] = useState(false);
+  const [fixStudent, setFixStudent] = useState<{ id: number; name: string; number: string } | null>(null);
+  const [reportPrintTargets, setReportPrintTargets] = useState<StudentReportTarget[] | null>(null);
+  const [reportPrintLoading, setReportPrintLoading] = useState(false);
+  const [reportPrintError, setReportPrintError] = useState("");
+  const reportPrintRequestRef = useRef(0);
+  const reportPrintAbortRef = useRef<AbortController | null>(null);
   const [selectedStudent, setSelectedStudent] = useState<{ id: number; name: string; number: string } | null>(null);
   const [classId, setClassId] = useState("");
   const [showExport, setShowExport] = useState(false);
@@ -248,6 +255,19 @@ export function ScoreDetailPage({ examId, examName, subject, onBack }: Props) {
       .then((s) => { if (s) setDisplayMode(s.scoreDisplayMode || "zscore"); })
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    reportPrintRequestRef.current += 1;
+    reportPrintAbortRef.current?.abort();
+    reportPrintAbortRef.current = null;
+    setReportPrintTargets(null);
+    setReportPrintLoading(false);
+    setReportPrintError("");
+    return () => {
+      reportPrintRequestRef.current += 1;
+      reportPrintAbortRef.current?.abort();
+    };
+  }, [examId, classId]);
 
   useEffect(() => { loadOverview(); loadQuestions(); loadRanking(); loadProgressRankings(); loadPreviousComparison(); loadMetrics(); }, [examId, classId]);
   useEffect(() => { setScoreTableKey((k) => k + 1); }, [displayMode]);
@@ -292,6 +312,72 @@ export function ScoreDetailPage({ examId, examName, subject, onBack }: Props) {
     } catch { setMetrics(null); }
   }
 
+  async function openClassReportPrint() {
+    if (!classId || reportPrintLoading) return;
+    reportPrintAbortRef.current?.abort();
+    const controller = new AbortController();
+    reportPrintAbortRef.current = controller;
+    const requestId = ++reportPrintRequestRef.current;
+    setReportPrintLoading(true);
+    setReportPrintError("");
+    try {
+      const params = new URLSearchParams({ classId, displayMode });
+      const table = await fetchJson<{ rows: ScoreTableRow[] }>(
+        `/api/analysis/exams/${examId}/score-table?${params.toString()}`,
+        { signal: controller.signal },
+      );
+      if (requestId !== reportPrintRequestRef.current || controller.signal.aborted) return;
+      const targets = table.rows.map((row) => ({
+        examId,
+        examName,
+        studentId: row.studentId,
+        studentName: row.studentName,
+        studentNumber: row.studentNumber,
+        totalScore: Number(row.totalScore ?? 0),
+        objectiveScore: Number(row.objectiveScore ?? 0),
+        subjectiveScore: Number(row.subjectiveScore ?? 0),
+      }));
+      if (targets.length === 0) {
+        setReportPrintError("当前班级没有可打印的成绩记录");
+        return;
+      }
+      setReportPrintTargets(targets);
+    } catch (err) {
+      if (requestId !== reportPrintRequestRef.current || controller.signal.aborted) return;
+      setReportPrintError(err instanceof Error ? err.message : "批量报告单数据加载失败");
+    } finally {
+      if (requestId === reportPrintRequestRef.current) {
+        setReportPrintLoading(false);
+        if (reportPrintAbortRef.current === controller) reportPrintAbortRef.current = null;
+      }
+    }
+  }
+
+  function refreshAfterScoreFix() {
+    setScoreTableKey((key) => key + 1);
+    setKpRefreshKey((key) => key + 1);
+    void loadOverview();
+    void loadRanking();
+    void loadQuestions();
+    void loadMetrics();
+    void loadProgressRankings();
+    void loadPreviousComparison();
+  }
+
+  function openScoreFix(student: { id: number; name: string; number: string } | null = null) {
+    setFixStudent(student);
+    setSelectedStudent(null);
+    setShowFixPage(true);
+  }
+
+  function closeScoreFix() {
+    const returnStudent = fixStudent;
+    setShowFixPage(false);
+    setFixStudent(null);
+    if (returnStudent) setSelectedStudent(returnStudent);
+    refreshAfterScoreFix();
+  }
+
   const subTabConfigs = useMemo(() => [
     { key: "overview" as SubTab, label: "概况", icon: FileText },
     { key: "scores" as SubTab, label: "成绩", icon: Users },
@@ -327,12 +413,26 @@ export function ScoreDetailPage({ examId, examName, subject, onBack }: Props) {
   }, [overview, ranking]);
 
   // Overlay: fix page
-  if (showFixPage) return <ScoreFixPage examId={examId} examName={examName} subject={subject} onBack={() => setShowFixPage(false)} />;
+  if (showFixPage) return (
+    <ScoreFixPage
+      examId={examId}
+      examName={examName}
+      subject={subject}
+      initialStudent={fixStudent ? {
+        id: fixStudent.id,
+        name: fixStudent.name,
+        studentNumber: fixStudent.number
+      } : undefined}
+      onBack={closeScoreFix}
+    />
+  );
 
   // Overlay: student detail
   if (selectedStudent) return (
     <StudentScoreDetail examId={examId} studentId={selectedStudent.id} studentName={selectedStudent.name}
-      studentNumber={selectedStudent.number} examName={examName} onBack={() => setSelectedStudent(null)} />
+      studentNumber={selectedStudent.number} examName={examName}
+      onBack={() => setSelectedStudent(null)}
+      onEditScore={() => openScoreFix(selectedStudent)} />
   );
 
   return (
@@ -419,7 +519,7 @@ export function ScoreDetailPage({ examId, examName, subject, onBack }: Props) {
             ))}
           </TabsList>
           {isTeacher && (
-            <Button variant="outline" size="sm" icon={<Wrench />} onClick={() => setShowFixPage(true)}>
+            <Button variant="outline" size="sm" icon={<Wrench />} onClick={() => openScoreFix()}>
               分数有问题？
             </Button>
           )}
@@ -622,6 +722,26 @@ export function ScoreDetailPage({ examId, examName, subject, onBack }: Props) {
 
           {/* ====== 成绩 Tab ====== */}
           <TabsContent value="scores" className="p-6">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-sm text-muted-foreground">
+                {classId
+                  ? `当前班级：${classes.find((item) => String(item.id) === classId)?.name ?? `#${classId}`}`
+                  : "请先在页面顶部选择一个班级，再批量打印报告单"}
+              </span>
+              <Button
+                variant="outline"
+                size="sm"
+                icon={<Printer />}
+                disabled={!classId || reportPrintLoading}
+                loading={reportPrintLoading}
+                onClick={() => void openClassReportPrint()}
+              >
+                按当前班级批量打印报告单
+              </Button>
+            </div>
+            {reportPrintError && (
+              <p role="alert" className="mb-3 text-sm text-destructive-fg">{reportPrintError}</p>
+            )}
             <ScoreTable
               key={scoreTableKey}
               examId={examId}
@@ -697,6 +817,12 @@ export function ScoreDetailPage({ examId, examName, subject, onBack }: Props) {
       <ThresholdSettingsDialog open={showThresholdSettings} onClose={() => setShowThresholdSettings(false)} />
       {showBorderline && (
         <BorderlineDialog examId={examId} examName={examName} classes={classes} onClose={() => setShowBorderline(false)} />
+      )}
+      {reportPrintTargets && (
+        <StudentReportPrintBatch
+          targets={reportPrintTargets}
+          onClose={() => setReportPrintTargets(null)}
+        />
       )}
       {drillQuestion && (
         <QuestionStudentScoresModal

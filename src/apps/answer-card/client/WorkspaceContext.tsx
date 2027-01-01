@@ -94,6 +94,10 @@ export type WorkspaceValue = {
   designScreen: "select" | "editor";
   setDesignScreen: Dispatch<SetStateAction<"select" | "editor">>;
   updateCard: (mutator: (draft: AnswerCard) => void) => void;
+  undoCard: () => void;
+  redoCard: () => void;
+  canUndoCard: boolean;
+  canRedoCard: boolean;
   updateBlock: (blockId: string, mutator: (block: BodyBlock) => void) => void;
   moveBlock: (blockId: string, direction: -1 | 1) => void;
   removeBlock: (blockId: string) => void;
@@ -105,6 +109,9 @@ export type WorkspaceValue = {
   subjectiveBlockKindLabel: (block: SubjectiveBlock) => string;
   loadCard: (id: string) => Promise<void>;
   createCard: (formData: NewCardFormData) => Promise<void>;
+  copyCard: (cardId: string) => Promise<string | null>;
+  exportCard: (cardId: string) => Promise<void>;
+  importCard: () => Promise<void>;
   saveCard: () => Promise<void>;
   exportPdfForCurrentCard: () => Promise<void>;
   deleteCard: (

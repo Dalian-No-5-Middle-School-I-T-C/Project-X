@@ -10,8 +10,8 @@ import type { CorrectionDocument } from "../../../../../shared/scanCorrection";
  *
  * 远端模式不直接打 `/api/scanner/upload/...`：本页持有的是本地 TWAIN sessionId，
  * 而上传端点认的是 `job.remoteSessionId`（两者不同域），且 `requestJob` 对已收尾的
- * job 直接 reject「上传任务已关闭」。远端语义统一由 `queueGroupUpload` 承担
- * （startUpload 自建 remote session），与 ScannerPanel 现状同构。
+ * job 直接 reject「上传任务已关闭」。补传由 `queueGroupUpload` 建远端会话，
+ * 已完成的卷子通过上传管理器保存的远端回执重判和回读。
  */
 export interface PostprocessChannel {
   localExam?: boolean;
@@ -24,6 +24,7 @@ export interface PostprocessChannel {
   thumbnailUrl(recordId: string): string;
   discardUrl(sessionId: string, groupId: string): string;
   retryUrl(sessionId: string): string;
+  retryGroupsUrl(sessionId: string): string;
   deleteGroupsUrl(sessionId: string): string;
 }
 
@@ -65,6 +66,7 @@ export function localChannel(opts?: { forcePreviewOnly?: boolean; localExam?: bo
     thumbnailUrl: recordId => mediaUrl(`/api/scanner/scan-image/${recordId}?thumb=1`),
     discardUrl: (sessionId, groupId) => `/api/scanner/session/${sessionId}/groups/${groupId}/discard`,
     retryUrl: sessionId => `/api/scanner/session/${sessionId}/retry`,
+    retryGroupsUrl: sessionId => `/api/scanner/session/${sessionId}/retry/batch`,
     deleteGroupsUrl: sessionId => `/api/scanner/session/${sessionId}/groups`,
   };
 }
@@ -78,6 +80,9 @@ export interface SessionMeta {
   remoteExamServerUrl?: string;
   /** 扫描/识别当时写入会话的卡指纹。没有这份就不能补传，不能改用后来拉到的新卡。 */
   cardVersion: string | null;
+  /** 扫描时记录的版式与判分指纹；建上传会话时分别上报，答案改动不阻塞版式兼容的上传。 */
+  layoutFingerprint: string | null;
+  gradingVersion: string | null;
   identityMode: "strict" | "legacy";
   dpi: number;
   paperSize: string;
@@ -92,12 +97,15 @@ export async function loadSessionMeta(sessionId: string): Promise<SessionMeta> {
   const data = await readJson(await authFetch(`/api/scanner/scan/${sessionId}`));
   const session = data.session as {
     identity_mode?: "strict" | "legacy"; dpi?: number; paper_size?: string;
-    card_version?: string | null; warnings_json?: unknown; status?: string;
+    card_version?: string | null; layout_fingerprint?: string | null; grading_version?: string | null;
+    warnings_json?: unknown; status?: string;
   };
   return {
     sessionId,
     examId: typeof data.examId === "number" ? data.examId : null,
     cardVersion: parseCardVersion(session.card_version),
+    layoutFingerprint: parseCardVersion(session.layout_fingerprint),
+    gradingVersion: parseCardVersion(session.grading_version),
     identityMode: session.identity_mode === "legacy" ? "legacy" : "strict",
     dpi: Number(session.dpi) || 300,
     paperSize: session.paper_size || "A4",
@@ -139,6 +147,8 @@ export function queueGroupUpload(meta: UploadMeta, sessionId: string, result: Sc
     dpi: meta.dpi,
     paperSize: meta.paperSize,
     cardVersion: meta.cardVersion,
+    layoutFingerprint: meta.layoutFingerprint ?? undefined,
+    gradingVersion: meta.gradingVersion ?? undefined,
     pages: result.pages.map(page => ({
       recordId: page.recordId,
       pageNum: page.pageNum,

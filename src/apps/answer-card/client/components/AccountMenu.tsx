@@ -27,6 +27,7 @@ import {
   Input,
   RadioGroup,
   RadioGroupItem,
+  notify,
 } from "./ui/v2";
 
 export function AccountMenu({
@@ -51,7 +52,6 @@ export function AccountMenu({
   const [confirmPassword, setConfirmPassword] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
-  const [importMsg, setImportMsg] = useState("");
   const [importBusy, setImportBusy] = useState(false);
 
   if (!user) return null;
@@ -99,12 +99,15 @@ export function AccountMenu({
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
     } catch (err) {
-      setImportMsg(err instanceof Error ? err.message : "导出失败");
+      notify.error(err instanceof Error ? err.message : "导出失败");
     }
   }
 
   async function handleImportDb(file: File) {
-    setImportMsg("");
+    if (!window.confirm("将用所选备份恢复数据库，覆盖当前数据；恢复后需手动重启应用。请确认已导出当前数据。是否继续？")) {
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      return;
+    }
     setImportBusy(true);
     try {
       const resp = await authFetch("/api/db/restore", {
@@ -116,9 +119,9 @@ export function AccountMenu({
       if (!resp.ok) {
         throw new Error(result.message || "导入失败");
       }
-      setImportMsg(result.message || "数据已恢复！请手动重启应用以生效。");
+      notify.success(result.message || "数据已恢复！请手动重启应用以生效。");
     } catch (err) {
-      setImportMsg(err instanceof Error ? err.message : "导入失败");
+      notify.error(err instanceof Error ? err.message : "导入失败");
     } finally {
       setImportBusy(false);
       // 重置 file input
@@ -265,16 +268,6 @@ export function AccountMenu({
               <DropdownMenuItem onClick={() => fileInputRef.current?.click()} disabled={importBusy}>
                 <Upload size={15} /> {importBusy ? "导入中..." : "导入数据"}
               </DropdownMenuItem>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".zip"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) handleImportDb(file);
-                }}
-              />
             </>
           )}
 
@@ -307,6 +300,17 @@ export function AccountMenu({
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
+      {/* 文件选择框必须留在下拉菜单外：菜单关闭时 Radix 会卸载内容，放在里面会导致文件对话框失效。 */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".zip"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void handleImportDb(file);
+        }}
+      />
     </>
   );
 }

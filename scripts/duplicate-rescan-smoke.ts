@@ -6,6 +6,7 @@ import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import express from "express";
 import { createDefaultCard } from "../src/shared/defaultCard";
+import { cardFingerprint, gradingVersion, layoutFingerprint } from "../src/shared/cardVersion";
 import { buildLayout } from "../src/shared/layout";
 import type { ScanBatchResponse } from "../src/shared/scanPages";
 
@@ -43,6 +44,18 @@ card.bodyBlocks = [{ id: "dup_q", type: "objective", title: "选择题", questio
 assert.equal(buildLayout(card).pages.length, 1);
 await new CardRepository().createCard(card);
 await new CardRepository().updateCard(card);
+const scanCard = await new CardRepository().findById(card.id);
+assert(scanCard);
+// 与直扫一致，在录入第一页前记录本次实际使用的卡、版式和判分规则。
+async function startSession(name: string) {
+  const session = await store.createSession(scanCard.id, name);
+  await store.rememberSessionVersions(session.id, {
+    cardVersion: cardFingerprint(scanCard),
+    layoutFingerprint: layoutFingerprint(scanCard),
+    gradingVersion: gradingVersion(scanCard),
+  });
+  return session;
+}
 const role = await db.get<{ id: number }>("SELECT id FROM roles WHERE name = 'student'");
 assert(role);
 await db.run("INSERT INTO users (username,password_hash,name,role_id,student_number) VALUES (?,?,?,?,?)",
@@ -82,14 +95,14 @@ const scoreOf = async () => Number((await db.get<{ n: number }>("SELECT COUNT(*)
 
 try {
   // —— 场景 A：同一物理卡重扫（识别内容完全一致）应自动消化，不判重、不撤回成绩 ——
-  const s1 = await store.createSession(card.id, "scan-a");
+  const s1 = await startSession("scan-a");
   await makeRecord(s1.id, 1, "A");
   await store.updateSessionStatus(s1.id, "completed");
   let r = await postResults(s1.id);
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.equal(await scoreOf(), 1, "第一次保存应入库");
 
-  const s2 = await store.createSession(card.id, "rescan-a");
+  const s2 = await startSession("rescan-a");
   await makeRecord(s2.id, 1, "A");
   await store.updateSessionStatus(s2.id, "completed");
   r = await postResults(s2.id);
@@ -103,7 +116,7 @@ try {
   assert.equal(await scoreOf(), 1);
 
   // Equal answers on different originals still conflict; discard only the unsaved copy.
-  const s3 = await store.createSession(card.id, "dup-b");
+  const s3 = await startSession("dup-b");
   const differentPaper = await makeRecord(s3.id, 1, "A", "different-paper-same-answer");
   await store.updateSessionStatus(s3.id, "completed");
   r = await postResults(s3.id);
@@ -128,7 +141,7 @@ try {
   r = await postResults(s1.id);
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.equal(await scoreOf(), 1, "作废副本后原卷成绩应恢复且仅一份");
-  const batch = await store.createSession(card.id, "same-answer-local-duplicates");
+  const batch = await startSession("same-answer-local-duplicates");
   await makeRecord(batch.id, 1, "A");
   await makeRecord(batch.id, 2, "A");
   await store.updateSessionStatus(batch.id, "completed");

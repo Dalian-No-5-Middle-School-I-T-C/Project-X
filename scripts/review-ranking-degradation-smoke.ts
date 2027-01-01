@@ -97,7 +97,7 @@ async function main(): Promise<void> {
       studentIds.push(sid);
       db.prepare(
         `INSERT INTO student_scores (exam_id, student_id, objective_score, subjective_score, total_score)
-         VALUES (?, ?, 0, 0, 10)`
+         VALUES (?, ?, 0, 0, 0)`
       ).run(examId, sid);
     }
     const studentId = studentIds[0];
@@ -183,47 +183,82 @@ async function main(): Promise<void> {
     );
     db.exec("DROP TRIGGER review_rank_degrade");
 
-    section("赋分重算：单条 UPDATE 批量赋值（MariaDB 连接池兼容）");
-    // 用记录调用的假 adapter 验证 recalculateAll 只发出「一条」CASE WHEN UPDATE：
-    // 单条语句在任意物理连接上都是语句级原子，不依赖 SAVEPOINT/固定连接，
-    // 因此 MariaDB 连接池不会产生跨连接的部分更新问题。
-    const { AssignedScoreService: AssignedScoreServiceClass } = await import("../src/server/services/AssignedScoreService");
-    const calls: string[] = [];
-    const fakeDb = {
-      dialect: "mariadb",
-      async get(sql: string): Promise<any> {
-        calls.push(`get:${sql.slice(0, 60)}`);
-        if (sql.includes("assigned_formula")) {
-          return { assigned_formula: JSON.stringify({ type: "proportional", enabled: true, params: { minIn: 0, maxIn: 10, minOut: 30, maxOut: 100 } }) };
-        }
-        if (sql.includes("MAX(total_score)")) return { max: 10, min: 10, avg: 10 };
-        return null;
-      },
-      async all(): Promise<any[]> {
-        calls.push("all:scores");
-        return [
-          { student_id: 1, total_score: 10 },
-          { student_id: 2, total_score: 10 },
-          { student_id: 3, total_score: 10 },
-        ];
-      },
-      async run(sql: string): Promise<any> {
-        calls.push(`run:${sql.slice(0, 80)}`);
-        return { lastInsertRowid: 1, changes: 3 };
-      },
-      async exec(): Promise<void> { calls.push("exec"); },
-      async transaction<T>(fn: (db: any) => Promise<T>): Promise<T> { return fn(fakeDb); },
-    };
-    const fakeSvc = new AssignedScoreServiceClass();
-    // getFormula 使用实例的 this.db，测试中整体替换为假 adapter 以模拟池行为
-    (fakeSvc as any).db = fakeDb;
-    const fakeResult = await fakeSvc.recalculateAll(123, fakeDb as any);
-    const updateCalls = calls.filter((c) => c.startsWith("run:"));
-    check(fakeResult.updated === 3 && fakeResult.skipped === 0, "假 adapter 下 3 名学生全部计入更新");
+    section("解除故障后重算全部学生的赋分");
+    const { AssignedScoreService } = await import("../src/server/services/AssignedScoreService");
+    const recalculated = await new AssignedScoreService().recalculateAll(examId);
+    const scores = db.prepare("SELECT assigned_score FROM student_scores WHERE exam_id=? ORDER BY student_id")
+      .all(examId) as { assigned_score: number }[];
+    check(recalculated.updated === 3 && recalculated.skipped === 0 &&
+      scores.map(row => row.assigned_score).join(",") === "100,30,30", "恢复后按实际总分写入三人的赋分");
+
+    section("大考场（11,000 人）分批赋分重算不触发 SQLite 变量上限");
+    const bigExamId = Number(db.prepare(
+      `INSERT INTO exams (name, card_id, subject, status, assigned_formula, created_by)
+       VALUES ('大考场分批赋分', 'review-card', '化学', 'active', ?, 1)`
+    ).run(JSON.stringify({
+      type: "proportional", enabled: true, params: { minIn: 0, maxIn: 100, minOut: 30, maxOut: 100 }
+    })).lastInsertRowid);
+    const bigInsert = db.transaction(() => {
+      const insUser = db.prepare(
+        `INSERT INTO users (username, name, role_id, student_number, is_active, password_hash)
+         VALUES (?, ?, 3, ?, 1, '')`
+      );
+      const insScore = db.prepare(
+        `INSERT INTO student_scores (exam_id, student_id, objective_score, subjective_score, total_score)
+         VALUES (?, ?, 0, ?, ?)`
+      );
+      for (let i = 0; i < 11000; i++) {
+        const uid = Number(insUser.run(`big_${i}`, `大考_${i}`, `BIG${i}`).lastInsertRowid);
+        const s = i % 101;
+        insScore.run(bigExamId, uid, s, s);
+      }
+    });
+    bigInsert();
+    const bigRecalc = await new AssignedScoreService().recalculateAll(bigExamId);
+    const bigExtremes = db.prepare(
+      "SELECT MIN(assigned_score) AS minA, MAX(assigned_score) AS maxA, COUNT(assigned_score) AS filled FROM student_scores WHERE exam_id = ?"
+    ).get(bigExamId) as { minA: number; maxA: number; filled: number };
     check(
-      updateCalls.length === 1 && updateCalls[0].includes("CASE"),
-      "赋分重算仅发出 1 条 CASE WHEN UPDATE（语句级原子，不依赖 SAVEPOINT/固定连接）"
+      bigRecalc.updated === 11000 && bigRecalc.skipped === 0 && bigExtremes.filled === 11000
+      && bigExtremes.minA === 30 && bigExtremes.maxA === 100,
+      `11,000 人分批赋分重算成功且边界正确 (${JSON.stringify(bigExtremes)})`
     );
+
+    // 外层事务内 >500 人分批赋分：第 2 批中途失败时通过 SAVEPOINT 整批回滚，外层事务仍可提交且零残留。
+    db.prepare("UPDATE student_scores SET assigned_score = NULL WHERE exam_id = ?").run(bigExamId);
+    const secondBatchUid = (db.prepare(
+      "SELECT student_id FROM student_scores WHERE exam_id = ? ORDER BY id ASC LIMIT 1 OFFSET 520"
+    ).get(bigExamId) as { student_id: number }).student_id;
+    db.exec(`
+      CREATE TRIGGER big_assigned_batch2_fail
+      BEFORE UPDATE OF assigned_score ON student_scores
+      WHEN NEW.exam_id = ${bigExamId} AND NEW.student_id = ${secondBatchUid} AND NEW.assigned_score IS NOT NULL
+      BEGIN
+        SELECT RAISE(ABORT, 'batch2 assigned boom');
+      END;
+    `);
+    const { getMysqlDb } = await import("../src/server/db");
+    const { recomputeExamRankings } = await import("../src/server/services/rankingUpdate");
+    let bigTxRecalc: { rankingsRecalculated: boolean; assignedScoresRecalculated: boolean; assignedScoreError?: string } | null = null;
+    try {
+      await getMysqlDb().transaction(async (tx) => {
+        bigTxRecalc = await recomputeExamRankings(tx, bigExamId);
+      });
+    } finally {
+      db.exec("DROP TRIGGER IF EXISTS big_assigned_batch2_fail");
+    }
+    const afterBatch2Fail = (db.prepare(
+      "SELECT COUNT(assigned_score) AS filled FROM student_scores WHERE exam_id = ?"
+    ).get(bigExamId) as { filled: number }).filled;
+    check(
+      bigTxRecalc?.rankingsRecalculated === true
+      && bigTxRecalc?.assignedScoresRecalculated === false
+      && String(bigTxRecalc?.assignedScoreError ?? "").includes("batch2 assigned boom")
+      && afterBatch2Fail === 0,
+      `外层事务内第 2 批赋分失败通过 SAVEPOINT 全量回滚（残留=${afterBatch2Fail}）`
+    );
+    db.prepare("DELETE FROM exams WHERE id = ?").run(bigExamId);
+    db.prepare("DELETE FROM users WHERE username LIKE 'big_%'").run();
 
     section("Web 模式（PROJECTX_ENABLE_SCANNER=false）：图片路由可用、TWAIN 关闭");
     const imgRes = await fetch(`${base}/api/scanner/grading-image/review-card/nope.png`, {

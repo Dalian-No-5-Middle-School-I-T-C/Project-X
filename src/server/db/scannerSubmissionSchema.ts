@@ -6,6 +6,7 @@ export function scannerSubmissionSchema(dialect: "sqlite" | "mariadb"): string {
     session_id ${key} NOT NULL,
     group_id ${key} NOT NULL,
     student_number ${key} NOT NULL,
+    student_id INTEGER,
     state VARCHAR(16) NOT NULL DEFAULT 'pending',
     previously_saved INTEGER NOT NULL DEFAULT 0,
     pages_json TEXT NOT NULL,

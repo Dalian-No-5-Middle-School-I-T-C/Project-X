@@ -3,7 +3,7 @@ import { AlertTriangle, CheckCircle2, RefreshCw } from "lucide-react";
 import { fetchJson } from "../auth/api";
 import { cn } from "../lib/utils";
 import type { BuildInfo } from "../../../../shared/buildInfo";
-import { Button, Field, Input, Switch, Card } from "./ui/v2";
+import { Button, Checkbox, Field, Input, Switch, Card } from "./ui/v2";
 import { UpdateCheckCard } from "./UpdateCheckCard";
 
 interface Props {
@@ -169,6 +169,9 @@ export function AdminConsolePage({ onBack }: Props) {
   const [dataQuality, setDataQuality] = useState<DataQuality | null>(null);
   const [policies, setPolicies] = useState<RetentionPolicy[]>([]);
   const [softDeleted, setSoftDeleted] = useState<SoftDeletedExam[] | null>(null);
+  const [restoreSelected, setRestoreSelected] = useState<Set<number>>(() => new Set());
+  const [restoringBatch, setRestoringBatch] = useState(false);
+  const [restoringExamId, setRestoringExamId] = useState<number | null>(null);
   const [build, setBuild] = useState<BuildStatus | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const [msg, setMsg] = useState<{ tone: "success" | "error"; text: string } | null>(null);
@@ -200,7 +203,13 @@ export function AdminConsolePage({ onBack }: Props) {
     setAiUsage(ai);
     setDataQuality(dq);
     setPolicies(pol?.data ?? []);
-    setSoftDeleted(sd?.exams ?? null);
+    const deletedExams = sd?.exams ?? null;
+    setSoftDeleted(deletedExams);
+    setRestoreSelected((previous) => {
+      if (!deletedExams) return new Set();
+      const remaining = new Set(deletedExams.map((exam) => exam.examId));
+      return new Set([...previous].filter((id) => remaining.has(id)));
+    });
     setBuild(bd?.ok ? bd : null);
   }, []);
 
@@ -225,14 +234,51 @@ export function AdminConsolePage({ onBack }: Props) {
   };
 
   const restoreExam = async (examId: number) => {
+    if (restoringBatch || restoringExamId !== null) return;
     setMsg(null);
+    setRestoringExamId(examId);
     try {
       await fetchJson(`/api/admin/console/exams/${examId}/restore`, { method: "POST" });
+      setRestoreSelected((previous) => {
+        const next = new Set(previous);
+        next.delete(examId);
+        return next;
+      });
       setMsg({ tone: "success", text: `考试 #${examId} 已恢复，对师生重新可见` });
       setRefreshTick((t) => t + 1);
     } catch (e: any) {
       setMsg({ tone: "error", text: e?.message || "恢复失败" });
+    } finally {
+      setRestoringExamId(null);
     }
+  };
+
+  const restoreSelectedExams = async () => {
+    if (restoringBatch || restoringExamId !== null) return;
+    const ids = [...restoreSelected];
+    if (ids.length === 0) return;
+    if (!window.confirm(`确认恢复选中的 ${ids.length} 场考试？恢复后师生重新可见。`)) return;
+    setRestoringBatch(true);
+    setMsg(null);
+    let restored = 0;
+    const failed: number[] = [];
+    try {
+      for (const examId of ids) {
+        try {
+          await fetchJson(`/api/admin/console/exams/${examId}/restore`, { method: "POST" });
+          restored += 1;
+        } catch {
+          failed.push(examId);
+        }
+      }
+    } finally {
+      setRestoringBatch(false);
+    }
+    setRestoreSelected(new Set(failed));
+    setRefreshTick((t) => t + 1);
+    setMsg(failed.length
+      ? { tone: "error", text: `已恢复 ${restored} 场，失败 ${failed.length} 场：${failed.map((id) => `#${id}`).join("、")}` }
+      : { tone: "success", text: `已恢复 ${restored} 场考试，对师生重新可见` });
   };
 
   return (
@@ -434,15 +480,55 @@ export function AdminConsolePage({ onBack }: Props) {
           <p className="text-xs text-muted-foreground">当前没有被保留策略清理的考试。</p>
         ) : (
           <div className="flex flex-col gap-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={restoringBatch || restoringExamId !== null}
+                onClick={() => setRestoreSelected(
+                  restoreSelected.size === softDeleted.length ? new Set() : new Set(softDeleted.map((item) => item.examId))
+                )}
+              >
+                {restoreSelected.size === softDeleted.length ? "取消全选" : "全选"}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={restoreSelected.size === 0 || restoringBatch || restoringExamId !== null}
+                loading={restoringBatch}
+                onClick={() => void restoreSelectedExams()}
+              >
+                批量恢复（{restoreSelected.size}）
+              </Button>
+            </div>
             {softDeleted.map((e) => (
-              <div key={e.examId} className="flex items-center justify-between rounded-md border border-border-subtle bg-secondary px-3 py-2 text-sm">
-                <span className="text-foreground">
+              <div key={e.examId} className="flex items-center justify-between gap-3 rounded-md border border-border-subtle bg-secondary px-3 py-2 text-sm">
+                <Checkbox
+                  checked={restoreSelected.has(e.examId)}
+                  disabled={restoringBatch || restoringExamId !== null}
+                  onCheckedChange={(checked) => setRestoreSelected((prev) => {
+                    const next = new Set(prev);
+                    if (checked === true) next.add(e.examId);
+                    else next.delete(e.examId);
+                    return next;
+                  })}
+                  aria-label={`选择考试 #${e.examId}`}
+                />
+                <span className="min-w-0 flex-1 truncate text-foreground">
                   #{e.examId} {e.examName ?? "（已删除考试）"}
                   {e.subject ? <span className="ml-2 text-xs text-muted-foreground">{e.subject}</span> : null}
                 </span>
                 <span className="flex items-center gap-3 text-xs text-muted-foreground">
                   {e.deletedAt && <span className="tabular-nums">删除于 {String(e.deletedAt).slice(0, 10)}</span>}
-                  <Button variant="outline" size="sm" onClick={() => void restoreExam(e.examId)}>恢复</Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    loading={restoringExamId === e.examId}
+                    disabled={restoringBatch || restoringExamId !== null}
+                    onClick={() => void restoreExam(e.examId)}
+                  >
+                    恢复
+                  </Button>
                 </span>
               </div>
             ))}

@@ -305,6 +305,113 @@ try {
   }
   const latestDocument = await studentCorrection(current,historicalExam.id,historyStudent.id);
   assert.deepEqual(latestDocument.pages.map(p=>p.sourceId),[String(historyIds[1])],"latest successful student batch excludes old and failed runs");
+  // 旧 scan_record 没有 layout_fingerprint；仅修改普通主观题满分仍应按识别几何兼容放行。
+  const legacyCard = structuredClone(current);
+  const legacySubjectiveBlock = legacyCard.bodyBlocks.find((item): item is Extract<(typeof legacyCard.bodyBlocks)[number], { type: "subjective" }> =>
+    item.type === "subjective" && item.id === "manual"
+  )!;
+  const legacyQuestion = legacySubjectiveBlock.questions[0];
+  legacyQuestion.style = "plain_subjective";
+  legacyQuestion.scoreGrid = { enabled: false };
+  legacyQuestion.score = 30;
+  const legacyLayout = structuredClone(buildLayout(legacyCard).pages.find(page =>
+    page.blocks.some(block => block.blockId === legacySubjectiveBlock.id)
+  )!);
+  const legacyLayoutQuestion = legacyLayout.blocks.find(block => block.blockId === legacySubjectiveBlock.id)?.questions?.[0];
+  assert(legacyLayoutQuestion, "旧卷版式必须包含主观题元数据");
+  legacyLayoutQuestion.score = 29;
+  const legacyBatch = await examRepo.createScanBatch(historicalExam.id, "done");
+  const legacyRecord = await examRepo.addScanRecord({
+    batch_id: legacyBatch, file_path: "legacy-max-only.png", file_name: "legacy-max-only.png",
+    student_id: historyStudent.id, student_number: "91005",
+  });
+  await db.run(
+    `INSERT INTO scan_correction_pages
+     (source_type, source_id, card_version, layout_json, recognition_json, revision)
+     VALUES ('scan_record', ?, ?, ?, ?, 1)`,
+    String(legacyRecord), cardFingerprint(legacyCard), JSON.stringify(legacyLayout),
+    JSON.stringify({ ...recognition, studentId: { status: "ok", value: "91005" } }),
+  );
+  await examRepo.finishBatchWithOutcome(legacyBatch, "done", 1, 0, null);
+  const legacyDocument = await studentCorrection(legacyCard, historicalExam.id, historyStudent.id);
+  assert.equal(legacyDocument.pages[0]?.sourceId, String(legacyRecord),
+    "旧 scan_record 仅改主观题满分时仍可打开整卡订正");
+  // 补识别同样不能把“仅改主观题满分”的旧快照当成布局变化，且仍要保留其中已有教师修改。
+  const maxRecoveryCard = structuredClone(current);
+  const maxRecoverySubjective = maxRecoveryCard.bodyBlocks.find((item): item is Extract<(typeof maxRecoveryCard.bodyBlocks)[number], { type: "subjective" }> =>
+    item.type === "subjective" && item.id === "manual"
+  )!;
+  maxRecoverySubjective.questions[0].style = "plain_subjective";
+  maxRecoverySubjective.questions[0].scoreGrid = { enabled: false };
+  maxRecoverySubjective.questions[0].score = 30;
+  const maxRecoverySession = await store.createSession(maxRecoveryCard.id, "legacy recovery max-only");
+  await db.run(
+    "UPDATE twain_scan_sessions SET status='completed',card_version=NULL,version_source='legacy' WHERE id=?",
+    maxRecoverySession.id,
+  );
+  const maxRecoveryImage = path.join(process.env.ANSWER_CARD_DATA_DIR!, "recovery-max-only.png");
+  await writeFile(maxRecoveryImage, await sharp({ create: {
+    width: 2100, height: 2970, channels: 3, background: "white",
+  } }).png().toBuffer());
+  const maxRecoveryRecord = await store.createScanRecord({
+    sessionId: maxRecoverySession.id, cardId: maxRecoveryCard.id, pageNum: 1, imagePath: maxRecoveryImage,
+  });
+  const maxRecoveryBase = {
+    ...recognition,
+    studentId: { status: "ok" as const, value: "91006" },
+    questions: [{ questionNumber: 1, selectedOptions: ["B"], confidence: 1 }],
+    subjectiveQuestions: [],
+  };
+  await db.run(
+    "UPDATE twain_scan_records SET identity_json=?,student_id='91006',ocr_status='done' WHERE id=?",
+    JSON.stringify(identity), maxRecoveryRecord.id,
+  );
+  await store.upsertRecognitionResult({
+    scanRecordId: maxRecoveryRecord.id,
+    objectiveJson: JSON.stringify(maxRecoveryBase.questions),
+    subjectiveJson: "[]",
+  });
+  await storeCorrectionPage(maxRecoveryCard, "twain_scan_record", maxRecoveryRecord.id, maxRecoveryBase);
+  const maxRecoveryOldLayout = structuredClone(buildLayout(maxRecoveryCard).pages[0]);
+  const maxRecoveryOldQuestion = maxRecoveryOldLayout.blocks
+    .find(block => block.blockId === maxRecoverySubjective.id)?.questions?.[0];
+  assert(maxRecoveryOldQuestion, "恢复夹具必须包含主观题元数据");
+  maxRecoveryOldQuestion.score = 29;
+  const maxRecoveryModifier = (await db.get<{ id: number }>(
+    "SELECT id FROM users WHERE student_number='91006'",
+  ))!.id;
+  await db.run(
+    `UPDATE scan_correction_pages
+     SET layout_json=?,layout_fingerprint=NULL,grading_version=NULL,recovery_fingerprint=NULL,modified_by=?
+     WHERE source_type='twain_scan_record' AND source_id=?`,
+    JSON.stringify(maxRecoveryOldLayout), maxRecoveryModifier, maxRecoveryRecord.id,
+  );
+  const maxRecoveryDraft = await sessionCorrection(maxRecoveryCard, maxRecoverySession.id, "0", true);
+  assert.equal(maxRecoveryDraft.pages[0]?.recovery?.reason, "provenance");
+  const recoveredMaxOnly = await recognizeSessionCorrection(
+    maxRecoveryCard,
+    maxRecoverySession.id,
+    "0",
+    {
+      version: maxRecoveryDraft.version,
+      pages: maxRecoveryDraft.pages.filter(page => page.recovery).map(page => ({
+        sourceId: page.sourceId, fingerprint: page.recovery!.fingerprint,
+      })),
+    },
+    async () => ({
+      ...maxRecoveryBase,
+      questions: [{ questionNumber: 1, selectedOptions: ["A"], confidence: 1 }],
+    }),
+  );
+  const recoveredOptions = correctionCells(recoveredMaxOnly.pages[0].layout)
+    .filter((cell): cell is Extract<ReturnType<typeof correctionCells>[number], { type: "objective_option" }> =>
+      cell.type === "objective_option" && cell.questionNumber === 1
+    );
+  assert(recoveredOptions.find(cell => cell.option === "B") &&
+    recoveredMaxOnly.pages[0].selected.includes(recoveredOptions.find(cell => cell.option === "B")!.id),
+  "旧版式仅改满分时补识别仍保留教师原选项");
+  assert(!recoveredMaxOnly.pages[0].selected.includes(recoveredOptions.find(cell => cell.option === "A")!.id),
+    "补识别不能覆盖旧快照中已保存的教师修改");
   const deletingSession = await store.createSession(card.id,"snapshot deletion");
   const deletingRecords=[];
   for(let i=1;i<=2;i++) {

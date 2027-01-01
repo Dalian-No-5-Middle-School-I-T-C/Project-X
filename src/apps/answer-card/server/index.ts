@@ -315,7 +315,7 @@ function normalizeCard(card: AnswerCard, cardId: string): AnswerCard {
   };
 }
 
-function toCardSummary(row: { id: string; title: string; updated_at?: string; updatedAt?: string; subject?: string; subject_label?: string; exam_date?: string }): CardSummary {
+function toCardSummary(row: { id: string; title: string; updated_at?: string | null; updatedAt?: string | null; subject?: string | null; subject_label?: string | null; exam_date?: string | null }): CardSummary {
   return {
     id: row.id,
     title: row.title || "未命名答题卡",
@@ -2063,8 +2063,9 @@ export async function createApp(): Promise<express.Express> {
         const blockId = String(cropRow.block_id ?? "");
         const essay = cropRow.student_id == null ? undefined :
           (await loadEssayReviews(getMysqlDb(), examId, blockId, cropRow.student_id)).get(cropId);
-        const reviewState = essay && !essay.issue && essay.images.some(p => p.id === cropId) ? essay.unit : cropRow;
-        const arbitrating = reviewState.status === "disputed" &&
+        const sharedAnswer = essay && !essay.issue && essay.images.some(p => p.id === cropId) ? essay : undefined;
+        const reviewState = sharedAnswer?.unit ?? cropRow;
+        const arbitrating = (sharedAnswer?.hasDisputedUnit ?? (cropRow.status === "disputed")) &&
           (await getBlockConfig(examId, blockId, "answer", 0)).arbitratorId === req.user.id;
         if (!arbitrating && blockId && !(await canGradeBlock(req.user, examId, blockId))) {
           res.status(403).json({ message: "权限不足：你未被分配批改该题块" });
@@ -2080,7 +2081,7 @@ export async function createApp(): Promise<express.Express> {
             reviewRound: reviewState.review_round,
           },
           assignedIds
-        ) && reviewState.claimed_by !== req.user.id) {
+        ) && reviewState.claimed_by !== req.user.id && !sharedAnswer?.pendingReviewers.has(req.user.id)) {
           res.status(403).json({ message: "权限不足：该切块不在你的阅卷范围内" });
           return;
         }
@@ -2916,13 +2917,20 @@ export async function createApp(): Promise<express.Express> {
       // 可见集合，因此「把已有考试重定向到无权组织」与「建考时任意指定」是同一个洞；
       // 改学科同样改变任教学科匹配，改 exam_mode=quiz 会经 `withQuizExamIds` 放大为全体教师可见。
       // 现要求目标组织仍落在调用者可管理范围内（管理员/学年主任不受限）。
-      const touchesScope = updates.grade_id !== undefined || updates.class_id !== undefined
+      const scopeFieldsPresent = updates.grade_id !== undefined || updates.class_id !== undefined
         || updates.subject !== undefined || updates.exam_mode !== undefined;
-      if (touchesScope) {
-        const current = await getMysqlDb().get<{ grade_id: number | null; class_id: number | null; subject: string | null }>(
-          "SELECT grade_id, class_id, subject FROM exams WHERE id = ?", exam.id
-        );
-        if (!(await canManageExamOrganization(req.user, {
+      if (scopeFieldsPresent) {
+        const current = await getMysqlDb().get<{
+          grade_id: number | null; class_id: number | null; subject: string | null; exam_mode: string | null;
+        }>("SELECT grade_id, class_id, subject, exam_mode FROM exams WHERE id = ?", exam.id);
+        // 整份表单回写的值与库里一致时不算变更：只改考试名称不会被学科/模式范围门误拦。
+        const subjectChanged = updates.subject !== undefined
+          && String(updates.subject) !== String(current?.subject ?? "");
+        const modeChanged = updates.exam_mode !== undefined
+          && String(updates.exam_mode) !== String(current?.exam_mode ?? "formal");
+        const touchesScope = updates.grade_id !== undefined || updates.class_id !== undefined
+          || subjectChanged || modeChanged;
+        if (touchesScope && !(await canManageExamOrganization(req.user, {
           gradeId: updates.grade_id !== undefined ? Number(updates.grade_id) : (current?.grade_id ?? null),
           classId: updates.class_id !== undefined ? Number(updates.class_id) : (current?.class_id ?? null),
           subject: updates.subject !== undefined ? String(updates.subject) : (current?.subject ?? null)
@@ -3165,6 +3173,87 @@ export async function createApp(): Promise<express.Express> {
         );
       });
       res.json({ ok: true, scorePublished: 2 });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post("/api/exams/unpublish-batch", requirePermission(PERMISSIONS.GRADE_WRITE), async (req, res, next) => {
+    try {
+      const body = (req.body ?? {}) as { examIds?: unknown; reason?: unknown };
+      const rawIds = Array.isArray(body.examIds) ? body.examIds : [];
+      // 破坏性批量操作不接受「部分合法就部分执行」：任何一个非法 ID 都整体 400，
+      // 避免客户端序列化/入参 bug 被静默吞掉后撤回了部分考试。
+      const parsedIds = rawIds.map((value) =>
+        typeof value === "number" || (typeof value === "string" && value.trim() !== "")
+          ? Number(value)
+          : Number.NaN
+      );
+      if (parsedIds.some((n) => !Number.isInteger(n) || n <= 0)) {
+        res.status(400).json({ message: "examIds 必须全部为有效的考试 ID（正整数）" });
+        return;
+      }
+      const examIds = [...new Set(parsedIds)];
+      if (examIds.length === 0) {
+        res.status(400).json({ message: "examIds 必须为非空数字数组" });
+        return;
+      }
+      if (examIds.length > PUBLISH_BATCH_MAX_EXAMS) {
+        res.status(400).json({ message: `一次最多批量撤回 ${PUBLISH_BATCH_MAX_EXAMS} 场考试（当前 ${examIds.length} 场），请分批操作` });
+        return;
+      }
+      const reason = typeof body.reason === "string" ? body.reason.trim().slice(0, 500) : "";
+      const visibleIds = await getVisibleExamIds(req.user);
+      const denied = visibleIds === null ? [] : examIds.filter((id) => !visibleIds.includes(id));
+      if (denied.length > 0) {
+        res.status(403).json({ message: `以下考试超出你的数据权限范围，无法撤回: ${denied.join(", ")}` });
+        return;
+      }
+      // 与批量公布同一口径：撤回会改写学生可见成绩，必须逐场通过整卷写授权，
+      // 不能只凭「能看到这场考试」。晨测对全校可见，只分到单个题块或 can_grade=0
+      // 的教师不能借此撤回整场公布。
+      for (const examId of examIds) {
+        let authorized = false;
+        await requireWholeExamGradingAccessForExam(req, res, () => { authorized = true; }, examId);
+        if (!authorized) return;
+      }
+      for (const examId of examIds) {
+        if (await isExamSoftDeleted(examId)) {
+          res.status(400).json({ message: "部分考试不存在" });
+          return;
+        }
+      }
+      const db = getMysqlDb();
+      const existing = await db.all(
+        `SELECT id, score_published FROM exams WHERE id IN (${examIds.map(() => "?").join(",")})`,
+        ...examIds
+      ) as Array<{ id: number; score_published?: number }>;
+      if (existing.length !== examIds.length) {
+        res.status(400).json({ message: "部分考试不存在" });
+        return;
+      }
+      const toUnpublish = existing.filter((item) => item.score_published === 1).map((item) => item.id);
+      await db.transaction(async (tx) => {
+        for (const examId of toUnpublish) {
+          const result = await tx.run(
+            "UPDATE exams SET score_published = 2, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND score_published = 1",
+            examId
+          );
+          if (result.changes !== 1) {
+            throw Object.assign(new Error(`考试 ${examId} 状态已变更，撤回失败，请刷新后重试`), { status: 409, code: ApiError.INVALID_VALUE });
+          }
+          await tx.run(
+            "INSERT INTO exam_publish_events (exam_id, action, actor_id, reason) VALUES (?, 'unpublish', ?, ?)",
+            examId, req.user?.id ?? null, reason || null
+          );
+        }
+      });
+      res.json({
+        ok: true,
+        unpublishedCount: toUnpublish.length,
+        skippedCount: examIds.length - toUnpublish.length,
+        scorePublished: 2,
+      });
     } catch (error) {
       next(error);
     }

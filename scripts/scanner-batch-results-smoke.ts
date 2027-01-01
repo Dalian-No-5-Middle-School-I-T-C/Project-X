@@ -329,7 +329,7 @@ try {
     applyScanStudentId(damaged, "91002");
     assert.equal(damaged.status, "failed", "ID correction must not clear image/marker failures or absent quality evidence");
   }
-  const { processScannerSession } = await import("../src/server/services/scannerSubmissions");
+  const { processScannerSession, bindLegacyReceiptOwner } = await import("../src/server/services/scannerSubmissions");
   async function makeSession(numbers: string[]) {
     const s = await store.createSession(card.id, "duplicate-test");
     // Model the upload API's fingerprint recorded at session creation.
@@ -457,7 +457,7 @@ try {
   assert.equal(await db.get("SELECT id FROM student_scores WHERE exam_id=? AND student_id=?", exam.lastInsertRowid, historicalUser.lastInsertRowid), null);
   await db.run("UPDATE scanner_submissions SET state='discarded' WHERE session_id=?", redundant.id);
   await db.run("UPDATE scanner_submissions SET state='pending' WHERE session_id=?", historical.id);
-  await db.run("UPDATE twain_scan_sessions SET card_version=NULL,version_source='legacy' WHERE id=?", historical.id);
+  await db.run("UPDATE twain_scan_sessions SET card_version=NULL,layout_fingerprint=NULL,grading_version=NULL,version_source='legacy' WHERE id=?", historical.id);
   assert.equal((await remote(historical.id, "complete", {})).status, 409, "Unknown historical versions cannot be inferred from the current card");
   assert.equal((await remote(historical.id, "complete", { cardVersion })).status, 409, "A caller fingerprint cannot establish historical provenance");
   assert.deepEqual(await db.get("SELECT card_version,version_source FROM twain_scan_sessions WHERE id=?", historical.id),
@@ -642,7 +642,28 @@ try {
   assert.equal(await db.get("SELECT id FROM student_scores WHERE exam_id = ? AND student_id = ?", exam.lastInsertRowid, parallelUser.lastInsertRowid), null, "Concurrent duplicate sessions must not leave a normal score");
   // Existing installations: a verified cache belongs to the same original, not a duplicate.
   await db.run("DELETE FROM scanner_submissions WHERE session_id = ?", unmatched.id);
-  assert.equal((await processScannerSession(card, unmatched.id, "save")).failures.length, 0, "Upgrade a verified legacy original without withdrawing it");
+  const autoLegacyUpgrade = await processScannerSession(card, unmatched.id, "save");
+  assert(autoLegacyUpgrade.failures.some(f => f.groupId === "0" && f.stage === "saving"),
+    "未绑定旧缓存不得只凭当前学号与同分结果自动认领账号");
+  const upgradedReceipt = await db.get<{ student_id: number | null; pages_json: string }>(
+    "SELECT student_id, pages_json FROM scanner_submissions WHERE session_id=? AND group_id='0'", unmatched.id);
+  assert.equal(upgradedReceipt?.student_id ?? null, null, "自动升级被拒后旧回执保持未绑定");
+  assert.equal(Number((await db.get<{ total_score: number }>(
+    "SELECT total_score FROM student_scores WHERE exam_id=? AND student_id=?", exam.lastInsertRowid, outsider.lastInsertRowid))?.total_score),
+  5, "显式核验前已有成绩不得被撤走");
+  const verifier = await db.run(
+    "INSERT INTO users (username,password_hash,name,role_id) VALUES ('legacy-cache-verifier','test','缓存核验教师',2)");
+  await bindLegacyReceiptOwner({
+    sessionId: unmatched.id, groupId: "0", studentId: Number(outsider.lastInsertRowid),
+    expectedPages: (JSON.parse(upgradedReceipt!.pages_json) as Array<{ recordId: string }>).map(page => page.recordId),
+    actorId: Number(verifier.lastInsertRowid),
+  });
+  assert.equal(Number((await db.get<{ student_id: number }>(
+    "SELECT student_id FROM scanner_submissions WHERE session_id=? AND group_id='0'", unmatched.id))!.student_id),
+  Number(outsider.lastInsertRowid), "教师显式核验后旧缓存回执补齐稳定归属");
+  assert.equal(Number((await db.get<{ total_score: number }>(
+    "SELECT total_score FROM student_scores WHERE exam_id=? AND student_id=?", exam.lastInsertRowid, outsider.lastInsertRowid))?.total_score),
+  5, "显式升级旧缓存不撤分、不改已有成绩");
   const legacyUser = await db.run("INSERT INTO users (username,password_hash,name,role_id,student_number) VALUES (?,?,?,?,?)", "legacy", "test", "legacy", role.id, "91994");
   const legacyCorrected = await db.run("INSERT INTO users (username,password_hash,name,role_id,student_number) VALUES (?,?,?,?,?)", "legacy-fixed", "test", "legacy-fixed", role.id, "91995");
   for (const id of [legacyUser.lastInsertRowid, legacyCorrected.lastInsertRowid]) await db.run("INSERT INTO exam_participants (exam_id,student_id,source) VALUES (?,?,'explicit')", exam.lastInsertRowid, id);
@@ -722,6 +743,27 @@ try {
   applyScanStudentId(identityRejected, "91001");
   assert.equal(identityRejected.status, "failed");
   assert.equal(identityRejected.studentId, undefined);
+  const { recomputeExamRankings } = await import("../src/server/services/rankingUpdate");
+  const rankingExam = (await db.run("INSERT INTO exams (name,status) VALUES (?, 'grading')", "大场排名")).lastInsertRowid;
+  for (let offset = 0; offset < 6554; offset += 200) {
+    const names = Array.from({ length: Math.min(200, 6554 - offset) }, (_, i) => "rank386_" + (offset + i));
+    await db.run(`INSERT INTO users (username,password_hash,name,role_id) VALUES ${names.map(() => "(?,'test','排名',3)").join(",")}`, ...names);
+  }
+  await db.run("INSERT INTO student_scores (exam_id,student_id,total_score) SELECT ?,id,id FROM users WHERE username LIKE 'rank386%'", rankingExam);
+  const ordered = await db.all<{ id: number; total_score: number }>("SELECT id,total_score FROM student_scores WHERE exam_id=? ORDER BY total_score DESC", rankingExam);
+  assert.equal(ordered.length, 6554);
+  await db.run("UPDATE student_scores SET total_score=? WHERE id=?", ordered[499].total_score, ordered[500].id);
+  const condition = `NEW.id = ${ordered[800].id}`;
+  await db.exec(db.dialect === "sqlite"
+    ? `CREATE TRIGGER scanner_batch_failure BEFORE UPDATE ON student_scores WHEN ${condition} BEGIN SELECT RAISE(ABORT, 'rank failure'); END`
+    : `CREATE TRIGGER scanner_batch_failure BEFORE UPDATE ON student_scores FOR EACH ROW BEGIN IF ${condition} THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'rank failure'; END IF; END`);
+  await assert.rejects(recomputeExamRankings(db, rankingExam), /rank failure/);
+  assert.equal(await db.get("SELECT id FROM student_scores WHERE exam_id=? AND \`rank\` IS NOT NULL", rankingExam), null);
+  await db.exec("DROP TRIGGER scanner_batch_failure");
+  await db.transaction(tx => recomputeExamRankings(tx, rankingExam));
+  const ranks = await db.all<{ rank: number; percentile: number }>("SELECT \`rank\`,percentile FROM student_scores WHERE exam_id=? ORDER BY total_score DESC", rankingExam);
+  assert.deepEqual([ranks[0].rank, ranks[0].percentile, ranks[499].rank, ranks[500].rank, ranks[501].rank, ranks.at(-1)!.percentile],
+    [1, 100, 500, 500, 502, 0]);
   console.log(`PASS scanner batch HTTP + ${db.dialect}: isolated saving, missing users/exams/roster, duplicate old/new withdrawal, retained evidence, correction, idempotency, concurrent submissions`);
 } finally {
   await db.exec("DROP TRIGGER IF EXISTS scanner_batch_failure");

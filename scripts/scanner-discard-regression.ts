@@ -10,6 +10,10 @@ try {
   const db = getMysqlDb();
   const card = (await new CardRepository().findById(info.cardId))!;
   const session = await store.createSession(card.id, 'same-session-discard-repro');
+  const { cardFingerprint, layoutFingerprint, gradingVersion } = await import('../src/shared/cardVersion.ts');
+  await store.rememberSessionVersions(session.id, {
+    cardVersion: cardFingerprint(card), layoutFingerprint: layoutFingerprint(card), gradingVersion: gradingVersion(card),
+  });
   for (const pageNum of [1, 2]) {
     const record = await store.createScanRecord({sessionId:session.id,cardId:card.id,pageNum,imagePath:`test-${pageNum}.png`});
     await db.run('UPDATE twain_scan_records SET identity_json=? WHERE id=?', JSON.stringify({status:'verified',code:'QR_VERIFIED',cardId:card.id,pageNumber:1}),record.id);

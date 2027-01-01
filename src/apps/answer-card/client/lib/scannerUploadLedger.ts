@@ -126,6 +126,21 @@ export function queuedGroupKey(sessionId: string, groupId: string): string {
   return `${sessionId}/${groupId}`;
 }
 
+const receiptKey = (cardId: string, sessionId: string, groupId: string) =>
+  "projectx-upload-receipt/" + JSON.stringify([cardId, sessionId, groupId]);
+
+const receiptSchema = z.object({ remoteBase: z.string(), remoteSessionId: z.string().min(1), recordId: z.string().min(1) });
+
+export function rememberUploadReceipt(cardId: string, sessionId: string, groupId: string, receipt: z.infer<typeof receiptSchema>) {
+  try { localStorage.setItem(receiptKey(cardId, sessionId, groupId), JSON.stringify(receipt)); }
+  catch { /* 入库已经成功，不因本机存储失败重传。 */ }
+}
+
+export function readUploadReceipt(cardId: string, sessionId: string, groupId: string) {
+  const raw = localStorage.getItem(receiptKey(cardId, sessionId, groupId));
+  return raw ? receiptSchema.parse(JSON.parse(raw)) : null;
+}
+
 export function readQueuedGroups(cardId: string): Set<string> {
   return readStringSet(queuedKey(cardId));
 }
@@ -160,6 +175,7 @@ export function rememberQueuedGroup(cardId: string, sessionId: string, groupId: 
 export function forgetQueuedGroup(cardId: string, sessionId: string, groupId: string): void {
   const values = readQueuedGroups(cardId);
   values.delete(queuedGroupKey(sessionId, groupId));
+  try { localStorage.removeItem(receiptKey(cardId, sessionId, groupId)); } catch { /* storage unavailable */ }
   writeStringSet(queuedKey(cardId), values);
 }
 

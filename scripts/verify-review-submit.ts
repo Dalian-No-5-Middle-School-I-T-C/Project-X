@@ -134,6 +134,20 @@ async function main(): Promise<void> {
   }).then(() => "accepted").catch((error: Error) => error.message);
   check(String(unknownError).includes("不在答题卡题目范围内"), "真正不存在的题号依旧拒绝，0 分小空只是跳过");
 
+  await adb.run("UPDATE subjective_questions SET score=5 WHERE block_id=? AND number=57", "fb_block");
+  await adb.run("UPDATE answer_block_crops SET question_numbers=? WHERE id=?", "[57]", "fb-crop-unknown");
+  const { listReviewBlockCrops } = await import("../src/server/services/AnswerBlockCropService");
+  const [single] = await listReviewBlockCrops({ examId: blankExamId, cropId: "fb-crop-unknown" });
+  check(JSON.stringify(single.questionMaxScores) === '{"57":5}' && single.maxScore === 5, "只显示当前切块的小题与满分");
+  const submitSingle = (nums: number[]) => submitReviewCropScores({
+    examId: blankExamId, cropId: "fb-crop-unknown", userId: teacher.id, status: "reviewed",
+    scores: nums.map(questionNumber => ({ questionNumber, scoreType: "subjective", score: 3 })),
+  });
+  check(await submitSingle([56, 57]).then(() => false, () => true), "拒绝跨切块写入同一题块的其他题目");
+  check((await submitSingle([57])).ok && (await adb.get<{ score: number }>(
+    "SELECT score FROM question_scores WHERE exam_id=? AND question_number=56", blankExamId))?.score === 12,
+    "单独提交第 57 题保留第 56 题的分数");
+
   console.log(`\n${passed} passed, ${failed} failed`);
   closeDatabase();
   try { rmSync(tempDir, { recursive: true, force: true }); }

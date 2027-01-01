@@ -7,7 +7,7 @@ export async function persistScannerResultToMainDb(
     cardId: string,
     result: CombinedStudentResult,
     requireExam = false,
-    context?: { db: DbAdapter; examId: number; rosterApproval?: boolean }
+    context?: { db: DbAdapter; examId: number; rosterApproval?: boolean; actorId?: number | null; studentId?: number; allowClosedWithExistingScore?: boolean }
   ): Promise<number> {
     if (!result.studentId || result.studentId === "未识别") { if (requireExam) throw new Error("学号未识别，成绩未入库"); return 0; }
 
@@ -33,18 +33,26 @@ export async function persistScannerResultToMainDb(
     );
     const gradedAt = databaseTimestamp();
 
-    // Find user by student_number
-    const user = await db.get("SELECT id FROM users WHERE student_number = ?", result.studentId) as { id: number } | undefined;
+    // 重判等路径传入首次入库时绑定的学生 ID：学号可能已被改给别人复用。
+    const user = context?.studentId != null
+      ? await db.get("SELECT id FROM users WHERE id = ? AND role_id = 3", context.studentId) as { id: number } | undefined
+      : await db.get("SELECT id FROM users WHERE student_number = ?", result.studentId) as { id: number } | undefined;
     if (!user) { if (requireExam) throw new Error(`学号 ${result.studentId} 不在学生名单中，成绩未入库`); return 0; }
 
     // Find exams linked to this card
     // An explicit teacher admission may finish after the last expected score closed the exam.
+    // 显式重判（allowClosedWithExistingScore）只放行「该生已有正式成绩」的关场卷：
+    // 全班扫齐自动关场后、首次公布前改答案重判已有卷要能落分，新卷在关场后仍被挡。
+    const closedWithScore = context?.allowClosedWithExistingScore
+      ? " OR EXISTS (SELECT 1 FROM student_scores ss WHERE ss.exam_id=e.id AND ss.student_id=?)" : "";
     const writableStatus = context?.rosterApproval ? "" :
-      " AND (e.status != 'closed' OR e.score_published=1 OR EXISTS (SELECT 1 FROM exam_publish_events p WHERE p.exam_id=e.id))";
+      ` AND (e.status != 'closed' OR e.score_published=1 OR EXISTS (SELECT 1 FROM exam_publish_events p WHERE p.exam_id=e.id)${closedWithScore})`;
     const exams = await db.all<{ id: number }>(
       "SELECT e.id FROM exams e WHERE e.card_id = ? AND NOT EXISTS (SELECT 1 FROM exam_archives ea WHERE ea.exam_id = e.id AND ea.is_deleted = 1)" +
         writableStatus + (context ? " AND e.id = ?" : ""),
-      cardId, ...(context ? [context.examId] : [])
+      cardId,
+      ...(context?.allowClosedWithExistingScore && !context.rosterApproval ? [user.id] : []),
+      ...(context ? [context.examId] : [])
     );
     if (exams.length === 0) { if (requireExam) throw new Error("答题卡未关联可阅卷的考试，成绩未入库"); return 0; }
 
@@ -69,7 +77,7 @@ export async function persistScannerResultToMainDb(
         // Whether this write also withdraws publication is decided by the
         // administrator policy (auto_unpublish_on_score_change), but it must
         // commit or roll back together with the score changes below.
-        await markScoreMutated(tx, exam.id, null, "scanner_save");
+        await markScoreMutated(tx, exam.id, context?.actorId ?? null, "scanner_save");
         const obj = roundScore(result.objectiveScore);
         const subj = roundScore(result.subjectiveScore);
         const total = roundScore(result.totalScore);
