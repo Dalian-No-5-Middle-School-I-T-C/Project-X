@@ -31,6 +31,7 @@ import {
 } from "../../apps/answer-card/server/middleware";
 import { PERMISSIONS } from "../auth/permissions";
 import { markScoreMutated } from "../services/examPublishEvents";
+import { gradingVersion } from "../../shared/cardVersion";
 import {
   objectiveQuestionDefinitions,
   objectiveScoreHint,
@@ -54,6 +55,20 @@ function objectiveDefinitions(card: AnswerCard): Map<number, { blockId: string; 
     }
   }
   return definitions;
+}
+
+function scoreDefinitions(card: AnswerCard) {
+  const definitions = objectiveDefinitions(card);
+  const subjectiveDefinitions = new Map<number, number>();
+  for (const block of card.bodyBlocks) {
+    if (block.type !== "subjective") continue;
+    for (const question of block.questions) {
+      // 题号允许小数（如 13.1）：parseInt 会把 13.1 截成 13，批量改分因此拒绝合法题号。
+      const questionNumber = Number(question.number);
+      if (Number.isFinite(questionNumber) && questionNumber > 0) subjectiveDefinitions.set(questionNumber, question.score);
+    }
+  }
+  return { definitions, subjectiveDefinitions };
 }
 
 function canonicalAnswer(options: string[], optionCount: number, mode: string): string[] {
@@ -561,16 +576,9 @@ router.post(
   const card = await new CardRepository().findById(exam.card_id);
   if (!card) { res.status(404).json({ message: "答题卡数据不存在" }); return; }
 
-  const definitions = objectiveDefinitions(card);
-  const subjectiveDefinitions = new Map<number, number>();
-  for (const block of card.bodyBlocks) {
-    if (block.type !== "subjective") continue;
-    for (const question of block.questions) {
-      // 题号允许小数（如 13.1）：parseInt 会把 13.1 截成 13，批量改分因此拒绝合法题号。
-      const questionNumber = Number(question.number);
-      if (Number.isFinite(questionNumber) && questionNumber > 0) subjectiveDefinitions.set(questionNumber, question.score);
-    }
-  }
+  const initialDefinitions = scoreDefinitions(card);
+  let definitions = initialDefinitions.definitions;
+  const subjectiveDefinitions = initialDefinitions.subjectiveDefinitions;
   for (const operation of operations) {
     if (operation.scoreType === "objective" && !definitions.has(operation.questionNumber)) {
       res.status(400).json({ message: `题号 ${operation.questionNumber} 不在当前答题卡的客观题范围内` });
@@ -593,6 +601,35 @@ router.post(
       // 与扫描入库/重判共用 exams 行锁，并且必须先锁再读：MariaDB 的首个一致性读
       // 要在等待其它写事务提交之后才建立快照，否则批量送分会用旧题分清空重判新分。
       await tx.run("UPDATE exams SET id = id WHERE id = ?", examId);
+      // 锁外读取的答题卡可能已被制卡器修改。先按 exams→answer_cards 的固定顺序加锁，
+      // 再重读考试与答题卡并核对判分版本，避免用旧计分规则规划出正式分不接受的批量结果。
+      const lock = tx.dialect === "mariadb" ? " FOR UPDATE" : "";
+      const lockedExam = await tx.get<{ card_id: string | null }>(
+        "SELECT card_id FROM exams WHERE id = ?" + lock,
+        examId,
+      );
+      if (!lockedExam?.card_id) throw new ScoreBatchValidationError(409, "考试当前未关联答题卡，请刷新后重试");
+      if (lockedExam.card_id !== exam.card_id) {
+        throw new ScoreBatchValidationError(409, "考试关联答题卡已变化，请刷新后重试");
+      }
+      if (tx.dialect === "mariadb") {
+        await tx.get("SELECT id FROM answer_cards WHERE id = ? FOR UPDATE", lockedExam.card_id);
+      }
+      const currentCard = await new CardRepository(tx).findById(lockedExam.card_id);
+      if (!currentCard) throw new ScoreBatchValidationError(409, "答题卡已删除，请刷新后重试");
+      if (gradingVersion(currentCard) !== gradingVersion(card)) {
+        throw new ScoreBatchValidationError(409, "答题卡判分规则已变化，请刷新后重试");
+      }
+      const currentDefinitions = scoreDefinitions(currentCard);
+      for (const operation of operations) {
+        if (operation.scoreType === "objective" && !currentDefinitions.definitions.has(operation.questionNumber)) {
+          throw new ScoreBatchValidationError(409, `题号 ${operation.questionNumber} 不在当前答题卡的客观题范围内`);
+        }
+        if (operation.scoreType === "subjective" && !currentDefinitions.subjectiveDefinitions.has(operation.questionNumber)) {
+          throw new ScoreBatchValidationError(409, `题号 ${operation.questionNumber} 不在当前答题卡的主观题范围内`);
+        }
+      }
+      definitions = currentDefinitions.definitions;
       type PlannedChange = {
         studentId: number;
         questionNumber: number;
@@ -673,7 +710,7 @@ router.post(
           `INSERT INTO answer_overrides
            (exam_id, card_id, question_number, score_type, override_type, old_value, new_value, created_by, created_at)
            VALUES (?, ?, ?, ?, 'score', ?, ?, ?, ?)`,
-          examId, exam.card_id, change.questionNumber, change.scoreType,
+          examId, currentCard.id, change.questionNumber, change.scoreType,
           JSON.stringify(change.oldScore), JSON.stringify(change.newScore), userId, now
         );
         updatedCount += 1;

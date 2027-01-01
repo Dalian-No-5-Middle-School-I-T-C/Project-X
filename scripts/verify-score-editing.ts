@@ -503,6 +503,46 @@ async function main(): Promise<void> {
       unpublishEvents.length === 1 && unpublishEvents[0].action === "unpublish",
       "自动撤回策略下多人多题批量改分只撤回一次并写一次事件");
 
+    section("批量改分锁内重载答题卡判分规则");
+    createCard("score-batch-rule-card");
+    db.prepare(
+      "UPDATE objective_questions SET score = 4, scoring_rule_json = ? WHERE block_id = ? AND question_number = 2"
+    ).run(JSON.stringify({ type: "fixed_partial", partialScore: 1 }), "obj-score-batch-rule-card");
+    const ruleExam = createExam("score-batch-rule-card", "批量改分锁内重载规则", 0);
+    seedStudentScore(ruleExam, studentA.id, 2, 0);
+    seedQuestionScore({
+      examId: ruleExam, studentId: studentA.id, questionNumber: 2, scoreType: "objective",
+      score: 2, maxScore: 4, selectedOptions: ["A", "B"],
+    });
+    const originalFindById = CardRepository.prototype.findById;
+    let injectedRuleChange = false;
+    CardRepository.prototype.findById = async function findStaleThenCommitRuleChange(id: string) {
+      const beforeChange = await originalFindById.call(this, id);
+      if (!injectedRuleChange && id === "score-batch-rule-card") {
+        injectedRuleChange = true;
+        // 模拟锁外读卡后、考试行锁排队期间另一位老师把部分分从 1 改为 2。
+        db.prepare(
+          "UPDATE objective_questions SET scoring_rule_json = ? WHERE block_id = ? AND question_number = 2"
+        ).run(JSON.stringify({ type: "fixed_partial", partialScore: 2 }), "obj-score-batch-rule-card");
+      }
+      return beforeChange;
+    };
+    try {
+      const beforeRuleChange = JSON.stringify(snapshotExam(ruleExam));
+      const ruleChanged = await api(adminToken, `/api/exams/${ruleExam}/scores/batch`, "POST", {
+        studentIds: [studentA.id],
+        scores: [{ questionNumber: 2, scoreType: "objective", operation: "add", amount: 1 }],
+      });
+      check(
+        ruleChanged.status === 409
+          && /判分规则已变化/.test(ruleChanged.body?.message ?? "")
+          && JSON.stringify(snapshotExam(ruleExam)) === beforeRuleChange,
+        "锁外答题卡规则变化时锁内重载拒绝按旧步长写入 3 分且成绩保持不变",
+      );
+    } finally {
+      CardRepository.prototype.findById = originalFindById;
+    }
+
     section("负向错选扣分的存量负分参与批量加分/满分");
     createCard("score-negative-outcome-card");
     db.prepare(

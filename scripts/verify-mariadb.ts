@@ -417,10 +417,14 @@ async function main(): Promise<void> {
     await db.run("INSERT INTO student_scores (exam_id, student_id, total_score) VALUES (?, ?, 50)", publicationExam.id, student.lastInsertRowid);
     console.log("PASS: partial publication (no scope, missing participant retained, empty-score rejection)");
     await db.run("INSERT INTO scanner_submissions (exam_id, session_id, group_id, student_number, state, pages_json) VALUES (?, 'session_ci', 'group_ci', '09210001', 'saved', '[]')", exam.lastInsertRowid);
-    assert.deepEqual(await findSavedScannerOwners(db, "session_ci", "group_ci", "09210001", "receipt_ci"),
+    assert.deepEqual(await findSavedScannerOwners(db, "session_ci", "group_ci", "09210001", "receipt_ci"), [],
+      "未绑定 student_id 的旧回执不得仅按当前学号推断归属");
+    await db.run("UPDATE scanner_submissions SET student_id = ? WHERE exam_id = ? AND session_id = 'session_ci' AND group_id = 'group_ci'",
+      student.lastInsertRowid, exam.lastInsertRowid);
+    assert.deepEqual(await findSavedScannerOwners(db, "session_ci", "group_ci", "09210001", "receipt_ci", Number(student.lastInsertRowid)),
       [{ exam_id: exam.lastInsertRowid, student_id: student.lastInsertRowid }]);
-    assert.equal((await findSavedScannerOwners(db, "session_ci", "group_ci", "09210002", "receipt_ci")).length, 0);
-    assert.equal((await findSavedScannerOwners(db, "session_ci", "group_ci", "09210001", "other_card")).length, 0);
+    assert.equal((await findSavedScannerOwners(db, "session_ci", "group_ci", "09210002", "receipt_ci", Number(student.lastInsertRowid))).length, 0);
+    assert.equal((await findSavedScannerOwners(db, "session_ci", "group_ci", "09210001", "other_card", Number(student.lastInsertRowid))).length, 0);
     // 复核 CR2/CR4：「按回执判定页面归属」与「归档考试不算未绑定」两条新谓词必须在真库可执行。
     const { savedReceiptOwnerOfPage } = await import("../src/server/services/scannerSubmissions");
     await db.run("UPDATE scanner_submissions SET pages_json = ? WHERE session_id = 'session_ci' AND group_id = 'group_ci'",
@@ -428,7 +432,8 @@ async function main(): Promise<void> {
     assert.deepEqual(await savedReceiptOwnerOfPage("session_ci", "page_ci"),
       {
         exam_id: Number(exam.lastInsertRowid), group_id: "group_ci", student_number: "09210001",
-        student_id: null, pages_json: JSON.stringify([{ recordId: "page_ci", pageNum: 1, side: "front", layoutPage: 1 }]),
+        student_id: Number(student.lastInsertRowid),
+        pages_json: JSON.stringify([{ recordId: "page_ci", pageNum: 1, side: "front", layoutPage: 1 }]),
         result_json: null, state: "saved",
       });
     assert.equal(await savedReceiptOwnerOfPage("session_ci", "other_page"), null);
@@ -438,7 +443,8 @@ async function main(): Promise<void> {
     assert.deepEqual(await savedReceiptOwnerOfPage("session_ci", "page_ci", true),
       {
         exam_id: Number(exam.lastInsertRowid), group_id: "group_ci", student_number: "09210001",
-        student_id: null, pages_json: JSON.stringify([{ recordId: "page_ci", pageNum: 1, side: "front", layoutPage: 1 }]),
+        student_id: Number(student.lastInsertRowid),
+        pages_json: JSON.stringify([{ recordId: "page_ci", pageNum: 1, side: "front", layoutPage: 1 }]),
         result_json: null, state: "discarded",
       });
     assert.equal(await savedReceiptOwnerOfPage("session_ci", "other_page", true), null);
@@ -459,13 +465,20 @@ async function main(): Promise<void> {
     const app = express();
     let resolveBatchArrival!: () => void;
     const batchArrived = new Promise<void>((resolve) => { resolveBatchArrival = resolve; });
+    let resolveSecondBatchArrival!: () => void;
+    const secondBatchArrived = new Promise<void>((resolve) => { resolveSecondBatchArrival = resolve; });
+    let batchRequestCount = 0;
     app.use(express.json({ limit: "1mb" }));
     app.use((req, _res, next) => {
       req.user = { id: student.lastInsertRowid, role_id: 1, role_name: "admin" } as any;
       next();
     });
     app.use((req, _res, next) => {
-      if (req.method === "POST" && req.path.endsWith("/scores/batch")) resolveBatchArrival();
+      if (req.method === "POST" && req.path.endsWith("/scores/batch")) {
+        batchRequestCount += 1;
+        if (batchRequestCount === 1) resolveBatchArrival();
+        if (batchRequestCount === 2) resolveSecondBatchArrival();
+      }
       next();
     });
     app.use("/api/exams", scoreEditingRouter);
@@ -563,6 +576,79 @@ async function main(): Promise<void> {
         await db.run("DELETE FROM question_scores WHERE exam_id = ?", lockExamId);
         await db.run("DELETE FROM exams WHERE id = ?", lockExamId);
         await db.run("DELETE FROM answer_cards WHERE id = ?", lockCardId);
+      }
+
+      // 批量改分在锁外读到旧答题卡后，若锁等待期间计分规则变化，锁内必须重读并拒绝旧规则结果。
+      const ruleCardId = "score_batch_rule_lock_ci";
+      const ruleBlockId = "score_batch_rule_obj";
+      await db.run(
+        "INSERT INTO answer_cards (id, title, subject, subject_label) VALUES (?, ?, ?, ?)",
+        ruleCardId, "批量改分规则锁回归", "shuxue", "数学",
+      );
+      const ruleExam = await db.run("INSERT INTO exams (name, card_id) VALUES (?, ?)", "批量改分规则锁回归", ruleCardId);
+      const ruleExamId = Number(ruleExam.lastInsertRowid);
+      await db.run(
+        `INSERT INTO objective_blocks
+         (id, card_id, sort_order, title, question_start, question_count, option_count, mode, score_per_question)
+         VALUES (?, ?, 0, '客观题', 1, 1, 4, 'multiple', 4)`,
+        ruleBlockId, ruleCardId,
+      );
+      await db.run(
+        `INSERT INTO objective_questions
+         (block_id, question_number, sort_order, mode, option_count, score, scoring_rule_json)
+         VALUES (?, 1, 0, 'multiple', 4, 4, ?)`,
+        ruleBlockId, JSON.stringify({ type: "fixed_partial", partialScore: 1 }),
+      );
+      await db.run(
+        "INSERT INTO student_scores (exam_id, student_id, objective_score, subjective_score, total_score) VALUES (?, ?, 2, 0, 2)",
+        ruleExamId, lockStudentId,
+      );
+      await db.run(
+        `INSERT INTO question_scores
+         (exam_id, student_id, question_number, block_id, score, max_score, score_type, selected_options)
+         VALUES (?, ?, 1, ?, 2, 4, 'objective', ?)`,
+        ruleExamId, lockStudentId, ruleBlockId, JSON.stringify(["A", "B"]),
+      );
+      const ruleHolder = await createConnection(getMariadbConfig());
+      let ruleHolderCommitted = false;
+      try {
+        await ruleHolder.beginTransaction();
+        await ruleHolder.query("UPDATE exams SET id = id WHERE id = ?", [ruleExamId]);
+        const ruleBatchRequest = fetch(`http://127.0.0.1:${address.port}/api/exams/${ruleExamId}/scores/batch`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            studentIds: [lockStudentId],
+            scores: [{ questionNumber: 1, scoreType: "objective", operation: "add", amount: 1 }],
+          }),
+        });
+        await secondBatchArrived;
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        // 持锁期间把合法步进从 1 分改为 2 分；旧规则会错误允许 3 分。
+        await db.run(
+          "UPDATE objective_questions SET scoring_rule_json = ? WHERE block_id = ? AND question_number = 1",
+          JSON.stringify({ type: "fixed_partial", partialScore: 2 }), ruleBlockId,
+        );
+        await ruleHolder.commit();
+        ruleHolderCommitted = true;
+        const ruleBatchResponse = await ruleBatchRequest;
+        const ruleBatchBody = await ruleBatchResponse.json() as { message?: string };
+        assert.equal(ruleBatchResponse.status, 409, JSON.stringify(ruleBatchBody));
+        assert.match(ruleBatchBody.message ?? "", /判分规则已变化/);
+        const unchangedRuleScore = await db.get<{ score: number }>(
+          "SELECT score FROM question_scores WHERE exam_id = ? AND student_id = ? AND question_number = 1 AND score_type = 'objective'",
+          ruleExamId, lockStudentId,
+        );
+        assert.equal(Number(unchangedRuleScore?.score), 2, "锁内重载发现规则变化后不得按旧步长写入非法 3 分");
+      } finally {
+        if (!ruleHolderCommitted) await ruleHolder.rollback().catch(() => {});
+        await ruleHolder.end();
+        await db.run("DELETE FROM answer_overrides WHERE exam_id = ?", ruleExamId);
+        await db.run("DELETE FROM exam_publish_events WHERE exam_id = ?", ruleExamId);
+        await db.run("DELETE FROM student_scores WHERE exam_id = ?", ruleExamId);
+        await db.run("DELETE FROM question_scores WHERE exam_id = ?", ruleExamId);
+        await db.run("DELETE FROM exams WHERE id = ?", ruleExamId);
+        await db.run("DELETE FROM answer_cards WHERE id = ?", ruleCardId);
       }
     } finally { await new Promise<void>((resolve, reject) => httpServer.close(error => error ? reject(error) : resolve())); }
 

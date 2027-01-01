@@ -45,7 +45,7 @@ import { assertScanImageDimensions, ScanImageBudgetError } from "../lib/scanImag
 import { CardRepository } from "../repositories/CardRepository";
 import { ExamRepository } from "../repositories/ExamRepository";
 import { ensureExamParticipants, listMissingParticipants, searchExamParticipantRoster } from "../services/examParticipants";
-import { readSavedGroupScores, regradeScannerGroups, processScannerSession, processScannerSessionInQueue, runScannerCommittedRead, enqueueScannerSubmission, writeScannerSession, runScannerSessionTransaction, invalidateScanRecognition, invalidateScanRecognitionInTransaction, savedReceiptOwnerOfPage, discardScannerGroup } from "../services/scannerSubmissions";
+import { readSavedGroupScores, regradeScannerGroups, processScannerSession, processScannerSessionInQueue, runScannerCommittedRead, enqueueScannerSubmission, writeScannerSession, runScannerSessionTransaction, invalidateScanRecognition, invalidateScanRecognitionInTransaction, savedReceiptOwnerOfPage, discardScannerGroup, bindLegacyReceiptOwner } from "../services/scannerSubmissions";
 import { scannerPageImageStaging } from "../services/scannerPageImageStaging";
 import { scannerCropStaging } from "../services/scannerCropStaging";
 import type { DbAdapter } from "../db/mysql";
@@ -788,6 +788,63 @@ router.get("/sessions/:sessionId/saved-scores", async (req, res, next) => {
     if (!scores) { res.status(409).json({ message: "无法核对原卷考试" }); return; }
     res.json(scores);
   } catch (error) { next(error); }
+});
+
+/**
+ * 旧回执归属人工核验绑定：扫描机 Key 不授予改写历史归属的能力，只允许已通过整卷阅卷权限
+ * 与考试范围校验的教师/管理员显式提交原卷页集合和目标账号 ID；成功后写审计。
+ */
+router.post("/sessions/:sessionId/groups/:groupId/owner", async (req, res, next) => {
+  try {
+    const user = req.user;
+    if (!user || !["admin", "teacher"].includes(user.role_name)) {
+      res.status(403).json({ message: "旧回执归属核验仅限教师或管理员操作" });
+      return;
+    }
+    const sessionId = String(req.params.sessionId);
+    const db = getMysqlDb();
+    const session = await db.get<{ card_id: string }>("SELECT card_id FROM twain_scan_sessions WHERE id = ?", sessionId);
+    if (!session) { res.status(404).json({ message: "扫描会话不存在" }); return; }
+    const resolved = await resolveScannerExam(session.card_id, sessionId, db);
+    if (!resolved.exam) { res.status(409).json({ message: "无法确定原卷所属考试，不能绑定归属" }); return; }
+    let allowed = false;
+    await requireWholeExamGradingAccessForExam(
+      req, res, () => { allowed = true; }, Number(resolved.exam.id),
+    );
+    if (!allowed) return;
+    const rawStudentId = req.body?.studentId;
+    const studentId = typeof rawStudentId === "number"
+      ? rawStudentId
+      : typeof rawStudentId === "string" && /^[1-9]\d*$/.test(rawStudentId.trim())
+        ? Number(rawStudentId.trim())
+        : Number.NaN;
+    if (!Number.isSafeInteger(studentId) || studentId <= 0) {
+      res.status(400).json({ message: "studentId 必须为正整数或纯数字字符串" });
+      return;
+    }
+    const rawPages = req.body?.expectedPages;
+    if (!Array.isArray(rawPages) || rawPages.length === 0 || rawPages.length > MAX_SCAN_SESSION_PAGES
+      || !rawPages.every(page => typeof page === "string" && page.length > 0 && page.length <= 128)
+      || new Set(rawPages).size !== rawPages.length) {
+      res.status(400).json({ message: "expectedPages 必须列出该回执全部唯一原卷页 ID" });
+      return;
+    }
+    const result = await bindLegacyReceiptOwner({
+      sessionId,
+      groupId: String(req.params.groupId),
+      studentId,
+      expectedPages: rawPages,
+      actorId: user.id,
+      expectedExamId: Number(resolved.exam.id),
+    });
+    res.json({ ok: true, ...result });
+  } catch (error) {
+    if (error && typeof error === "object" && typeof (error as { status?: unknown }).status === "number") {
+      res.status((error as { status: number }).status).json({ message: error instanceof Error ? error.message : "绑定失败" });
+      return;
+    }
+    next(error);
+  }
 });
 
 router.post("/sessions/:sessionId/regrade", async (req, res, next) => {

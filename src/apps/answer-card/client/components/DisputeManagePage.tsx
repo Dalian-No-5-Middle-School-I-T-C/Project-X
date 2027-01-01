@@ -32,7 +32,12 @@ function OriginalPaperViewer({ pageNumber, imageUrl }: { pageNumber: number; ima
   const [error, setError] = useState("");
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setLoading(false);
+      setError("");
+      setImage(null);
+      return;
+    }
     const controller = new AbortController();
     let objectUrl: string | null = null;
     setLoading(true);
@@ -60,9 +65,9 @@ function OriginalPaperViewer({ pageNumber, imageUrl }: { pageNumber: number; ima
       <Button variant="outline" size="sm" icon={<FileText />} aria-expanded={open} onClick={() => setOpen(value => !value)}>
         {open ? `收起第 ${pageNumber} 页原卷` : `查看第 ${pageNumber} 页原卷`}
       </Button>
-      {loading && <div className="flex items-center gap-2 text-sm text-muted-foreground"><Spinner size={14} /> 正在加载原卷页…</div>}
-      {error && <p role="alert" className="text-sm text-destructive-fg">{error}</p>}
-      {image && <img src={image} alt={`争议卷原卷第 ${pageNumber} 页`} className="max-w-full" />}
+      {open && loading && <div className="flex items-center gap-2 text-sm text-muted-foreground"><Spinner size={14} /> 正在加载原卷页…</div>}
+      {open && error && <p role="alert" className="text-sm text-destructive-fg">{error}</p>}
+      {open && image && <img src={image} alt={`争议卷原卷第 ${pageNumber} 页`} className="max-w-full" />}
     </div>
   );
 }

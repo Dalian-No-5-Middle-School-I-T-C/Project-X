@@ -329,7 +329,7 @@ try {
     applyScanStudentId(damaged, "91002");
     assert.equal(damaged.status, "failed", "ID correction must not clear image/marker failures or absent quality evidence");
   }
-  const { processScannerSession } = await import("../src/server/services/scannerSubmissions");
+  const { processScannerSession, bindLegacyReceiptOwner } = await import("../src/server/services/scannerSubmissions");
   async function makeSession(numbers: string[]) {
     const s = await store.createSession(card.id, "duplicate-test");
     // Model the upload API's fingerprint recorded at session creation.
@@ -642,7 +642,28 @@ try {
   assert.equal(await db.get("SELECT id FROM student_scores WHERE exam_id = ? AND student_id = ?", exam.lastInsertRowid, parallelUser.lastInsertRowid), null, "Concurrent duplicate sessions must not leave a normal score");
   // Existing installations: a verified cache belongs to the same original, not a duplicate.
   await db.run("DELETE FROM scanner_submissions WHERE session_id = ?", unmatched.id);
-  assert.equal((await processScannerSession(card, unmatched.id, "save")).failures.length, 0, "Upgrade a verified legacy original without withdrawing it");
+  const autoLegacyUpgrade = await processScannerSession(card, unmatched.id, "save");
+  assert(autoLegacyUpgrade.failures.some(f => f.groupId === "0" && f.stage === "saving"),
+    "未绑定旧缓存不得只凭当前学号与同分结果自动认领账号");
+  const upgradedReceipt = await db.get<{ student_id: number | null; pages_json: string }>(
+    "SELECT student_id, pages_json FROM scanner_submissions WHERE session_id=? AND group_id='0'", unmatched.id);
+  assert.equal(upgradedReceipt?.student_id ?? null, null, "自动升级被拒后旧回执保持未绑定");
+  assert.equal(Number((await db.get<{ total_score: number }>(
+    "SELECT total_score FROM student_scores WHERE exam_id=? AND student_id=?", exam.lastInsertRowid, outsider.lastInsertRowid))?.total_score),
+  5, "显式核验前已有成绩不得被撤走");
+  const verifier = await db.run(
+    "INSERT INTO users (username,password_hash,name,role_id) VALUES ('legacy-cache-verifier','test','缓存核验教师',2)");
+  await bindLegacyReceiptOwner({
+    sessionId: unmatched.id, groupId: "0", studentId: Number(outsider.lastInsertRowid),
+    expectedPages: (JSON.parse(upgradedReceipt!.pages_json) as Array<{ recordId: string }>).map(page => page.recordId),
+    actorId: Number(verifier.lastInsertRowid),
+  });
+  assert.equal(Number((await db.get<{ student_id: number }>(
+    "SELECT student_id FROM scanner_submissions WHERE session_id=? AND group_id='0'", unmatched.id))!.student_id),
+  Number(outsider.lastInsertRowid), "教师显式核验后旧缓存回执补齐稳定归属");
+  assert.equal(Number((await db.get<{ total_score: number }>(
+    "SELECT total_score FROM student_scores WHERE exam_id=? AND student_id=?", exam.lastInsertRowid, outsider.lastInsertRowid))?.total_score),
+  5, "显式升级旧缓存不撤分、不改已有成绩");
   const legacyUser = await db.run("INSERT INTO users (username,password_hash,name,role_id,student_number) VALUES (?,?,?,?,?)", "legacy", "test", "legacy", role.id, "91994");
   const legacyCorrected = await db.run("INSERT INTO users (username,password_hash,name,role_id,student_number) VALUES (?,?,?,?,?)", "legacy-fixed", "test", "legacy-fixed", role.id, "91995");
   for (const id of [legacyUser.lastInsertRowid, legacyCorrected.lastInsertRowid]) await db.run("INSERT INTO exam_participants (exam_id,student_id,source) VALUES (?,?,'explicit')", exam.lastInsertRowid, id);

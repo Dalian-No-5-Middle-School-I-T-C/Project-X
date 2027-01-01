@@ -11,6 +11,7 @@ import { scannerDuplicateEvidence } from "../src/server/services/scannerDuplicat
 
 interface Receipt {
   exam_id: number; session_id: string; group_id: string; student_number: string;
+  student_id: number | null;
   state: string; previously_saved: number; pages_json: string;
   result_json: string | null; score_snapshot: string | null;
 }
@@ -45,7 +46,8 @@ try {
   }
   const discardedKeys = new Set(discard.map(r => JSON.stringify([r.exam_id,r.session_id,r.group_id])));
   const remaining = rows.filter(r => !discardedKeys.has(JSON.stringify([r.exam_id,r.session_id,r.group_id])));
-  const recover = remaining.filter(r => (r.state === "conflict" || r.state === "pending") && r.previously_saved && r.score_snapshot
+  const recover = remaining.filter(r => r.student_id != null
+    && (r.state === "conflict" || r.state === "pending") && r.previously_saved && r.score_snapshot
     && remaining.filter(other => other.exam_id === r.exam_id && other.student_number === r.student_number).length === 1);
   const audit = { apply, evidence, discard, recover };
   const auditPath = path.join(auditDir, `scanner-reuploads-${Date.now()}.json`);

@@ -58,8 +58,8 @@ try {
     const user = (await db.get<{ id: number }>("SELECT id FROM users WHERE student_number=?", number))!;
     ids.push(user.id);
     const snapshot = JSON.stringify({ score: { objective_score: 4, subjective_score: 0, total_score: 4, assigned_score: 81 + index, manually_modified: 1 }, questions: [] });
-    await db.run("INSERT INTO scanner_submissions (exam_id,session_id,group_id,student_number,state,previously_saved,pages_json,score_snapshot) VALUES (?,?,?,?,?,1,'[]',?)",
-      exam.id, `legacy:${exam.id}`, `resume-${index}`, number, index === 0 ? "pending" : "conflict", snapshot);
+    await db.run("INSERT INTO scanner_submissions (exam_id,session_id,group_id,student_number,student_id,state,previously_saved,pages_json,score_snapshot) VALUES (?,?,?,?,?,?,1,'[]',?)",
+      exam.id, `legacy:${exam.id}`, `resume-${index}`, number, user.id, index === 0 ? "pending" : "conflict", snapshot);
   }
   await db.run("DELETE FROM exam_participants WHERE exam_id=? AND student_id=?", exam.id, ids[0]);
   const auditDir = await mkdtemp(path.join(tmpdir(), "projectx-review-audit-"));
